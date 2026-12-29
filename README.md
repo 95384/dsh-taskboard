@@ -1,20 +1,20 @@
-# DSH 任务看板插件 · v1.0.15
+# DSH 任务看板插件 · v1.0.16
 
-`dsh-taskboard-studio` 是一个标准 DeepSeek Harness bundle。保留 DSH 自带聊天、模型、工作区和设置；在已有界面的左侧栏新增中文任务看板，点击后使用 DSH 原生中间主工作区，不再弹出独立窗口、弹层或浏览器标签页。默认汇总显示全部工作区的任务。不需要再安装另一套 Harness。
+`dsh-taskboard` 是一个标准 DeepSeek Harness bundle。保留 DSH 自带聊天、模型、工作区和设置；在已有界面的左侧栏新增中文任务看板，点击后使用 DSH 原生中间主工作区，不再弹出独立窗口、弹层或浏览器标签页。默认汇总显示全部工作区的任务。不需要再安装另一套 Harness。
 
 ## 从 GitHub 安装与更新（推荐）
 
 本项目的 GitHub 源码已包含插件运行时 JavaScript，不需要另行构建或下载产物。兼容范围仍是 DSH **0.4.0-rc.1**。
 
-- 直接安装：DSH「插件管理 → 添加插件」中填写 `github:95384/dsh-taskboard#main`（也可以用发布者提供的精确提交 SHA 替换 `main`），安装并启用。已经安装旧版时，先在插件管理卸载同名旧插件，再添加新提交并重启。卸载不会删除看板数据和 DSH 会话。
-- 若想以后只拉取 Git 代码、不重复安装插件，可首次在 Windows 本地 `git clone https://github.com/95384/dsh-taskboard.git "D:\DSH-Plugins\dsh-taskboard"`，将该 checkout 的绝对路径作为 DSH 插件安装源进行链接。以后关闭 DSH，再执行 `git -C "D:\DSH-Plugins\dsh-taskboard" pull --ff-only`，重启 DSH 即加载新代码。这是官方支持的本地链接模式。
+- 直接安装：DSH「插件管理 → 添加插件」中填写 `github:95384/dsh-taskboard#main`（也可以用发布者提供的精确提交 SHA 替换 `main`），安装并启用。v1.0.16 首次改名升级时，必须先在同一 DSH profile 卸载旧包 `dsh-taskboard-studio`（保留数据），再添加新包并完全退出重启。后续同名新包更新按原方式操作。卸载不会删除看板数据和 DSH 会话。
+- 若想以后只拉取 Git 代码、不重复安装插件，可首次在 Windows 本地 `git clone https://github.com/95384/dsh-taskboard.git "D:\DSH-Plugins\dsh-taskboard"`，将该 checkout 的绝对路径作为 DSH 插件安装源进行链接。首次从旧包升级时先卸载 `dsh-taskboard-studio`，然后在新源码 checkout 重新链接；不要在旧依赖仍链接时直接切换包名。以后关闭 DSH，再执行 `git -C "D:\DSH-Plugins\dsh-taskboard" pull --ff-only`，重启 DSH 即加载新代码。这是官方支持的本地链接模式。
 - 官方 DSH 对未加入插件索引的任意 Git 源没有通用自动更新按钮；远程直接安装应显式选择新提交，或者使用上述本地链接。
 
 ## Windows 安装（也可使用本地 TGZ）
 
 1. 检查 DSH「关于」或 CLI `dsh --version`。本版插件明确锁定 **DSH 0.4.0-rc.1**（CLI 要求 Node.js 24.22.3+ 的 24.x 或 >=26.13.1；桌面版自带运行时），其他版本请先适配，不要强行豁免版本检查。
-2. 如需本地包，先克隆源码，在源码目录执行 `npm pack --ignore-scripts`，得到 `dsh-taskboard-studio-1.0.15.tgz`。**不必再解压 TGZ**，将安装包保留在固定位置。
-3. 打开 DSH 中「设置 → 插件管理」→ 添加插件，在输入框粘贴 **TGZ 文件的完整本机路径**（例如 `D:\DSH-Plugins\Taskboard\dsh-taskboard-studio-1.0.15.tgz`），执行安装并启用。若没有立即显示，完全退出并重新开启 DSH。安装操作需你主动发起。
+2. 如需本地包，先克隆源码，在源码目录执行 `npm pack --ignore-scripts`，得到 `dsh-taskboard-1.0.16.tgz`。**不必再解压 TGZ**，将安装包保留在固定位置。
+3. 打开 DSH 中「设置 → 插件管理」→ 添加插件，在输入框粘贴 **TGZ 文件的完整本机路径**（例如 `D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.16.tgz`），执行安装并启用。若没有立即显示，完全退出并重新开启 DSH。安装操作需你主动发起。
 4. 展开 DSH 左侧栏，在原生全局导航列表中找「任务看板」（图标与其它 DSH 面板一样，可由 DSH 自己管理显示）。若 DSH 还没有工作区，先用 DSH 本身的功能添加/选择一个文件夹。
 
 本插件提供预构建 JavaScript，不要求 npm/pnpm 安装脚本授权，不包含 install/prepare、自动下载私有执行文件或联网业务。**DSH 插件代码在宿主权限下运行，不受 Agent 沙箱约束**，应只安装你信任的源码。这里不使用版本豁免或额外授权。
@@ -25,20 +25,37 @@
 
 ```powershell
 dsh --version
-dsh plugin --profile web add "D:\DSH-Plugins\Taskboard\dsh-taskboard-studio-1.0.15.tgz"
+dsh plugin --profile web add "D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.16.tgz"
 dsh --profile web --dump-config
 dsh web
 ```
 
 CLI 插件管理需要当前环境有 pnpm（DSH 桌面程序的图形界面自带其使用的包管理器）。如果使用独立命名 profile，请把上述 `web` 换成你当前使用的 profile。Desktop 客户端使用本身的「插件管理」，不要用普通 npm CLI 操作保留的 `desktop` profile。
 
-## 从 v1.0.0 / v1.0.1 / v1.0.2 / v1.0.3 / v1.0.4 / v1.0.5 / v1.0.6 / v1.0.7 / v1.0.8 / v1.0.9 / v1.0.10 / v1.0.11 / v1.0.12 / v1.0.13 / v1.0.14 升级
+## 从 v1.0.0 / v1.0.1 / v1.0.2 / v1.0.3 / v1.0.4 / v1.0.5 / v1.0.6 / v1.0.7 / v1.0.8 / v1.0.9 / v1.0.10 / v1.0.11 / v1.0.12 / v1.0.13 / v1.0.14 / v1.0.15 升级
 
-包名仍是 `dsh-taskboard-studio`，继续使用用户原有 profile。新版本仍读取原先的 `board.sqlite`，数据库 schema 保持 v1，不用导出、导入或重建任务。v1.0.15 看板实时同步：本机认证的变更通知加可见时轻量定时读取（约1.5秒），断线自动重连，不再显示主刷新按钮与常态同步时间。四列铺满可用窗口高度，任务多时各列独立滚动，小窗可横滑四列；展开、输入与滚动保留。延续 v1.0.14：移除优先级界面及筛选，任务原有排序不受历史值影响；原有数据保留。新建/编辑清单只管理检查项文字而不提前勾选，新建及新增项默认未核对，既有检查项状态保留。继续 v1.0.13：将已有验收清单移入详情的交接记录，在待验收状态可逐项勾选/取消勾选并真实保存；显示已核对数量，全部勾选后才可人工验收，其他状态详情中只读。沿用 v1.0.12：将开始、重试、恢复核验按钮统一放到任务详情的执行 Prompt 区，展开卡片不再显示这些入口；合法拖动派发及返工规则不变。延续 v1.0.11：将已完成任务的「重新打开」调整为回到待办，保留原会话和历史执行；此动作不创建请求、不调用模型。再次开始已正常执行过的任务只打开交接记录，须提交人工意见后才进入进行中，旧版已重新打开到进行中的任务不会被自动迁移。延续 v1.0.10：移除任务描述编辑及展示字段，实际初次派发与普通失败后的明确新重试仅发送标题和非空执行 Prompt；不显示、不迁移或删除历史描述。保留 v1.0.9 安全 Agent Markdown 和独立任务流转区的移除；人工验收与修改意见返工入口集中在详情交接记录，不再占用卡片按钮。保留 v1.0.8 单行42px紧凑卡与等高占位。保留 v1.0.7 点击展开/收起、展开后「查看详情」。保留 v1.0.6 聊天式反馈与意见返工：在原关联会话只发送用户意见。保留 v1.0.5 整卡详情、真实回复与严格归属的取消执行。保留 v1.0.4 纯 Prompt、v1.0.3 的会话派发、模型、思考强度、执行状态与验收，及 v1.0.2 的 Desktop 写入兼容修复。旧任务、真实交接、零散人工评论、旧人工介入记录均保留，不自动发出、修改或撤回历史消息；已有执行仍保持同一请求 ID 和冻结文本。
+v1.0.16 **实际包名从 `dsh-taskboard-studio` 变为 `dsh-taskboard`**，仍使用原有 profile 的 `taskboard-studio-data/board.sqlite`，数据库 schema 保持 v1，无需导出、导入、复制、改名或重建任务。原任务、交接、状态、执行请求与关联会话保持；如果执行状态尚未确认，一次自动同步仅核对既有真实证据，不会自动派发。旧包仍安装、选择或本次启动加载时，新包只提供阻断提示，不开数据库，不注册第二套工具与执行路由。延续 v1.0.15 看板实时同步：本机认证的变更通知加可见时轻量定时读取（约1.5秒），断线自动重连，不再显示主刷新按钮与常态同步时间。四列铺满可用窗口高度，任务多时各列独立滚动，小窗可横滑四列；展开、输入与滚动保留。延续 v1.0.14：移除优先级界面及筛选，任务原有排序不受历史值影响；原有数据保留。新建/编辑清单只管理检查项文字而不提前勾选，新建及新增项默认未核对，既有检查项状态保留。继续 v1.0.13：将已有验收清单移入详情的交接记录，在待验收状态可逐项勾选/取消勾选并真实保存；显示已核对数量，全部勾选后才可人工验收，其他状态详情中只读。沿用 v1.0.12：将开始、重试、恢复核验按钮统一放到任务详情的执行 Prompt 区，展开卡片不再显示这些入口；合法拖动派发及返工规则不变。延续 v1.0.11：将已完成任务的「重新打开」调整为回到待办，保留原会话和历史执行；此动作不创建请求、不调用模型。再次开始已正常执行过的任务只打开交接记录，须提交人工意见后才进入进行中，旧版已重新打开到进行中的任务不会被自动迁移。延续 v1.0.10：移除任务描述编辑及展示字段，实际初次派发与普通失败后的明确新重试仅发送标题和非空执行 Prompt；不显示、不迁移或删除历史描述。保留 v1.0.9 安全 Agent Markdown 和独立任务流转区的移除；人工验收与修改意见返工入口集中在详情交接记录，不再占用卡片按钮。保留 v1.0.8 单行42px紧凑卡与等高占位。保留 v1.0.7 点击展开/收起、展开后「查看详情」。保留 v1.0.6 聊天式反馈与意见返工：在原关联会话只发送用户意见。保留 v1.0.5 整卡详情、真实回复与严格归属的取消执行。保留 v1.0.4 纯 Prompt、v1.0.3 的会话派发、模型、思考强度、执行状态与验收，及 v1.0.2 的 Desktop 写入兼容修复。旧任务、真实交接、零散人工评论、旧人工介入记录均保留，不自动发出、修改或撤回历史消息；已有执行仍保持同一请求 ID 和冻结文本。
 
-- 推荐桌面用户先备份当前 profile 中的 `taskboard-studio-data` 文件夹（停止 DSH 后复制最稳妥）。在插件管理界面卸载旧版（这一步保留看板数据），然后添加新 TGZ 并启用。若已有本地安装升级入口，也可选择新 TGZ；不要强制忽略兼容性检查。
-- CLI 用户在同一个 profile 停止服务后，执行 `dsh plugin --profile web add "D:\DSH-Plugins\Taskboard\dsh-taskboard-studio-1.0.15.tgz"`，然后重启 `dsh web`。这会更新同名软件包而非安装另一个看板。不要执行 profile reset。
-- 需要回退时，先确认所有派发均已停止或结束并备份数据目录，再卸载新版本并安装旧版。旧版可读取原有卡片字段，但不能识别新版执行记录或安全恢复；如回退后在旧版编辑任务，可能丢失新版执行元数据。建议恢复升级前备份，不要删除 DSH 会话。
+### 一次性改名升级（重要）
+
+1. 尽可能等待当前执行结束，完全退出所有使用同一 profile 的 DSH 宿主；备份同一 profile 下整个 `taskboard-studio-data`（连同可能存在的 WAL/SHM），不改写或移动该文件夹。
+2. 在插件管理中核实旧包名 `dsh-taskboard-studio` 并卸载；**不要选择清除数据，也不要重置 profile**。若 DSH 提示需停止或重启，按提示操作。
+3. 在同一个 profile 添加本仓库的 `github:95384/dsh-taskboard#main`（建议使用明确提交 SHA），或本项目新版 `dsh-taskboard-1.0.16.tgz`，安装并启用，再完全退出并重启 DSH。
+4. 打开「任务看板」，原任务和关联会话会直接出现；待核验的原执行只允许原编号核对，不会因改名自动再次运行。
+
+CLI 用户（以普通 web profile 为例，先停止该 profile 的全部宿主进程）：
+
+```powershell
+dsh plugin --profile web remove dsh-taskboard-studio
+dsh plugin --profile web add "D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.16.tgz"
+dsh web
+```
+
+**同名第三方插件：** [cloader/dsh-taskboard](https://github.com/cloader/dsh-taskboard) 的 npm 包也叫 `dsh-taskboard`；DSH 的单一 profile 不能以同一包名同时管理两个不同来源。若插件管理已有 `dsh-taskboard`，先核对其来源，**不要把本项目误覆盖到第三方插件上**。只有在你明确选择本项目、备份第三方数据并自行卸载对应第三方包或改用另一 profile 后，才安装本项目。新包不会读取、迁移或删除第三方插件的账本/目录。
+
+如需回退 v1.0.15，停止 DSH、备份数据，在同一 profile 先卸载新包 `dsh-taskboard` 再安装原版 `dsh-taskboard-studio`，完全重启。不要同时启用两个名称的包，也不要删除数据库。
+
+
 
 ## 功能
 
@@ -93,9 +110,9 @@ CLI 插件管理需要当前环境有 pnpm（DSH 桌面程序的图形界面自�
 本版面向一台电脑上的本机 DSH。看板接口复用 DSH 已认证所有者，限制本机回环地址（127.0.0.1、其他 127/8 或 ::1、localhost）和同源写入。自 v1.0.2 起，仅对官方 Desktop 已检查来源、剥离 Origin 并携带专属认证凭据的转发请求做兼容，并再次通过官方认证注册表确认同一 owner；普通 Web 的 Origin 校验不放宽，恶意来源、伪造凭据和缺少写入标记仍拒绝。不支持共享来宾或公网部署。插件没有单独的模型网络客户端；仅在用户明确启动时，通过官方 DSH 会话控制器调用已配置的模型。模型请求、工具调用、网络与费用遵循 DSH 自身的设置。
 
 - 暂停：插件管理界面关闭插件开关，然后根据 DSH 提示重启。数据不清除。
-- 卸载：插件管理 → 找到 `dsh-taskboard-studio` → 卸载并按需重启。CLI 用户可停止原 Web 服务后运行：
+- 卸载：插件管理 → 找到 `dsh-taskboard` → 卸载并按需重启。CLI 用户可停止原 Web 服务后运行：
   ```powershell
-  dsh plugin --profile web remove dsh-taskboard-studio
+  dsh plugin --profile web remove dsh-taskboard
   ```
   卸载只移除安装的插件/激活层，保留卡片数据库及已有 DSH 会话。再次安装同版，将读取原数据。
 - 完全清除：先停止 DSH，备份后仅手动删除目标 profile 的 `taskboard-studio-data` 文件夹。不要删除整个 .dsh。
@@ -123,11 +140,11 @@ $env:PNPM_HOME = "$lab\pnpm-home"
 Remove-Item Env:\DEEPSEEK_API_KEY,Env:\OPENAI_API_KEY,Env:\ANTHROPIC_API_KEY -ErrorAction SilentlyContinue
 Set-Location "$lab\work"
 dsh --profile board-acceptance --from-default-profile web --help
-dsh plugin --profile board-acceptance add "D:\DSH-Plugins\Taskboard\dsh-taskboard-studio-1.0.15.tgz"
+dsh plugin --profile board-acceptance add "D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.16.tgz"
 dsh --profile board-acceptance --host 127.0.0.1 --port 4317 --no-open
 ```
 
-使用终端 DSH 打印的完整本机登录链接打开。添加刚创建的 `$lab\work` 文件夹作为工作区，试用看板、新建、编辑与模型选项（无需密钥）。不要点击开始执行或拖入进行中；完整执行验收可使用源码内的独立本地假模型测试。测试完 Ctrl+C 退出服务，`dsh plugin --profile board-acceptance remove dsh-taskboard-studio` 可卸载临时 profile 的插件，再关闭终端。临时目录可在确认不需要测试数据后删除；不要删除真实 profile。上述 CLI 兼容版本来自 DSH 官方文档。
+使用终端 DSH 打印的完整本机登录链接打开。添加刚创建的 `$lab\work` 文件夹作为工作区，试用看板、新建、编辑与模型选项（无需密钥）。不要点击开始执行或拖入进行中；完整执行验收可使用源码内的独立本地假模型测试。测试完 Ctrl+C 退出服务，`dsh plugin --profile board-acceptance remove dsh-taskboard` 可卸载临时 profile 的插件，再关闭终端。临时目录可在确认不需要测试数据后删除；不要删除真实 profile。上述 CLI 兼容版本来自 DSH 官方文档。
 
 ## 源码
 

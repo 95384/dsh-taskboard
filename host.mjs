@@ -6,7 +6,10 @@ import { fileURLToPath } from 'node:url';
 import { BoardStore } from './store.mjs';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { BoardExecution } from './execution.mjs';
-export const name='dsh-taskboard-studio';
+export const name='dsh-taskboard';
+const LEGACY_PACKAGE='dsh-taskboard-studio';
+const RENAME_BLOCKED='检测到旧版 dsh-taskboard-studio 仍安装或在本次启动中加载。请在同一 DSH profile 卸载旧插件，保留 taskboard-studio-data，不删除任务或会话，然后完全退出并重新启动 DSH。';
+const PROFILE_UNCONFIRMED='无法确认 DSH profile 的旧插件状态。为保护任务数据，本插件暂未启动。请检查插件管理、卸载旧版 dsh-taskboard-studio 并重启。';
 export const inject=['profileContext','webServer','connection','connection:authentication','workspaceRegistry','tools','sessions','sessionProjections','sessionController','sessionQuery','agents','llm'];
 const here=path.dirname(fileURLToPath(import.meta.url));
 const files=new Map([['/studio-taskboard','index.html'],['/studio-taskboard/','index.html'],['/studio-taskboard/index.html','index.html'],['/studio-taskboard/board.css','board.css'],['/studio-taskboard/board.js','board.js'],['/studio-taskboard/markdown.js','markdown.js'],['/studio-taskboard/vendor/markdown-it.min.js','vendor/markdown-it.min.js']]);
@@ -210,12 +213,46 @@ function locate(ctx,sid){
   return sid&&ctx.workspaceRegistry.list().find(w=>w.sessionIds.includes(sid));
 }
 const output={schema:{type:'string'},render:(_args,s)=>[{type:'text',text:s}]};
+// Package identity changes, not the data namespace. DSH's own profile
+// manifest is authoritative for installed and selected bundle names. Check
+// startup layers too: a runtime can still contain an earlier bundle after
+// a manifest edit. Do not open the board DB while another version could own it.
+export async function checkRenameProfile(profileContext){
+  let profile,manifest;
+  try {
+    profile=await realpath(profileContext.dir);
+    manifest=JSON.parse(await readFile(path.join(profile,'package.json'),'utf8'));
+    if(!manifest||typeof manifest!=='object'||Array.isArray(manifest)||
+      !manifest.dependencies||typeof manifest.dependencies!=='object'||Array.isArray(manifest.dependencies))
+      return {ready:false,reason:PROFILE_UNCONFIRMED};
+    const selected=manifest.dsh?.profile?.bundles;
+    const started=profileContext.startedBundles;
+    if((selected!==undefined&&(!Array.isArray(selected)||selected.some(x=>typeof x!=='string')))||
+      (started!==undefined&&(!started||typeof started==='string'||typeof started[Symbol.iterator]!=='function')))
+      return {ready:false,reason:PROFILE_UNCONFIRMED};
+    if(Object.hasOwn(manifest.dependencies,LEGACY_PACKAGE)||
+      selected?.includes(LEGACY_PACKAGE)||
+      (started!==undefined&&[...started].includes(LEGACY_PACKAGE)))
+      return {ready:false,reason:RENAME_BLOCKED};
+    return {ready:true,profile};
+  }catch{return {ready:false,reason:PROFILE_UNCONFIRMED};}
+}
 export async function apply(ctx){
   if(ctx.profileContext.runtimeVersion!=='0.4.0-rc.1')throw Error('任务看板仅支持已验证的 DSH 0.4.0-rc.1。');
-  // Profile-specific data, independent of npm's removable package directory.
-  // Do not initialize workspaces or sessions, read model settings or change existing DSH state.
-  const profile=await realpath(ctx.profileContext.dir);
-  const dir=path.join(profile,'taskboard-studio-data');
+  // The new name can be present side-by-side at the package-manager level.
+  // Expose only an independent, owner-local status endpoint if the old one
+  // remains installed/started; old routes, tools and data are left alone.
+  const admission=await checkRenameProfile(ctx.profileContext);
+  const packageStatus=admission.ready?{ready:true}:{ready:false,reason:admission.reason};
+  ctx.effect(()=>ctx.webServer.register({kind:'exact',path:'/dsh-taskboard-package-status',auth:'required',handler:async(req,res,peer)=>{
+    if(!owned(peer)||!localOrigin(ctx,req))return json(res,403,{error:'任务看板只允许通过本机回环地址访问'});
+    if(req.method!=='GET')return json(res,405,{error:'仅支持读取'});
+    return json(res,200,packageStatus);
+  }}),'taskboard renamed package status');
+  if(!admission.ready){ctx.logger.warn(admission.reason);return;}
+  // Keep the exact pre-rename directory in the same profile. Never scan
+  // unrelated plugin directories, including any other dsh-taskboard plugin.
+  const dir=path.join(admission.profile,'taskboard-studio-data');
   await mkdir(dir,{recursive:true,mode:0o700});
   if((await lstat(dir)).isSymbolicLink()||await realpath(dir)!==dir)throw Error('看板数据路径不能是符号链接。');
   // A package reinstall must retain the existing database.

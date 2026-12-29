@@ -1,12 +1,17 @@
 /* Original client face for DSH 0.4.0-rc.1. React provided by running DSH;
    no build step, patched upstream asset, or global ctx. */
 window.__ModuleLoader__.load({
-  id: 'dsh-taskboard-studio',
+  id: 'dsh-taskboard',
   factory(require) {
     'use strict';
     const React = require('react');
     const { createElement: h, useEffect, useRef, useState } = React;
+    // The package/module identity changed in v1.0.16. Keep the existing panel
+    // key (including pinned selection) and yield to an old enabled client if
+    // DSH advertises both modules during migration. Cordis slots project one
+    // winner per key/id, with the lowest priority first; legacy uses default 0.
     const PANEL_ID = 'dsh-taskboard-studio';
+    const PANEL_PRIORITY = 10;
     const validId = (s) => typeof s === 'string' && s.trim() === s && s.length > 0
       && s.length <= 512 && !/[\u0000-\u001f\u007f]/u.test(s);
     const isPlainObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -80,6 +85,21 @@ window.__ModuleLoader__.load({
       if (!response.ok) throw new Error(typeof data?.error === 'string' ? data.error.slice(0, 500) : '本地看板未响应。');
       return data;
     }
+    // Distinct from the stable board route, this owner-only endpoint proves
+    // that the renamed Host is ready. Never mount the legacy route on an
+    // unknown or blocked Host; old and new packages may briefly coexist.
+    async function readPackageStatus(signal) {
+      const fallback = '无法确认 dsh-taskboard 插件已就绪。请检查插件安装状态，并重启 DSH 后重新打开看板。';
+      try {
+        const url = new URL('/dsh-taskboard-package-status', window.location.href);
+        const response = await fetch(url, { credentials: 'same-origin', cache: 'no-store', signal });
+        if (!response.ok) throw new Error('Package status unavailable');
+        const status = await response.json();
+        if (!isPlainObject(status) || typeof status.ready !== 'boolean') throw new Error('Package status invalid');
+        return status.ready === true ? { ready: true } : { ready: false,
+          reason: displayText(status.reason, fallback) };
+      } catch { return { ready: false, reason: fallback }; }
+    }
     // Versioned persisted card is the only authority for model, session and
     // canonical prompt. No arbitrary prompt/model accepts this client message.
     async function executeCard(msg, api=boardApi) {
@@ -108,7 +128,34 @@ window.__ModuleLoader__.load({
       // execution state across page reloads and separate clients.
       const pending = new Map();
       const observers = new Set();
+      function panelShell(content, error='') {
+        return h('section', {
+          className: 'dsh-studio-board-panel', 'aria-label': '任务看板页面',
+          'data-taskboard-panel': PANEL_ID,
+        },
+          h('header', { className: 'dsh-studio-board-chrome' },
+            h('button', { type: 'button', onClick: () => ctx.layout.selectPanel(null),
+              'aria-label': '返回会话', title: '返回会话' },
+              h('span', { 'aria-hidden': true }, '‹'), ' 返回会话'),
+            error ? h('span', { role: 'status', 'aria-live': 'polite', className: 'dsh-studio-board-error' }, error) : null),
+          content);
+      }
       function BoardPanel() {
+        const [status, setStatus] = useState(null);
+        useEffect(() => {
+          const controller = new AbortController();
+          let active = true;
+          const deadline = setTimeout(() => controller.abort(), 6000);
+          void readPackageStatus(controller.signal).then(result => {
+            if (active) setStatus(result);
+          }).finally(() => clearTimeout(deadline));
+          return () => { active = false; clearTimeout(deadline); controller.abort(); };
+        }, []);
+        if (status?.ready === true) return h(ReadyBoardPanel);
+        return panelShell(h('p', { role: 'status', 'aria-live': 'polite', className: 'dsh-studio-board-gate' },
+          status?.reason || '正在确认任务看板插件状态…'));
+      }
+      function ReadyBoardPanel() {
         const frame = useRef(null);
         const [error, setError] = useState('');
         useEffect(() => {
@@ -196,22 +243,13 @@ window.__ModuleLoader__.load({
             window.removeEventListener('message', onMessage);
           };
         }, []);
-        return h('section', {
-          className: 'dsh-studio-board-panel', 'aria-label': '任务看板页面',
-          'data-taskboard-panel': PANEL_ID,
-        },
-          h('header', { className: 'dsh-studio-board-chrome' },
-            h('button', { type: 'button', onClick: () => ctx.layout.selectPanel(null),
-              'aria-label': '返回会话', title: '返回会话' },
-              h('span', { 'aria-hidden': true }, '‹'), ' 返回会话'),
-            error ? h('span', { role: 'status', 'aria-live': 'polite', className: 'dsh-studio-board-error' }, error) : null),
-          h('iframe', { title: '任务看板内容', src: '/studio-taskboard/index.html', ref: frame }));
+        return panelShell(h('iframe', { title: '任务看板内容', src: '/studio-taskboard/index.html', ref: frame }), error);
       }
       ctx.slots.inject('main', () => ctx.slots.register({
-        name: 'main', key: PANEL_ID,
+        name: 'main', key: PANEL_ID, priority: PANEL_PRIORITY,
       }, BoardPanel));
       ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
-        name: 'sidebar.panellist', id: PANEL_ID, order: 5, label: '任务看板',
+        name: 'sidebar.panellist', id: PANEL_ID, priority: PANEL_PRIORITY, order: 5, label: '任务看板',
       }, BoardIcon));
     }
     return { inject: ['slots', 'layout', 'uiWorkspace', 'remote', 'remote:models'], apply, normalizeModelCatalog, executeCard };
@@ -225,6 +263,7 @@ window.__ModuleLoader__.load({
       .dsh-studio-board-chrome button:focus-visible {outline:2px solid #45816c;outline-offset:-2px}
       .dsh-studio-board-chrome button span {font-size:20px;line-height:1}
       .dsh-studio-board-error {min-width:0;color:#bb542d;font-size:12px;overflow-wrap:anywhere}
+      .dsh-studio-board-gate {margin:20px 15px;font:500 13px/1.6 system-ui,sans-serif;color:var(--dsw-alias-label-secondary,CanvasText);overflow-wrap:anywhere}
       .dsh-studio-board-panel iframe {display:block;flex:1;min-height:0;width:100%;border:0;background:Canvas}
       ` }
   } }),

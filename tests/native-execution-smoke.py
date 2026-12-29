@@ -2,7 +2,7 @@
 No real provider/model calls; the one-off test profile disables built-in network
 adapters and enables only a local test adapter. Install real DSH 0.4.0-rc.1,
 playwright/Chromium; set DSH_TEST_CLI and CHROMIUM_PATH, then run:
-  python tests/native-execution-smoke.py /path/to/dsh-taskboard-studio-1.0.15.tgz
+  python tests/native-execution-smoke.py /path/to/dsh-taskboard-1.0.16.tgz
 """
 import os, sys, re, socket, time, json, signal, subprocess, tempfile, uuid, shutil, hashlib
 from pathlib import Path
@@ -18,6 +18,7 @@ ROOT=here.parent
 provider='studio-local-fixture'
 fixture=here/'fixtures'/'mock-local-llm.mjs'
 API='/studio-taskboard-api'
+PACKAGE='dsh-taskboard'
 
 @contextmanager
 def boot(cli,ws,env,base,port,patch):
@@ -913,6 +914,11 @@ def acceptance(browser,origin,login,log):
         launcher=page.get_by_role('button',name='任务看板',exact=True)
         expect(launcher).to_be_visible(timeout=25000)
         util.dismiss_notices(page)
+        # Package identity changed, the panel key and owner API deliberately
+        # remain stable for compatibility with the old installed data.
+        assert page.evaluate("(name)=>window.__DSH_BOOT__.entries.some(e=>e.id===name)",PACKAGE)
+        ready=page.evaluate("async()=>await (await fetch('/dsh-taskboard-package-status')).json()")
+        assert ready['ready'] is True,ready
         launcher.click()
         panel=page.locator('[data-taskboard-panel="dsh-taskboard-studio"]')
         expect(panel).to_be_visible()
@@ -1383,6 +1389,8 @@ def run(tgz):
                         page.goto(login,wait_until='domcontentloaded')
                         expect(page.get_by_role('button',name='任务看板',exact=True)).to_be_visible(timeout=25000)
                         util.dismiss_notices(page)
+                        assert page.evaluate("(name)=>window.__DSH_BOOT__.entries.some(e=>e.id===name)",PACKAGE)
+                        assert page.evaluate("async()=>await (await fetch('/dsh-taskboard-package-status')).json()")['ready'] is True
                         page.get_by_role('button',name='任务看板',exact=True).click()
                         board=page.frame_locator('iframe[title="任务看板内容"]')
                         expect(board.locator('#new')).to_be_enabled()
@@ -1428,4 +1436,4 @@ def run(tgz):
                 verify_official_user_messages(base,attestations)
             finally:browser.close()
 
-if __name__=='__main__':run(Path(sys.argv[1] if len(sys.argv)>1 else ROOT/'dsh-taskboard-studio-1.0.15.tgz').resolve())
+if __name__=='__main__':run(Path(sys.argv[1] if len(sys.argv)>1 else ROOT/'dsh-taskboard-1.0.16.tgz').resolve())

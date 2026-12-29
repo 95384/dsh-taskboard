@@ -1,3 +1,81 @@
+# v1.0.16 改名 dsh-taskboard，原 profile 数据无损接续
+
+开发前读取 GitHub 固定提交 `908a2a37f5ea70b19567d7516134655bba12dfc0`（v1.0.15），
+与上一交付 31/31 文件逐字节一致。新版真实 npm package 与 Host 和 Client module identity
+为 `dsh-taskboard`，bundle 插入新 row ID；原 stable panel ID、业务 API、工具命名和
+`profileDir/taskboard-studio-data/board.sqlite` 完全保持，SQLite schema v1 不变。
+不迁移/复制/改写数据库；不读取其他插件的文件。新 Host 发现旧依赖或旧 bundle 被选择、
+或本次启动曾加载旧包时，只提供 owner-local readiness=false 状态及操作提示，
+不打开 SQLite、不注册业务路由、工具、监听器和执行服务；旧宿主继续工作。
+新客户端仅在确认新 Host ready=true 后挂 iframe；相同 stable panel key 上优先旧默认 priority=0，
+新模块 priority=10，旧新同时注册时只出现一个原生入口，卸载旧后新模块获胜。
+正式改名必须停止同一 profile 的所有宿主、卸载旧包、安装新包后完整重启。CLI 的 manifest 操作锁
+不是跨进程长期执行互斥，因此不声称可在另一个仍运行旧代码的独立宿主上安全热替换。
+
+## 官方源码及同名风险
+
+官方固定 `a27af8b`：
+- 本地固定 npm 0.4.0-rc.1 实际实现（官方 `dsh-app-boot` 的 profile 代码、
+  `dsh` 的 profile-boot、`dsh-plugin-manager` 的 add/remove bundle 代码）显示 profile 路径不依赖 bundle name，direct dependencies、selected bundles 及
+  startedBundles 验证身份。旧包卸载操作不涉及本项目 SQLite 业务目录（实际迁移测试见下）。
+- 官方客户端 slot 按 key/id 去重、较低 priority 胜出；实际旧 v1.0.15 客户端和新客户端使用官方
+  已构建 SlotCore 两种注册顺序都仅旧优先一个入口，移除旧后唯一新入口。
+- [cloader 的固定 package.json](https://github.com/cloader/dsh-taskboard/blob/994b1d9ded5c53c9cfea7fcee2679370d0ca7e5a/package.json)
+  也使用 `dsh-taskboard`，其 [原实现](https://github.com/cloader/dsh-taskboard/blob/994b1d9ded5c53c9cfea7fcee2679370d0ca7e5a/src/index.ts)
+  与本项目是不同存储方案。官方同一 profile 的单一依赖键不能同时管理同名两个来源。
+  用户必须确认已有同名包来源并自行选择；本项目不读取其 JSON 账本、资源或其他路径，不自动移除第三方。
+
+## 本版测试
+
+独立 Linux x64、Node.js 24.24.0、官方 DSH npm 0.4.0-rc.1、Chromium；
+临时 profile、工作区及本地确定性合成模型，无用户实际项目或外部模型。
+
+- Node **72/72**：旧 direct dependency、selected、started 检测并阻断新读写与注册；不创建 DB，
+  损坏 manifest 同样阻断，验证原数据及无关目录不动；新 status owner/local 权限、
+  客户端仅明确 ready=true 挂载（blocked/错误/网络失败无 iframe、无桥写入）。
+  新旧 client module ID 与 slot 去重验证；原业务状态、数据库、执行、实时通知、反馈去重全部回归。
+- 官方 Desktop HTTP 流式认证 **4/4**。独立 Chromium fixture **PASS（退出码0，27次写入、5次模拟派发）**：
+  原看板全高、自动同步、异常恢复、草稿与焦点、验收/返工及原所有流程保持。
+  Markdown Chromium **PASS**（危险内容不执行、零外部请求）。
+
+- 正式新名 `dsh-taskboard@1.0.16`、官方 DSH 0.4.0-rc.1 + Chromium 实际安装与原生 gate
+  `ready:true` 启动，普通整套回归 **EXIT 0**。三档原生 iframe 满高、真实 SSE/鉴权/断线及
+  GET fallback、独立滚动和编辑草稿、验收/反馈/重开/重试/等待取消、全宿主重启均通过；
+  独立真实官方 durable user/message 核验10条，每UUID一次，逐字匹配，无外部模型。
+- **真实旧名→新名跨包迁移完整 PASS。** 同一隔离 profile 安装实际旧 v1.0.15 TGZ
+  （SHA1 `dab30a9dfdad227e34b95ed7432d11efd3287f45`）。旧-only 实际看板可用、新 status route 不存在。
+  默认 Web 启用 HMR（实际观察官方管理器可动态卸载）；独立禁用 HMR 的迁移 fixture 中，
+  正式运行宿主移除 RPC 返回真实 stop-profile 且 manifest 不变。支持的升级流程一律先完整停止同 profile 宿主。
+  在旧版真实创建已完成、待验收（真实反馈、部分清单）、失败/取消、待办、多条正式关联会话；
+  用旧版实际已安装 BoardStore 离线模拟另一个未提交的待核验请求（保留确切执行 UUID、不伪造接收/模型轮次）。
+  旧名重启时待核验原状态与版本保持，五条实际官方持久化旧请求每UUID一次。
+  真 CLI 同 profile 加入新包后双装启动，新 package readiness=false，唯一旧面板/旧 API 仍可正常读取，
+  新包不创建执行；原所有 SQLite body、审计事件、版本、关联会话ID均不变，无新增模型。
+  真 CLI 停止后移除测试新包及旧包，依赖/已选 bundle 名移除，旧 SQLite schema、全部原卡片 body 和
+  审计 rows 原样保留；安装新版新名称后同一 profile 重启，`ready:true`，新原生面板实际可用，
+  所有状态/版本/反馈交接/核对状态/会话ID/旧待核验 UUID 与旧版完全一致，
+  原真实 DSH 关联会话可打开且已知真实回复可见。独立合成“其他插件” ledger、template、asset
+  的 SHA256 前后一致，未扫描真实 cloader 资料。旧版5条官方消息原样且无新增。
+  普通回归及迁移均没有外部模型请求；未运行用户真实 Windows Electron 外壳，也未操作用户现用 profile。
+
+包校验：最终 TGZ 的 17/17 运行文件与源码逐字一致，SHA1
+`90b29aa23a6aa4860a48a904eaca49121dff2559`。
+
+## 复验本版
+
+```sh
+node --test tests/store.test.mjs tests/host-policy.test.mjs tests/client-execution.test.mjs tests/execution.test.mjs
+npm pack --ignore-scripts
+python tests/markdown-render-smoke.py
+python tests/frontend-ui-smoke.py
+python tests/native-execution-smoke.py ./dsh-taskboard-1.0.16.tgz
+python tests/native-package-rename-smoke.py /path/to/dsh-taskboard-studio-1.0.15.tgz ./dsh-taskboard-1.0.16.tgz
+```
+
+官方 Desktop 专项及隔离环境准备见历史验证记录。
+
+---
+
 # v1.0.15 实时同步与满高度看板
 
 开发前读取 GitHub 固定提交 `f0e9458f5092f659c3f5cddcc676ca0ac002a2b1`（v1.0.14），

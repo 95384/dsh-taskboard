@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { createRequire, registerHooks } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { fileURLToPath } from 'node:url';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { BoardStore } from '../store.mjs';
@@ -17,7 +17,7 @@ const hook=registerHooks({resolve(specifier, context, next) {
   if(specifier==='@deepseek-ai/dsh-tools')return {url:dshToolsUrl,shortCircuit:true};
   return next(specifier,context);
 }});
-const {linkedEvent, boardHandler,linkedTaskView,createBoardWatch}=await import('../host.mjs');
+const {linkedEvent, boardHandler,linkedTaskView,createBoardWatch,checkRenameProfile,apply,name}=await import('../host.mjs');
 hook.deregister();
 function setup(t){
  const dir=mkdtempSync(join(tmpdir(),'dsh-plugin-policy-')),store=new BoardStore(dir);
@@ -265,4 +265,52 @@ test('owner watch sends fixed post-commit invalidations; conditional state check
  assert.deepEqual(removed.cards,[]);
  stream.emit('close');store.create('w',{title:'After disconnect'});
  assert.equal(stream.frames.length,4);assert.ok(stream.frames.every(x=>x==='data: change\n\n'));
+});
+
+
+test('renamed package rejects legacy dependency, selected bundle or startup layer before touching the dedicated DB',async t=>{
+ const dir=mkdtempSync(join(tmpdir(),'dsh-taskboard-rename-'));
+ t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ const manifest=(extra={})=>({dependencies:{'dsh-taskboard':'1.0.16'},dsh:{profile:{bundles:['dsh-taskboard']}},...extra});
+ const save=value=>writeFileSync(join(dir,'package.json'),JSON.stringify(value));
+ save(manifest());
+ assert.equal(name,'dsh-taskboard');
+ assert.deepEqual(await checkRenameProfile({dir,startedBundles:['dsh-taskboard']}),{ready:true,profile:dir});
+ for(const [value,startedBundles] of [
+  [manifest({dependencies:{'dsh-taskboard':'1.0.16','dsh-taskboard-studio':'1.0.15'}}),['dsh-taskboard']],
+  [manifest({dsh:{profile:{bundles:['dsh-taskboard-studio','dsh-taskboard']}}}),[]],
+  [manifest(),new Set(['dsh-taskboard-studio'])],
+ ]) {
+  save(value);
+  const status=await checkRenameProfile({dir,startedBundles});
+  assert.equal(status.ready,false);assert.match(status.reason,/卸载旧插件/);
+  const registered=[],warnings=[];
+  const ctx={profileContext:{dir,startedBundles,runtimeVersion:'0.4.0-rc.1'},
+    webServer:{getOrigin:()=> 'http://127.0.0.1:4317',register:r=>registered.push(r)},
+    logger:{warn:note=>warnings.push(note)},effect:fn=>fn()};
+  await apply(ctx);
+  assert.equal(registered.length,1);assert.equal(registered[0].path,'/dsh-taskboard-package-status');
+  assert.equal(warnings.length,1);assert.ok(!existsSync(join(dir,'taskboard-studio-data')));
+  const owner={principal:{kind:'owner'},signal:new AbortController().signal};
+  async function statusCall(peer,host='127.0.0.1:4317'){
+    const req={method:'GET',headers:{host}},out={};
+    const res={writeHead(s){out.status=s;},end(body){out.body=JSON.parse(body);}};
+    await registered[0].handler(req,res,peer);return out;
+  }
+  assert.deepEqual(await statusCall(owner),{status:200,body:{ready:false,reason:status.reason}});
+  assert.equal((await statusCall(null)).status,403);
+  assert.equal((await statusCall(owner,'other.invalid:4317')).status,403);
+ }
+ const own=join(dir,'taskboard-studio-data'),other=join(dir,'other-third-party-data');
+ mkdirSync(own);mkdirSync(other);
+ writeFileSync(join(own,'board.sqlite'),'KEEP OUR OLD DATA');
+ writeFileSync(join(other,'dsh-taskboard.json'),'DO NOT READ OR MIGRATE');
+ save(manifest({dependencies:{'dsh-taskboard':'1.0.16','dsh-taskboard-studio':'1.0.15'}}));
+ assert.equal((await checkRenameProfile({dir})).ready,false);
+ assert.equal(readFileSync(join(own,'board.sqlite'),'utf8'),'KEEP OUR OLD DATA');
+ assert.equal(readFileSync(join(other,'dsh-taskboard.json'),'utf8'),'DO NOT READ OR MIGRATE');
+ writeFileSync(join(dir,'package.json'),'broken');
+ assert.equal((await checkRenameProfile({dir})).ready,false);
+ save(manifest());
+ assert.equal((await checkRenameProfile({dir,startedBundles:'dsh-taskboard-studio'})).ready,false);
 });
