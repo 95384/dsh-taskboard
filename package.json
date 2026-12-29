@@ -1,0 +1,49 @@
+{
+  "name": "dsh-taskboard-studio",
+  "version": "1.0.1",
+  "description": "DSH 原生主区全项目任务看板、会话关联与人工验收",
+  "type": "module",
+  "main": "./host.mjs",
+  "exports": {
+    ".": "./host.mjs",
+    "./client": "./client/client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "host.mjs",
+    "store.mjs",
+    "client/client.js",
+    "public/",
+    "cordis.patch.yml",
+    "README.md",
+    "licenses/",
+    "SOURCES.md"
+  ],
+  "engines": {
+    "node": "^24.22.3 || >=26.13.1",
+    "dsh": "0.4.0-rc.1"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-tools": "0.4.0-rc.1"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-tools": {
+      "optional": true
+    }
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-api-session-controller",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-workspace"
+      ]
+    }
+  }
+}

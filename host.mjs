@@ -1,0 +1,129 @@
+// Host plugin for the local owner-only DSH taskboard plugin.
+import path from 'node:path';
+import { readFile, mkdir, realpath, lstat } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
+import { BoardStore } from './store.mjs';
+import { defineTool } from '@deepseek-ai/dsh-tools';
+export const name='dsh-taskboard-studio';
+export const inject=['profileContext','webServer','workspaceRegistry','tools','sessions','sessionProjections'];
+const here=path.dirname(fileURLToPath(import.meta.url));
+const files=new Map([['/studio-taskboard','index.html'],['/studio-taskboard/','index.html'],['/studio-taskboard/index.html','index.html'],['/studio-taskboard/board.css','board.css'],['/studio-taskboard/board.js','board.js']]);
+const mime={html:'text/html; charset=utf-8',js:'text/javascript; charset=utf-8',css:'text/css; charset=utf-8'};
+function error(status,msg){return Object.assign(new Error(msg),{status});}
+const json=(res,status,data)=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(data));};
+async function bodyOf(req){
+  if(String(req.headers['content-type']??'').split(';')[0].trim()!=='application/json')throw error(415,'请求必须是 JSON');
+  const chunks=[];let bytes=0;
+  for await(const chunk of req){bytes+=chunk.length;if(bytes>65536)throw error(413,'单次编辑不能超过 64 KiB');chunks.push(chunk);}
+  try {const b=JSON.parse(Buffer.concat(chunks).toString('utf8'));if(b===null||typeof b!=='object'||Array.isArray(b))throw 0;return b;}
+  catch {throw error(400,'请求数据无效');}
+}
+function owned(peer){return peer?.principal?.kind==='owner'&&!peer.signal?.aborted;}
+function localOrigin(ctx,req){
+  try {
+    const bound = new URL(ctx.webServer.getOrigin());
+    const dest = new URL(bound.protocol+'//'+req.headers.host);
+    const local = host => host==='localhost'||host==='[::1]'||/^127(?:\.\d{1,3}){3}$/.test(host);
+    if (!local(bound.hostname)||!local(dest.hostname)||dest.port!==bound.port||dest.username||dest.password||dest.pathname!=='/'||dest.search||dest.hash) return null;
+    return dest.origin;
+  } catch { return null; }
+}
+function titleOf(ctx,h){
+  try {
+    const live=ctx.sessions.get(h.id);
+    const p=live?ctx.sessionProjections.getProjections(live,['title']):ctx.sessionProjections.getProjectionsFromCache(h,['title'],{acceptLowerFormatVersion:true});
+    if(typeof p?.values?.title==='string' && p.values.title.trim())return p.values.title;
+  }catch{}
+  return '会话 '+String(h.id).slice(0,12);
+}
+function workspaceOf(ctx,id){const w=ctx.workspaceRegistry.get(id);if(!w)throw error(404,'此工作区不存在，请刷新。');return w;}
+function sessionRows(ctx,w){
+  const archived=new Set(ctx.workspaceRegistry.archivedSessionIds);
+  return w.getSessionHeaders().filter(h=>h.origin!=='subagent'&&!archived.has(h.id)).map(h=>({id:h.id,title:titleOf(ctx,h)}));
+}
+export function linkedEvent(store,workspaceId,sessionId,event){
+  if(event?.type!=='turn/end'||event.data?.reason?.kind!=='completed')return false;
+  const matches=store.list(workspaceId).filter(c=>c.sessionId===sessionId&&c.status==='doing');
+  // More than one active card makes intent ambiguous; explicit agent tool or human is required.
+  if(matches.length!==1)return false;
+  const c=matches[0];
+  store.submitForReview(workspaceId,c.id,{version:c.version,note:'关联会话本轮正常结束，请人工核对结果。'});return true;
+}
+export function boardHandler(ctx,store){
+  return async(req,res,peer)=>{
+    try {
+      const origin=localOrigin(ctx,req);
+      if(!owned(peer)||!origin)throw error(403,'任务看板只允许通过本机回环地址访问');
+      const u=new URL(req.url,'http://local.invalid'), p=u.pathname;
+      const projects=ctx.workspaceRegistry.list();
+      const workspaces=projects.map(w=>({id:w.id,title:w.title}));
+      const byWorkspace=new Map(workspaces.map(w=>[w.id,w]));
+      const wid=u.searchParams.get('workspace')||'';
+      const decorate=(card,workspaceId=card.workspaceId)=>{
+        const w=byWorkspace.get(workspaceId);
+        return {...card,workspaceId,workspaceTitle:w?.title??('已移除的工作区 · '+String(workspaceId).slice(0,12)),workspaceAvailable:Boolean(w)};
+      };
+      if(p==='/studio-taskboard-api/state'&&req.method==='GET'){
+        // Owner-visible tasks across all workspaces by default. The actual SQLite workspace key is
+        // authoritative. Explicit scope is retained for native draft validation and old callers.
+        if(wid){
+          const w=workspaceOf(ctx,wid);
+          return json(res,200,{workspace:w.id,workspaces,sessions:sessionRows(ctx,w).map(session=>({...session,workspaceId:w.id})),cards:store.list(w.id).map(card=>decorate(card,w.id))});
+        }
+        const sessions=projects.flatMap(w=>sessionRows(ctx,w).map(session=>({...session,workspaceId:w.id})));
+        return json(res,200,{workspace:'',workspaces,sessions,cards:store.listAll().map(card=>decorate(card))});
+      }
+      if(!['POST','PATCH','DELETE'].includes(req.method))throw error(405,'不支持此操作');
+      if(req.headers['x-board-request']!=='local'||req.headers.origin!==origin)throw error(403,'写入仅允许来自本实例的页面');
+      if(!wid||!u.searchParams.has('workspace'))throw error(400,'请明确选择工作区。');
+      const w=workspaceOf(ctx,wid), body=await bodyOf(req);
+      if(body.sessionId!=null&&!sessionRows(ctx,w).some(s=>s.id===body.sessionId))throw error(400,'关联的会话不属于当前工作区，或已归档。');
+      if(p==='/studio-taskboard-api/cards'&&req.method==='POST')return json(res,201,decorate(store.create(w.id,body),w.id));
+      const m=/^\/studio-taskboard-api\/cards\/([\w-]+)$/.exec(p);
+      if(!m)throw error(404,'未找到该接口');
+      if(req.method==='PATCH')return json(res,200,decorate(store.update(w.id,m[1],body),w.id));
+      if(req.method==='DELETE')return json(res,200,store.remove(w.id,m[1],body));
+      throw error(405,'不支持此操作');
+    }catch(e){const s=Number(e.status)||500;json(res,s,s===500?{error:'看板服务暂不可用，请查看本机终端。'}:{error:e.message});if(s===500)ctx.logger.warn('Board request failed: '+e.message);}
+  };
+}
+function locate(ctx,sid){
+  return sid&&ctx.workspaceRegistry.list().find(w=>w.sessionIds.includes(sid));
+}
+const output={schema:{type:'string'},render:(_args,s)=>[{type:'text',text:s}]};
+export async function apply(ctx){
+  if(ctx.profileContext.runtimeVersion!=='0.4.0-rc.1')throw Error('任务看板仅支持已验证的 DSH 0.4.0-rc.1。');
+  // Profile-specific data, independent of npm's removable package directory.
+  // Do not initialize workspaces or sessions, read model settings or change existing DSH state.
+  const profile=await realpath(ctx.profileContext.dir);
+  const dir=path.join(profile,'taskboard-studio-data');
+  await mkdir(dir,{recursive:true,mode:0o700});
+  if((await lstat(dir)).isSymbolicLink()||await realpath(dir)!==dir)throw Error('看板数据路径不能是符号链接。');
+  // A package reinstall must retain the existing database.
+  const store=new BoardStore(dir);
+  ctx.effect(()=>()=>store.close(),'studio: database');
+  ctx.effect(()=>ctx.webServer.register({kind:'prefix',path:'/studio-taskboard-api',auth:'required',handler:boardHandler(ctx,store)}),'studio: owner API');
+  ctx.effect(()=>ctx.webServer.register({kind:'prefix',path:'/studio-taskboard',auth:'required',handler:async(req,res,peer)=>{
+    if(!owned(peer)||!localOrigin(ctx,req))return json(res,403,{error:'任务看板只允许通过本机回环地址访问'});
+    if(!['GET','HEAD'].includes(req.method))return json(res,405,{error:'仅支持读取'});
+    const p=new URL(req.url,'http://local.invalid').pathname;
+    if(p==='/studio-taskboard'){res.writeHead(302,{Location:'/studio-taskboard/index.html'});return res.end();}
+    const file=files.get(p);if(!file)return json(res,404,{error:'资源不存在'});
+    const raw=await readFile(path.join(here,'public',file));
+    res.writeHead(200,{'Content-Type':mime[file.split('.').pop()],'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; frame-ancestors 'self'; object-src 'none'; base-uri 'none'; form-action 'none'"});
+    res.end(req.method==='HEAD'?null:raw);
+  }}),'studio: board page');
+  ctx.on('session/event',(session,event)=>{
+    if(event.type!=='turn/end'||event.data?.reason?.kind!=='completed')return;
+    try {const w=locate(ctx,session.id);if(w)linkedEvent(store,w.id,session.id,event);}catch(e){ctx.logger.warn('Board did not move a linked card: '+e.message);}
+  },{global:true});
+  ctx.tools.register(defineTool({name:'studio_my_cards',host:'independent',description:'Read task cards explicitly linked to your current DSH session. Does not list other sessions or workspaces.',parameters:{},output,isConcurrencySafe:()=>true,execute:async(_args,exec)=>{
+    const id=exec.agent?.session?.id,w=locate(ctx,id);
+    return JSON.stringify(w?store.list(w.id).filter(c=>c.sessionId===id).map(({id,title,description,status,version,checklist})=>({id,title,description,status,version,checklist})):[]);
+  }}));
+  ctx.tools.register(defineTool({name:'studio_submit_review',host:'independent',description:'Submit a linked in-progress task for human review with evidence. Cannot accept, finish, or edit cards.',parameters:{id:{type:'string',required:true},version:{type:'integer',required:true},note:{type:'string',required:true}},output,isConcurrencySafe:()=>false,execute:async(args,exec)=>{
+    const sid=exec.agent?.session?.id,w=locate(ctx,sid),c=w&&store.list(w.id).find(c=>c.id===args.id&&c.sessionId===sid);
+    if(!c)throw Error('Card is not linked to this session.');
+    const row=store.submitForReview(w.id,c.id,{version:args.version,note:args.note});return JSON.stringify({id:row.id,status:row.status,version:row.version});
+  }}));
+}

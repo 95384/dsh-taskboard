@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>DSH 任务看板</title>
+  <link rel="stylesheet" href="board.css">
+  <script type="module" src="board.js"></script>
+</head>
+<body>
+  <svg class="sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="i-board" viewBox="0 0 24 24"><path d="M4 5h4v10H4zm6 0h4v14h-4zm6 0h4v7h-4z"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></symbol>
+    <symbol id="i-workspace" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/></symbol>
+    <symbol id="i-link" viewBox="0 0 24 24"><path d="m10 14 4-4m-5 7-1 1a4 4 0 0 1-6-6l4-4a4 4 0 0 1 6 0m3-1 1-1a4 4 0 0 1 6 6l-4 4a4 4 0 0 1-6 0" transform="translate(1 0) scale(.92)"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h13m-5-5 5 5-5 5"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0 0 5M20 4v6h-6"/></symbol>
+    <symbol id="i-list" viewBox="0 0 24 24"><path d="m3 7 2 2 3-4m3 2h9M3 14h5v5H3zm8 2h9"/></symbol>
+    <symbol id="i-open" viewBox="0 0 24 24"><path d="M13 4h7v7m-10 3L20 4M9 5H5a1 1 0 0 0-1 1v13a1 1 0 0 0 1 1h13a1 1 0 0 0 1-1v-4"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
+  </svg>
+  <main id="app" class="app">
+    <header class="topbar">
+      <div class="identity"><span class="brandmark"><svg class="icon" aria-hidden="true"><use href="#i-board"/></svg></span><span>DSH 任务看板</span></div>
+      <div class="project"><svg class="icon" aria-hidden="true"><use href="#i-workspace"/></svg><span id="project-count">全部项目</span></div>
+    </header>
+    <section class="intro">
+      <div><p class="eyebrow"><span></span>全部项目 / BOARD</p><h1>任务看板</h1><p class="summary" id="summary">正在读取任务…</p></div>
+      <button type="button" class="primary" id="new" disabled><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>新建任务</button>
+    </section>
+    <section aria-label="筛选任务" class="filters">
+      <label class="search"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><span class="sr-only">搜索任务</span><input id="search" type="search" placeholder="搜索标题或描述…" autocomplete="off"></label>
+      <label class="filter-label"><span class="sr-only">筛选优先级</span><select id="priority-filter"><option value="">全部优先级</option><option value="high">高优先级</option><option value="normal">普通优先级</option><option value="low">低优先级</option></select></label>
+      <button id="reset" type="button" class="plain" hidden>清除筛选</button>
+      <button id="refresh" class="icon-btn refresh" type="button" title="刷新看板" aria-label="刷新看板"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg></button>
+    </section>
+    <div class="notice" id="page-error" role="alert" hidden></div>
+    <section id="lanes" class="lanes" aria-label="按状态分组的任务" aria-busy="true"></section>
+    <footer class="foot"><span>拖动卡片可更改状态，也可在任务详情中选择状态。</span><span class="status-text" id="sync-indicator"></span></footer>
+  </main>
+  <div id="announce" class="sr-only" role="status" aria-live="polite"></div>
+  <dialog id="editor" aria-labelledby="editor-heading">
+    <form id="card-form">
+      <header class="dialog-head"><div><p class="eyebrow">任务 / CARD</p><h2 id="editor-heading">新建任务</h2></div><button type="button" class="icon-btn" id="close-editor" aria-label="关闭详情"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></header>
+      <div class="dialog-body">
+        <div class="notice" id="form-error" role="alert" hidden></div>
+        <p class="notice" id="project-unavailable" role="status" hidden>此任务所属项目已不可用。可以查看历史记录，但暂不能编辑、删除或打开会话。</p>
+        <label id="project-field" class="field">所属项目 <select id="workspace" required></select></label>
+        <label class="field">任务标题 <input id="title" required maxlength="200" placeholder="这项任务要完成什么？" autocomplete="off"></label>
+        <label class="field">描述 <textarea id="description" rows="3" maxlength="12000" placeholder="补充背景、预期结果或验收标准"></textarea></label>
+        <div class="pair">
+          <label class="field">状态 <select id="status"><option value="todo">待办</option><option value="doing">进行中</option><option value="review">待验收</option><option value="done">已完成</option></select></label>
+          <label class="field">优先级 <select id="priority"><option value="normal">普通</option><option value="high">高</option><option value="low">低</option></select></label>
+        </div>
+        <div class="field"><label for="session">关联已有会话</label><div class="session-row"><select id="session"></select><button id="open-session" type="button" class="secondary small" hidden><svg class="icon" aria-hidden="true"><use href="#i-open"/></svg>打开会话</button></div><p id="session-hint" class="empty-hint" hidden>原关联会话已归档或不可用，选择其他会话或取消关联并保存后即可继续。</p></div>
+        <section id="compose-section" hidden><button type="button" id="compose" class="secondary small"><svg class="icon" aria-hidden="true"><use href="#i-open"/></svg><span id="compose-label">在 DSH 起草任务</span></button><p id="compose-hint" class="empty-hint">只起草，不自动发送。</p></section>
+        <section class="list-section" aria-labelledby="check-heading"><div class="section-head"><h3 id="check-heading">检查清单 <span id="check-count"></span></h3><button type="button" id="add-check" class="plain">＋ 添加项目</button></div><div id="checklist"></div><p id="check-empty" class="empty-hint">可用检查项记录交付前需要核对的内容。</p></section>
+        <details id="history-section"><summary>变更记录 <span id="history-count"></span></summary><ol id="history"></ol></details>
+      </div>
+      <footer class="dialog-foot"><button type="button" class="plain danger" id="delete" hidden>删除任务</button><div class="foot-actions"><button type="button" class="secondary" id="cancel">取消</button><button type="submit" class="primary" id="save">创建任务</button></div></footer>
+    </form>
+  </dialog>
+  <dialog id="confirm" aria-labelledby="confirm-heading" aria-describedby="confirm-text">
+    <div class="confirm-body"><p class="eyebrow">操作确认</p><h2 id="confirm-heading"></h2><p id="confirm-text"></p><div class="foot-actions"><button type="button" id="confirm-no" class="secondary" autofocus>返回</button><button type="button" id="confirm-yes" class="primary">确认</button></div></div>
+  </dialog>
+</body>
+</html>

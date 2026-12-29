@@ -1,0 +1,12 @@
+# 来源与许可
+
+## 运行依赖
+- 官方指引：[DeepSeek Harness Web 快速开始](https://deepseek-harness.github.io/deepseek-harness/guide/quickstart)、[第一个插件](https://deepseek-harness.github.io/deepseek-harness/develop/basic/)、[打包与安装插件](https://deepseek-harness.github.io/deepseek-harness/develop/basic/publish)。
+- 对照源码：[deepseek-ai/deepseek-harness @ a27af8b](https://github.com/deepseek-ai/deepseek-harness/tree/a27af8b2726eccfcbdbffc1c79b5100248bb81bc)。这是核对架构时的源码快照；插件的测试宿主为固定发布版 `@deepseek-ai/dsh@0.4.0-rc.1` 及其运行时，不声称 npm 包逐字等同于该提交。
+- 官方 DSH 采用 MIT；本插件不重新分发官方运行时；保留官方来源的 [官方许可证](licenses/deepseek-harness-MIT.txt) 与[上游第三方通知](licenses/deepseek-harness-THIRD_PARTY_NOTICES.md)。官方宿主保留自身及依赖的许可。本项目不是 DeepSeek 官方插件。
+
+## 产品参考（未引入代码）
+- [cloader/dsh-taskboard @ 994b1d9](https://github.com/cloader/dsh-taskboard/tree/994b1d9ded5c53c9cfea7fcee2679370d0ca7e5a)：参考工作区隔离、关联会话、验收清单、提交验收和版本冲突保护；本版另外核对其 [原生面板交互](https://github.com/cloader/dsh-taskboard/blob/994b1d9ded5c53c9cfea7fcee2679370d0ca7e5a/src/client/official-panel.tsx) 使用官方 DSH sidebar.panellist/main 槽位，自行实现同类主工作区导航。仓库的 [MITNC-1.0 条款](https://github.com/cloader/dsh-taskboard/blob/994b1d9ded5c53c9cfea7fcee2679370d0ca7e5a/LICENSE) **不是**普通 MIT。本项目未复制该项目实现、素材或样式，也不安装该插件。
+- [Alma Board 设计说明 @ 848e56a](https://github.com/yetone/alma/blob/848e56a778db674511ba21becc330d961e0902a3/docs/board.md)：参考“任务卡 ↔ 会话”和正常结束后待人验收的工作流。未引入 Alma 包或实现，未移植自动派单器。
+
+看板数据模型、交互界面、集成代码与测试在本项目内独立实现。
