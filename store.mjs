@@ -16,7 +16,7 @@ export class BoardError extends Error {
 const fail = (status, message) => { throw new BoardError(status, message); };
 const mutable = ['title', 'description', 'executionPrompt', 'status', 'priority', 'checklist', 'sessionId', 'modelSelection'];
 const transitions = {
-  todo: ['doing'], doing: ['todo', 'review'], review: ['done'], done: ['doing'],
+  todo: ['doing'], doing: ['todo', 'review'], review: ['done'], done: ['todo'],
 };
 const statusLabel = { todo: '待办', doing: '进行中', review: '待验收', done: '已完成' };
 const priorityLabel = { low: '低', normal: '普通', high: '高' };
@@ -139,8 +139,8 @@ function humanEvent(card, next, changed) {
   const parts = [];
   if (changed.includes('status')) parts.push(card.status === 'review' && next.status === 'done'
     ? '人工验收通过：待验收 → 已完成'
-    : card.status === 'done' && next.status === 'doing'
-      ? '人工重新打开：已完成 → 进行中'
+    : card.status === 'done' && next.status === 'todo'
+      ? '人工重新打开：已完成 → 待办'
       : `${statusLabel[card.status]} → ${statusLabel[next.status]}`);
   if (changed.includes('title')) parts.push('修改了标题');
   if (changed.includes('description')) parts.push('修改了说明');
@@ -281,8 +281,11 @@ export class BoardStore {
     if (!Object.keys(changes).length) fail(400, '没有要修改的字段。');
     return this.#tx(true, () => {
       const card = this.#find(key, id, version);
-      if (card.status === 'done' && (changes.status !== 'doing' || Object.keys(changes).length !== 1))
-        fail(409, '已完成的任务须先重新打开，再编辑。');
+      // Reopening is an explicit passive owner action. A completed task
+      // returns to todo, preserving its execution and all session records;
+      // neither reopening nor status mutation initiates a new dispatch.
+      if (card.status === 'done' && (changes.status !== 'todo' || Object.keys(changes).length !== 1))
+        fail(409, '已完成的任务须先重新打开到待办，再编辑或提交返工反馈。');
       const next = { ...card, ...changes };
       const changed = Object.keys(changes).filter(k => JSON.stringify(changes[k]) !== JSON.stringify(card[k]));
       if (!changed.length) return { ...card, history: this.#history(id) };
@@ -294,8 +297,8 @@ export class BoardStore {
         fail(409, '此任务须等待对应官方执行正常结束，不能手动跳过执行核验。');
       if (card.status === 'review' && next.status === 'doing')
         fail(409, '退回返工须提交人工反馈，并在原会话中继续执行。');
-      if (card.status === 'doing' && next.status === 'todo' && card.execution?.phase === 'finished')
-        fail(409, '已重新打开的任务须填写反馈后返工，不能退回待办。');
+      if (card.status === 'todo' && next.status === 'doing' && card.execution?.phase === 'finished')
+        fail(409, '已重新打开的任务须填写反馈，并通过原会话返工继续执行。');
       if (changed.includes('status') && !transitions[card.status].includes(next.status))
         fail(409, '不能直接转到该状态。请按待办、进行中、待验收、已完成的顺序推进。');
       if (next.status === 'done' && (card.checklist.some(i => !i.done) || next.checklist.some(i => !i.done)))

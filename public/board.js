@@ -28,7 +28,7 @@ const stages = {
   todo:   {label:'待办', next:'doing', action:'开始执行', accepts:['doing'], empty:'暂无待办任务'},
   doing:  {label:'进行中', next:'review', action:'提交验收', accepts:['todo','review'], empty:'暂无进行中的任务'},
   review: {label:'待验收', next:'done', action:'人工验收', accepts:['doing','done'], empty:'暂无待验收任务'},
-  done:   {label:'已完成', next:'doing', action:'重新打开', accepts:['doing'], empty:'暂无已完成任务'}
+  done:   {label:'已完成', next:'todo', action:'重新打开', accepts:['todo'], empty:'暂无已完成任务'}
 };
 const priorities = {high:'高优先级', normal:'普通', low:'低优先级'};
 const insideHarness = window.parent !== window;
@@ -63,7 +63,7 @@ function executionAction(c) {
   if (!editable(c) || c.status !== 'todo' && c.status !== 'doing') return null;
   const phase = c.execution?.phase;
   if (!phase) return {label:'开始执行'};
-  if (phase === 'finished') return {label:'填写修改意见',rework:true};
+  if (phase === 'finished') return {label:c.status==='todo'?'开始执行':'填写修改意见',rework:true};
   if (phase === 'failed' || phase === 'canceled') return {label:'重试执行',retry:true};
   if (phase === 'preparing' || phase === 'uncertain') return {label:'恢复核验',resume:true};
   return null;
@@ -71,8 +71,7 @@ function executionAction(c) {
 function allowedTargets(c) {
   if (!editable(c) || active(c)) return [];
   return (stages[c.status]?.accepts || []).filter(status =>
-    !(c.execution && c.status === 'doing' && status === 'review') &&
-    !(c.execution?.phase==='finished' && c.status==='doing' && status==='todo'));
+    !(c.execution && c.status === 'doing' && status === 'review'));
 }
 const modelValue = selection => selection ? JSON.stringify([selection.provider,selection.model]) : '';
 function catalogModel(selection) {
@@ -315,7 +314,7 @@ function renderCard(c) {
     const open = btn('','quick session-link',() => sendOpen(c),'open');
     open.title = '打开会话'; open.setAttribute('aria-label','打开会话：'+c.title); actions.append(open);
   }
-  if (act && !act.rework) {
+  if (act && (!act.rework || c.status==='todo')) {
     const advance = btn(isPending(c) ? '正在处理…' : act.label,'quick execute-action',() => execute(c));
     advance.append(icon('arrow')); advance.setAttribute('aria-label',act.label+'：'+c.title); actions.append(advance);
   } else if (!act && c.status!=='review' && allowedTargets(c).includes(stage.next)) {
@@ -671,7 +670,7 @@ function renderDetail() {
     ? (canApprove(c)?'可以确认验收，或填写修改意见退回返工。':'') + '发送修改意见只会在原关联会话发送本次文字；不会重发标题或执行 Prompt。'
     : canApprove(c) ? '如果已核对交付成果，可在这里人工验收通过。'
     : active(c) ? '任务仍在执行或等待用户；本轮结束前不能发送新的返工意见。'
-    : c.status==='done' ? '任务已验收。如需继续，请先重新打开任务。'
+    : c.status==='done' ? '任务已验收。如需继续，请先重新打开至待办，再填写修改意见。'
     : !c.sessionId || !scopedSessions(c.workspaceId).some(s=>s.id===c.sessionId) ? '返工需要可用的关联会话。'
     : ['failed','canceled'].includes(phase) ? '本次执行未成功结束。可明确重试现有任务。'
     : '待进入验收状态后，可继续发送修改意见。';

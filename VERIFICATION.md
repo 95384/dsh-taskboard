@@ -1,3 +1,51 @@
+# v1.0.11 重新打开返回待办
+
+开发前读取 GitHub 固定提交 `a04dabfaef73a17c7ee72446d38690d4a62e4ddb`（v1.0.10），
+与上一交付 31/31 文件逐字节一致。本版只修改重新打开的目标列与对应启动入口，
+数据库 schema v1 不变；不移动旧版已经在进行中的卡片、不改会话与历史。
+
+## 本版测试
+
+独立 Linux x64 云端、Node.js 24.24.0、官方 DSH npm 0.4.0-rc.1、Chromium。
+所有测试使用临时目录、合成模型或模拟数据，不连接用户的真实项目、原生 Windows 客户端或外部模型。
+
+- Node 测试 **59/59**：独立重新打开只允许 done→todo，拒绝 done→doing、联合编辑和 stale version；
+  验证原 execution、session、handoffs、comments 与历史前缀保持完全一致，只有状态、版本、更新时间和
+  新的重新打开审计事件变化。拒绝已完成或已正常执行任务直接开始/重试/恢复或通过通用 PATCH
+  提前进入进行中。重启仍待办，输入非空意见才原会话产生唯一新返工请求，纯反馈原文。
+  旧 doing+finished 和 todo+finished 无迁移，允许旧 doing 卡明确拖回待办。原状态和提示词全部回归。
+- Chromium UI fixture **通过（退出码 0，18 次 HTTP 写入、5 次模拟派发）**：按钮与拖拽
+  done→todo 只写状态，非法 done→doing 零写入；再次开始或拖入进行中只打开交接与聚焦必填意见，
+  不提前移列或派发；旧 doing+finished 刷新保留原列，可明确回待办。布局、验收、返工和搜索继续通过。
+- 官方 Desktop HTTP 认证 **3/3**；Markdown Chromium **通过**（危险 HTML/链接/图片不执行、零外部请求）。
+
+- 正式官方 DSH + Chromium，实际安装最终 v1.0.11 TGZ：**通过（退出码 0）**。
+  两种重新打开方式（展开卡片按钮、另一张已验收卡拖动）均回待办且不新增模型请求；
+  原会话、execution 数据、交接、评论与历史前缀完全一致。真正 HTTP 监听证明再次点击开始/拖入进行中
+  只打开反馈，零写入、零派发，空白禁用；直接 PATCH 做到进行中和裸 start 请求返回 409。
+  明确提交反馈才在同一原会话独立派发并正常回待验收。未返工的另一张卡跨完整官方宿主重启保持待办，
+  重启后点击开始仍只打开意见入口，不再发消息；现有正常验收、模型配置、真实等待、取消、失败重试、
+  安全 Markdown、原始意见历史全部回归。独立读取官方 DSH 持久化 user/message 共 **10 条**，
+  每个 UUID 恰好一条且逐字匹配，原任务首次 Prompt 未重发，旧描述未混入。
+  无外部模型费用，真实 Windows Electron 外壳未直接运行。
+
+包校验：最终 TGZ 的 17/17 运行文件与源码逐字一致，SHA1
+`3498742ef677650b08bb2eec8da825ca6078b7c8`。
+
+## 复验本版
+
+```sh
+node --test tests/store.test.mjs tests/host-policy.test.mjs tests/client-execution.test.mjs tests/execution.test.mjs
+npm pack --ignore-scripts
+python tests/markdown-render-smoke.py
+python tests/frontend-ui-smoke.py
+python tests/native-execution-smoke.py ./dsh-taskboard-studio-1.0.11.tgz
+```
+
+正式 Desktop HTTP 专项与测试环境准备见上一版记录。以下为上一版历史验证。
+
+---
+
 # v1.0.10 仅标题和执行 Prompt、交接内验收/返工验证
 
 开发前读取 GitHub 固定提交 `852d61012254ff13e213320957ac133a4d435694`（v1.0.9），

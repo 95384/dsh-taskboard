@@ -107,8 +107,11 @@ test('human flow enforces review, unresolved checklist, standalone reopen and se
   c = move(db, c, 'done');
   assert.match(c.history.at(-1).text, /人工验收通过/);
   blocked(409, () => db.update('w', c.id, { version: c.version, title: '绕过重开' }));
-  blocked(409, () => db.update('w', c.id, { version: c.version, status: 'doing', title: '需分步' }));
-  c = move(db, c, 'doing');
+  blocked(409, () => move(db,c,'doing'));
+  blocked(409, () => db.update('w', c.id, { version: c.version, status: 'todo', title: '需分步' }));
+  c = move(db, c, 'todo');
+  assert.equal(c.status,'todo');
+  assert.match(c.history.at(-1).text,/人工重新打开：已完成 → 待办/);
   assert.equal(db.update('w', c.id, { version: c.version, title: '可重新编辑' }).title, '可重新编辑');
 });
 
@@ -408,7 +411,9 @@ test('execution snapshots canonical task, model and actual route; owner edits ca
   assert.deepEqual(phase(reopened,c,'finished'),c);
   assert.match(c.history.at(-1).text,/人工验收通过/);
   blocked(409,()=>start(reopened,c));
-  c = move(reopened,c,'doing');
+  blocked(409,()=>move(reopened,c,'doing'));
+  c = move(reopened,c,'todo');
+  blocked(409,()=>move(reopened,c,'doing'));
   c=reopened.update('w',c.id,{version:c.version,executionPrompt:'New rework prompt'});
   blocked(409,()=>start(reopened,c));
   const rework=reopened.beginRework('w',c.id,{version:c.version,feedback:'Actual feedback only'});
@@ -938,10 +943,12 @@ test('legacy manually reviewed tasks may rework only with a real linked session;
   let done=finishTask(db,db.create('w',{title:'Finished previously',sessionId:'completed-session'}));
   done=move(db,done,'done');
   blocked(409,()=>rework(db,done,'Not reopened'));
-  const reopened=move(db,done,'doing');
+  blocked(409,()=>move(db,done,'doing'));
+  const reopened=move(db,done,'todo');
+  assert.equal(reopened.status,'todo');
   assert.deepEqual(reopened.execution,done.execution); // this only reopens, never dispatches
   blocked(409,()=>start(db,reopened));
-  blocked(409,()=>move(db,reopened,'todo'));
+  blocked(409,()=>move(db,reopened,'doing'));
   const returned=rework(db,reopened,'Fresh rework feedback');
   assert.equal(returned.execution.prompt,'Fresh rework feedback');
   assert.equal(returned.execution.sessionId,done.execution.sessionId);
@@ -1084,36 +1091,58 @@ test('two independent rework clients cannot both persist feedback for the same v
   assert.equal(winner.history.length,card.history.length+1);
 });
 
-test('legal v1.0.5 legacy todo with finished attempt can only rework in original session with exact feedback',t=>{
+test('legal legacy doing/todo rows with finished attempts remain unchanged and can rework only in original session',t=>{
   const {db,dir,open}=setup(t);
-  let c=finishTask(db,db.create('w',{title:'Legacy reopened then parked',sessionId:'original-session'}));
-  c=move(db,move(db,c,'done'),'doing');
+  let legacyDoing=finishTask(db,db.create('w',{title:'Legacy reopened',sessionId:'original-session-a'}));
+  legacyDoing=move(db,legacyDoing,'done');
+  let legacyTodo=finishTask(db,db.create('w',{title:'Legacy reopened then parked',sessionId:'original-session-b'}));
+  legacyTodo=move(db,legacyTodo,'done');
   db.close();
-  // v1.0.5 permitted doing → todo after reopening. Recreate that persisted row
-  // without making the new store rewrite the old state on read.
+  // Previous versions reopened to doing, and v1.0.5 allowed parking that
+  // task in todo. Recreate both legal old rows without passive migration.
   const raw=new DatabaseSync(join(dir,'board.sqlite'));
   try {
-    const old=JSON.parse(raw.prepare('SELECT body FROM board_cards WHERE id=?').get(c.id).body);
-    old.status='todo';
-    old.version++;
-    const at=new Date().toISOString();
-    old.updatedAt=at;
-    raw.prepare('UPDATE board_cards SET body=? WHERE id=?').run(JSON.stringify(old),c.id);
-    raw.prepare('INSERT INTO board_events(card_id,at,text) VALUES(?,?,?)').run(c.id,at,'进行中 → 待办');
+    for(const [original,status] of [[legacyDoing,'doing'],[legacyTodo,'todo']]){
+      const old=JSON.parse(raw.prepare('SELECT body FROM board_cards WHERE id=?').get(original.id).body);
+      old.status=status;
+      old.version++;
+      const at=new Date().toISOString();
+      old.updatedAt=at;
+      raw.prepare('INSERT INTO board_events(card_id,at,text) VALUES(?,?,?)').run(original.id,at,'人工重新打开：已完成 → 进行中');
+      if(status==='todo'){
+        old.version++;
+        raw.prepare('INSERT INTO board_events(card_id,at,text) VALUES(?,?,?)').run(original.id,at,'进行中 → 待办');
+      }
+      raw.prepare('UPDATE board_cards SET body=? WHERE id=?').run(JSON.stringify(old),original.id);
+    }
     const rows=raw.prepare('SELECT * FROM board_cards ORDER BY id').all();
-    const restored=open();
-    const [legacy]=restored.list('w');
-    assert.equal(legacy.status,'todo');
-    assert.equal(legacy.execution.phase,'finished');
-    assert.deepEqual(legacy.execution,c.execution);
+    const events=raw.prepare('SELECT * FROM board_events ORDER BY seq').all();
+    const restored=open(), snapshot=restored.list('w');
+    const oldDoing=snapshot.find(c=>c.id===legacyDoing.id);
+    const oldTodo=snapshot.find(c=>c.id===legacyTodo.id);
+    assert.equal(oldDoing.status,'doing');
+    assert.equal(oldTodo.status,'todo');
+    for(const [old,original] of [[oldDoing,legacyDoing],[oldTodo,legacyTodo]]){
+      assert.equal(old.execution.phase,'finished');
+      assert.deepEqual(old.execution,original.execution);
+      blocked(409,()=>start(restored,old));
+      blocked(400,()=>rework(restored,old,'   '));
+    }
     assert.deepEqual(raw.prepare('SELECT * FROM board_cards ORDER BY id').all(),rows);
-    blocked(409,()=>start(restored,legacy));
-    blocked(400,()=>rework(restored,legacy,'   '));
-    const returned=rework(restored,legacy,' Legacy-only feedback. ');
-    assert.equal(returned.status,'doing');
-    assert.equal(returned.execution.prompt,' Legacy-only feedback. ');
-    assert.equal(returned.execution.sessionId,'original-session');
-    assert.equal(returned.comments.at(-1).text,' Legacy-only feedback. ');
+    assert.deepEqual(raw.prepare('SELECT * FROM board_events ORDER BY seq').all(),events);
+    blocked(409,()=>move(restored,oldTodo,'doing'));
+    // The existing doing row is retained on read. It can now explicitly be
+    // parked in todo too, without any dispatch, if the owner chooses to.
+    const parked=move(restored,oldDoing,'todo');
+    assert.deepEqual(parked.execution,oldDoing.execution);
+    blocked(409,()=>move(restored,parked,'doing'));
+    for(const old of [parked,oldTodo]){
+      const returned=rework(restored,old,' Legacy-only feedback. ');
+      assert.equal(returned.status,'doing');
+      assert.equal(returned.execution.prompt,' Legacy-only feedback. ');
+      assert.equal(returned.execution.sessionId,old.sessionId);
+      assert.equal(returned.comments.at(-1).text,' Legacy-only feedback. ');
+    }
   } finally {raw.close();}
 });
 
@@ -1180,4 +1209,45 @@ test('v1.0.9 old preparing/uncertain dispatches retain frozen description payloa
       assert.deepEqual(retry.history.slice(0,old.history.length),old.history);
     }
   } finally {raw.close();}
+});
+
+test('explicit completed reopen is a passive standalone move to todo, preserving session, handoff, comments and execution; next execution needs feedback',t=>{
+  const {db,open}=setup(t);
+  let finished=finishTask(db,db.create('w',{title:'Previously delivered',description:'Retain old description',
+    executionPrompt:'Do not resend task prompt',sessionId:'original-session',modelSelection:model}));
+  finished=db.recordExecutionSummary('w',finished.id,finished.execution.id,'Prior real output');
+  finished=comment(db,finished,'Original human note');
+  const done=move(db,finished,'done');
+  blocked(409,()=>move(db,done,'doing'));
+  blocked(409,()=>move(db,done,'review'));
+  blocked(409,()=>db.update('w',done.id,{version:done.version,status:'todo',title:'Not standalone'}));
+  blocked(409,()=>start(db,done));
+  blocked(409,()=>rework(db,done,'Must reopen before rework'));
+  const todo=move(db,done,'todo');
+  assert.equal(todo.version,done.version+1);
+  assert.equal(todo.history.length,done.history.length+1);
+  assert.equal(todo.history.at(-1).text,'人工重新打开：已完成 → 待办');
+  assert.deepEqual({...todo,status:done.status,version:done.version,updatedAt:done.updatedAt,history:done.history},done);
+  assert.equal(todo.execution.phase,'finished');
+  assert.equal(todo.sessionId,'original-session');
+  blocked(409,()=>move(db,done,'todo')); // stale replay
+  blocked(409,()=>move(db,todo,'doing'));
+  blocked(409,()=>start(db,todo));
+  blocked(409,()=>start(db,todo,{retry:true}));
+  blocked(409,()=>resume(db,todo));
+  blocked(400,()=>rework(db,todo,''));
+  db.close();
+  const restored=open();
+  assert.deepEqual(restored.list('w'),[todo]);
+  const feedback='  仅修改实际交付的第三项。\n ';
+  const active=rework(restored,todo,feedback);
+  assert.equal(active.status,'doing');
+  assert.equal(active.execution.phase,'preparing');
+  assert.equal(active.execution.kind,'rework');
+  assert.equal(active.execution.prompt,feedback);
+  assert.notEqual(active.execution.id,todo.execution.id);
+  assert.equal(active.execution.sessionId,todo.sessionId);
+  assert.equal(active.comments.length,todo.comments.length+1);
+  assert.deepEqual(active.handoffs,todo.handoffs);
+  assert.deepEqual(active.history.slice(0,todo.history.length),todo.history);
 });

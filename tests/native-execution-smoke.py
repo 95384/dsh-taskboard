@@ -2,7 +2,7 @@
 No real provider/model calls; the one-off test profile disables built-in network
 adapters and enables only a local test adapter. Install real DSH 0.4.0-rc.1,
 playwright/Chromium; set DSH_TEST_CLI and CHROMIUM_PATH, then run:
-  python tests/native-execution-smoke.py /path/to/dsh-taskboard-studio-1.0.10.tgz
+  python tests/native-execution-smoke.py /path/to/dsh-taskboard-studio-1.0.11.tgz
 """
 import os, sys, re, socket, time, json, signal, subprocess, tempfile, uuid, shutil, hashlib
 from pathlib import Path
@@ -139,7 +139,7 @@ def assert_feedback_chat(board,title,roles,texts):
 
 def persisted(card):
     return (card['status'],card.get('sessionId'),(card.get('execution') or {}).get('id'),card.get('handoffs',[]),card.get('comments',[]),
-            card.get('description',''),card.get('executionPrompt',''))
+            card.get('description',''),card.get('executionPrompt',''),card.get('history',[]))
 
 def verify_message(attestations,record,call,expected):
     # Provider receives one exact user text block. The persisted attempt's
@@ -672,27 +672,65 @@ def acceptance(browser,origin,login,log):
         assert_feedback_chat(board,detailtitle,['assistant','user','assistant','user','assistant'],
              [expected_summary(detailtitle,detailtitle),feedback,expected_summary(detailtitle,feedback),feedback2,expected_summary(detailtitle,feedback2)])
         print('PASS: actual failed feedback retry is a fresh request ID but identical saved feedback in same session, with only one human bubble per sent revision.',flush=True)
-        # Reopening an already accepted card is non-dispatching. Its previous
-        # finished attempt requires feedback rather than an ordinary start.
+        # Reopening an accepted card returns it to TODO, with the exact
+        # previous conversation, attempt, handoff and audit history preserved.
+        # The legacy done→doing shortcut must no longer modify the card.
+        reopen_baseline=card_of(page,first);reopen_calls=read_calls(log)
+        wrong_reopen=api_write(page,reopen_baseline,'',{'version':reopen_baseline['version'],'status':'doing'},'PATCH')
+        assert wrong_reopen['status']==409,wrong_reopen
         board_action(board,first,label='重新打开')
         if board.locator('#confirm').is_visible():board.locator('#confirm-yes').click()
         expect(board.locator('#detail')).not_to_be_visible()
-        reopened=await_field(page,first,lambda c:c['status']=='doing')
-        assert reopened['execution']['id']==accepted['execution']['id']
-        assert len(calls_for(log,first))==1
+        reopened=await_field(page,first,lambda c:c['status']=='todo')
+        assert reopened['sessionId']==reopen_baseline['sessionId'] and reopened['execution']==reopen_baseline['execution']
+        assert reopened['handoffs']==reopen_baseline['handoffs'] and reopened['comments']==reopen_baseline['comments']
+        assert reopened['history'][:len(reopen_baseline['history'])]==reopen_baseline['history']
+        assert reopened['version']==reopen_baseline['version']+1
+        assert read_calls(log)==reopen_calls
         raw_start=api_write(page,reopened,'start',{'version':reopened['version']})
         assert raw_start['status']==409,raw_start
-        expect(board.locator('.lane[data-status="doing"]').locator('article[data-id="'+reopened['id']+'"]')).to_be_visible(timeout=15000)
-        reopened_tile=no_review_shortcuts(board,first)
-        assert not reopened_tile.get_by_role('button',name='填写修改意见：'+first,exact=True).count()
-        detail(board,first)
-        expect(board.locator('#detail-feedback')).to_be_visible()
-        expect(board.locator('#feedback-approve')).not_to_be_visible()
-        assert len(calls_for(log,first))==1
+        raw_doing=api_write(page,reopened,'',{'version':reopened['version'],'status':'doing'},'PATCH')
+        assert raw_doing['status']==409,raw_doing
+        expect(board.locator('.lane[data-status="todo"]').locator('article[data-id="'+reopened['id']+'"]')).to_be_visible(timeout=15000)
+        # Both the new TODO Start control and a TODO→doing drag only open
+        # feedback. They must cause no board write (not merely no model call)
+        # and leave the same prior attempt, version, and TODO status.
+        reopen_writes=[]
+        def captured_write(req):
+            if '/studio-taskboard-api/' in req.url and req.method!='GET':
+                reopen_writes.append((req.method,req.url.split('/studio-taskboard-api/')[1].split('?')[0]))
+        page.on('request',captured_write)
+        try:
+            board_action(board,first,label='开始执行')
+            expect(board.locator('#detail')).to_be_visible()
+            expect(board.locator('#detail-feedback')).to_be_focused()
+            expect(board.locator('#detail .detail-status')).to_have_text('待办')
+            expect(board.locator('#feedback-approve')).not_to_be_visible()
+            expect(board.locator('#feedback-send')).to_be_disabled()
+            assert_markdown(board.locator('#detail-messages .chat-message[data-role="assistant"]'),reopened['handoffs'][0]['text'])
+            assert card_of(page,first)['version']==reopened['version']
+            close_detail(board)
+            tile=expand(board,first)
+            tile.drag_to(board.locator('.lane[data-status="doing"]'))
+            expect(board.locator('#detail')).to_be_visible()
+            expect(board.locator('#detail-feedback')).to_be_focused()
+            expect(board.locator('#detail .detail-status')).to_have_text('待办')
+            expect(board.locator('#feedback-send')).to_be_disabled()
+            board.locator('#detail-feedback').fill('  \n ')
+            expect(board.locator('#feedback-send')).to_be_disabled()
+            same=card_of(page,first)
+            assert same['status']=='todo' and same['version']==reopened['version'] and same['execution']==reopened['execution']
+            assert same['sessionId']==reopened['sessionId'] and same['handoffs']==reopened['handoffs'] and same['history']==reopened['history']
+            assert not reopen_writes,reopen_writes
+            assert read_calls(log)==reopen_calls
+        finally:
+            page.remove_listener('request',captured_write)
+        print('PASS: reopen button done→todo preserves original conversation/attempt/logs; start click and drag→doing only open feedback; blank input disabled, no board write or model dispatch.',flush=True)
         feedback3='Please adjust the tone for a concise handoff.'
         send_feedback(board,feedback3)
         revived=await_new_attempt(page,first,reopened['execution']['id'],'finished')
         assert revived['sessionId']==accepted['sessionId'] and revived['status']=='review'
+        assert revived['execution']['kind']=='rework'
         revived_calls=calls_body(log,feedback3)
         assert len(revived_calls)==1
         verify_message(attestations,revived,revived_calls[0],feedback3)
@@ -702,7 +740,22 @@ def acceptance(browser,origin,login,log):
         final_accepted=await_field(page,first,lambda c:c['status']=='done')
         assert final_accepted['execution']['id']==revived['execution']['id']
         assert len(calls_body(log,feedback3))==1
-        print('PASS: done→doing reopening sends nothing and needs exact feedback; reworked card ends review until explicit human acceptance.',flush=True)
+        # Independently exercise legal done→todo DRAG rather than the button.
+        # Keep this reopened task pending across a full official host restart
+        # to prove reopening alone never creates or replays model work.
+        approve(board,dragtitle)
+        drag_accepted=await_field(page,dragtitle,lambda c:c['status']=='done')
+        before_drag=read_calls(log)
+        drag_card=expand(board,dragtitle)
+        drag_card.drag_to(board.locator('.lane[data-status="todo"]'))
+        dragged_reopened=await_field(page,dragtitle,lambda c:c['status']=='todo')
+        expect(board.locator('.lane[data-status="todo"]').locator('article[data-id="'+dragged_reopened['id']+'"]')).to_be_visible(timeout=15000)
+        expect(board.locator('#detail')).not_to_be_visible()
+        assert dragged_reopened['sessionId']==drag_accepted['sessionId'] and dragged_reopened['execution']==drag_accepted['execution']
+        assert dragged_reopened['handoffs']==drag_accepted['handoffs'] and dragged_reopened['comments']==drag_accepted['comments']
+        assert dragged_reopened['history'][:len(drag_accepted['history'])]==drag_accepted['history']
+        assert read_calls(log)==before_drag
+        print('PASS: explicit feedback alone sends exact same-session new user request and returns to review; independent done→todo drag preserves logs and old attempt without a model call; remains pending for restart.',flush=True)
         failed='Fixture failure '+uuid.uuid4().hex[:5]
         board.locator('#refresh').click()
         initial_failure_prompt='Initial custom execution prompt.'
@@ -867,7 +920,17 @@ def run(tgz):
                         assert_feedback_chat(board,reworked['title'],['assistant','user','assistant','user','assistant'],
                            [reworked['handoffs'][0]['text'],feedback_comments(reworked)[0]['text'],
                             reworked['handoffs'][1]['text'],feedback_comments(reworked)[1]['text'],reworked['handoffs'][2]['text']])
+                        still_todo=next(c for c in state(page)['cards'] if c['title'].startswith('Fixture drag '))
+                        assert still_todo['status']=='todo' and still_todo['execution']['phase']=='finished'
+                        restart_writes=[]
+                        page.on('request',lambda req:restart_writes.append(req.method) if '/studio-taskboard-api/' in req.url and req.method!='GET' else None)
+                        board_action(board,still_todo['title'],label='开始执行')
+                        expect(board.locator('#detail-feedback')).to_be_focused()
+                        expect(board.locator('#detail .detail-status')).to_have_text('待办')
+                        assert card_of(page,still_todo['title'])['version']==still_todo['version']
+                        close_detail(board)
                         page.wait_for_timeout(1500)
+                        assert not restart_writes,restart_writes
                         assert read_calls(log)==observed_before,'Restart/poll invoked a model again'
                         assert not fixture_network,fixture_network
                         print('PASS: full official Host restart retains accepted/review states and linked attempt IDs, no duplicate dispatch.',flush=True)
@@ -875,4 +938,4 @@ def run(tgz):
                 verify_official_user_messages(base,attestations)
             finally:browser.close()
 
-if __name__=='__main__':run(Path(sys.argv[1] if len(sys.argv)>1 else ROOT/'dsh-taskboard-studio-1.0.10.tgz').resolve())
+if __name__=='__main__':run(Path(sys.argv[1] if len(sys.argv)>1 else ROOT/'dsh-taskboard-studio-1.0.11.tgz').resolve())

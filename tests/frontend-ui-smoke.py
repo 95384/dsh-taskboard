@@ -70,7 +70,7 @@ def run(top,url):
                 if m=="POST":
                     if action=="rework":
                         assert set(body)=={"version","feedback"} and body["feedback"].strip()
-                        assert c["sessionId"] and (c["status"]=="review" or c["status"]=="doing" and c["execution"]["phase"]=="finished")
+                        assert c["sessionId"] and (c["status"]=="review" or c["status"] in ("todo","doing") and c["execution"]["phase"]=="finished")
                         if failure["rework"]=="before":
                             failure["rework"]=None;route.abort();return
                         aid="rework-"+str(len(reworks)+1); reworks.append(dict(body))
@@ -85,6 +85,8 @@ def run(top,url):
                         c["version"]+=1;result=c
                 elif m=="PATCH":
                     assert not (c["status"] in ("todo","review") and body.get("status")=="doing"), "Start/rework must not PATCH status"
+                    if c["status"]=="done" and "status" in body:
+                        assert body["status"]=="todo" and set(body)=={"version","status"}, "Reopen must be passive done→todo"
                     result={**c,**body,"version":c["version"]+1};rows[idx]=result
                 else:
                     assert m=="DELETE";rows.pop(idx);result={}
@@ -367,19 +369,49 @@ def run(top,url):
     expect(q("#feedback-approve")).to_be_hidden();close_detail()
     edit_card(a.locator(".card-title"));expect(q("#title")).to_be_disabled();expect(q("#status")).to_be_disabled()
     page.click("#cancel");close_detail()
+    snapshot=json.loads(json.dumps(state["A"][0]))
     a.get_by_role("button",name="重新打开：<img onerror=test> 甲任务").click()
-    expect(q("[data-status=doing] .card[data-workspace=A]")).to_have_count(1)
-    assert not a.locator(".execute-action,.rework-action").count()
+    expect(q("[data-status=todo] .card[data-workspace=A]")).to_have_count(1)
+    assert writes[-1][2]=={"version":snapshot["version"],"status":"todo"}
+    for key in ("sessionId","execution","comments","handoffs","history","executionPrompt"):
+        assert state["A"][0][key]==snapshot[key], key
     assert len(executions)==1, "Manual reopen must not dispatch"
-    view_card(a);expect(q("#detail-feedback")).to_be_visible();expect(q("#feedback-approve")).to_be_hidden()
+    expect(a.locator(".execute-action")).to_have_text("开始执行")
+    before_reopen_feedback=len(writes)
+    a.locator(".execute-action").click()
+    expect(q("#detail-feedback")).to_be_focused()
+    assert state["A"][0]["status"]=="todo" and len(writes)==before_reopen_feedback and len(executions)==1
+    close_detail()
+    a.drag_to(q("[data-status=doing]"));expect(q("#detail-feedback")).to_be_focused()
+    assert state["A"][0]["status"]=="todo" and len(writes)==before_reopen_feedback and len(executions)==1
     second="重新打开后继续修改"
     page.fill("#detail-feedback",second);failure["rework"]="after";page.click("#feedback-send")
     expect(q("#detail-action-status")).to_contain_text("本次修改意见已记录")
     expect(q("#detail-feedback")).to_have_value("")
     assert len(reworks)==2 and reworks[1]["feedback"]==second and len(executions)==1
+    assert state["A"][0]["sessionId"]==snapshot["sessionId"]
     state["A"][0].update(status="review",version=state["A"][0]["version"]+1)
     state["A"][0]["execution"]["phase"]="finished"
-    expect(q("#detail .detail-phase")).to_have_text("待验收",timeout=8000);close_detail()
+    expect(q("#detail .detail-phase")).to_have_text("待验收",timeout=8000)
+    page.click("#feedback-approve");page.click("#confirm-yes");expect(q("[data-status=done] .card[data-workspace=A]")).to_have_count(1)
+    close_detail();before_drag=len(writes)
+    # Invalid completed→doing drag must do nothing. Completed→todo performs a single passive write.
+    a.drag_to(q("[data-status=doing]"));expect(q("[data-status=done] .card[data-workspace=A]")).to_have_count(1)
+    assert len(writes)==before_drag
+    a.drag_to(q("[data-status=todo]"));expect(q("[data-status=todo] .card[data-workspace=A]")).to_have_count(1)
+    assert len(writes)==before_drag+1 and writes[-1][2]["status"]=="todo" and len(executions)==1
+    expect(q("#detail")).to_be_hidden()
+    # Legacy doing+finished rows remain in their old column and can enter feedback via detail.
+    state["A"][0]["status"]="doing";state["A"][0]["version"]+=1;page.click("#refresh")
+    expect(q("[data-status=doing] .card[data-workspace=A]")).to_have_count(1)
+    assert not a.locator(".execute-action").count()
+    view_card(a);expect(q("#detail-feedback")).to_be_visible();close_detail()
+    assert len(executions)==1
+    before_park=len(writes);a.drag_to(q("[data-status=todo]"))
+    expect(q("[data-status=todo] .card[data-workspace=A]")).to_have_count(1)
+    assert len(writes)==before_park+1 and writes[-1][2]["status"]=="todo" and len(executions)==1
+    expect(q("#detail")).to_be_hidden()
+    expect(a.locator(".execute-action")).to_have_text("开始执行")
 
     # Drag an unrelated pending task into doing, and explicitly retry/verify.
     expect(b).to_have_attribute("data-expanded","false")
@@ -431,7 +463,7 @@ def run(top,url):
     projects.pop("A");page.click("#refresh");expect(q("#project-count")).to_contain_text("1 个可用")
     page.click("#new");expect(q("#workspace")).to_have_value("B");expect(q("#workspace")).to_be_disabled();page.click("#cancel")
     assert len(executions)==5 and len(reworks)==2 and not errors, errors
-    print(f"PASS: title/Prompt-only UI and search, legacy description retained but hidden without fallback, chat-only approval/rework and safe drag focus, readonly detail/edit status, safe assistant Markdown and plain human text, equal empty/card row heights and inline geometry at 1200/820/760/360, compact default, keyboard/body toggle, explicit detail, retained expansion, wide read detail, real wait, chronological chat bubbles, genuine handoff, explicit rework/drag/focus, conflict and network uncertainty, cancel ack, global board, exact execution Prompt field, model and reasoning, explicit start click/drop/detail, retry/resume, review, scoped sessions, conflict and mobile. {len(writes)} writes, {len(executions)} simulated dispatches (no models).")
+    print(f"PASS: passive reopen to todo, feedback-only restart and drag, legacy doing+finished support, title/Prompt-only UI and search, legacy description retained but hidden without fallback, chat-only approval/rework and safe drag focus, readonly detail/edit status, safe assistant Markdown and plain human text, equal empty/card row heights and inline geometry at 1200/820/760/360, compact default, keyboard/body toggle, explicit detail, retained expansion, wide read detail, real wait, chronological chat bubbles, genuine handoff, explicit rework/drag/focus, conflict and network uncertainty, cancel ack, global board, exact execution Prompt field, model and reasoning, explicit start click/drop/detail, retry/resume, review, scoped sessions, conflict and mobile. {len(writes)} writes, {len(executions)} simulated dispatches (no models).")
 
 
 if __name__=="__main__":
