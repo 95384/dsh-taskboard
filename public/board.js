@@ -42,7 +42,8 @@ const expandedCards = new Set();
 const cardKey = c => JSON.stringify([c.workspaceId,c.id]);
 let detailRef = null, detailSignature = '', suppressClickUntil = 0, suppressClickKey = '', checklistSaving = false;
 const detailCard = () => detailRef && data.cards.find(c => c.id === detailRef.id && c.workspaceId === detailRef.workspaceId);
-const canCancel = c => editable(c) && (['submitted','running','waiting'].includes(c.execution?.phase) ||
+const deleting = c => ['pending','uncertain'].includes(c?.deletion?.phase);
+const canCancel = c => editable(c) && !deleting(c) && (['submitted','running','waiting'].includes(c.execution?.phase) ||
   c.execution?.phase==='uncertain' && !!c.sessionId);
 let catalog = {groups:[], defaultSelection:null, unavailableReason:''}, catalogReady = false;
 let dispatching = null, bridgeError = '';
@@ -53,17 +54,19 @@ function phaseLabel(c, phase) {
 }
 const activePhases = new Set(['preparing','submitted','running','waiting','uncertain']);
 const active = c => activePhases.has(c?.execution?.phase);
-const blockedFields = c => !!c && (!editable(c) || c.status === 'done' || active(c));
+const blockedFields = c => !!c && (!editable(c) || c.status === 'done' || active(c) || deleting(c));
 const isPending = c => !!dispatching && c?.id === dispatching.cardId && c?.workspaceId === dispatching.workspaceId;
+const deleteBlockedExecution = c => active(c) || c?.status==='doing'&&!c.execution;
+const canDelete = c => editable(c) && !deleteBlockedExecution(c) && !isPending(c);
 function canRework(c) {
-  if (!editable(c) || !c.sessionId || !scopedSessions(c.workspaceId).some(s=>s.id===c.sessionId)) return false;
+  if (!editable(c) || deleting(c) || !c.sessionId || !scopedSessions(c.workspaceId).some(s=>s.id===c.sessionId)) return false;
   const phase=c.execution?.phase;
   if (phase==='finished' && c.execution.sessionId!==c.sessionId) return false;
   return c.status==='review' && (!phase||phase==='finished') ||
     ['todo','doing'].includes(c.status) && phase==='finished';
 }
 function executionAction(c) {
-  if (!editable(c) || c.status !== 'todo' && c.status !== 'doing') return null;
+  if (!editable(c) || deleting(c) || c.status !== 'todo' && c.status !== 'doing') return null;
   const phase = c.execution?.phase;
   if (!phase) return {label:'开始执行'};
   if (phase === 'finished') return {label:c.status==='todo'?'开始执行':'填写修改意见',rework:true};
@@ -72,7 +75,7 @@ function executionAction(c) {
   return null;
 }
 function allowedTargets(c) {
-  if (!editable(c) || active(c)) return [];
+  if (!editable(c) || active(c) || deleting(c)) return [];
   return (stages[c.status]?.accepts || []).filter(status =>
     !(c.execution && c.status === 'doing' && status === 'review'));
 }
@@ -149,9 +152,9 @@ function controlState() {
   el('new').disabled = !loaded || !data.workspaces.length || loading || changing;
   el('workspace').disabled = !!current || loading || changing || data.workspaces.length === 1;
   const blocked = changing || loading || conflict || !loaded || (current && !editable(current));
-  el('save').disabled = blocked || !editorWorkspace();
-  el('delete').disabled = blocked || active(current);
-  el('open-session').disabled = blocked;
+  el('save').disabled = blocked || deleting(current) || !editorWorkspace();
+  el('delete').disabled = blocked || !canDelete(current);
+  el('open-session').disabled = blocked || deleting(current);
   for (const b of document.querySelectorAll('.quick')) b.disabled = loading || changing || !loaded;
   el('lanes').setAttribute('aria-busy', String(loading || changing));
   controlDetail();
@@ -300,6 +303,7 @@ async function refresh({background=false}={}) {
     if(ticket===refreshTicket) {
       readFlight=null;loading=false;
       if(redraw)render();else controlState();
+      if(loaded&&!changing&&awaitingDeletion){const intent=awaitingDeletion;awaitingDeletion=null;reconcileDeletion(intent);}
       scheduleSync(syncFailures?Math.min(12000,1500*2**Math.min(syncFailures-1,3)):1500);
     }
   }
@@ -418,6 +422,7 @@ function renderCard(c) {
     body.append(row);
     if (c.execution?.error) body.append(node('p','execution-error',String(c.execution.error)));
   }
+  if (deleting(c)) body.append(node('span','pill deletion-badge','删除待核验'));
   const foot = node('div','card-foot'), indicators = node('div','indicators');
   if (c.checklist?.length) {
     const text = c.checklist.filter(i => i.done).length + '/' + c.checklist.length;
@@ -428,7 +433,7 @@ function renderCard(c) {
     indicators.append(indicator('link','','关联会话：' + name));
   }
   const stage = stages[c.status], act = executionAction(c), actions = node('div','card-actions');
-  if (insideHarness && editable(c) && c.sessionId && scopedSessions(c.workspaceId).some(s => s.id === c.sessionId)) {
+  if (insideHarness && editable(c) && !deleting(c) && c.sessionId && scopedSessions(c.workspaceId).some(s => s.id === c.sessionId)) {
     const open = btn('','quick session-link',() => sendOpen(c),'open');
     open.title = '打开会话'; open.setAttribute('aria-label','打开会话：'+c.title); actions.append(open);
   }
@@ -567,7 +572,7 @@ function dirty() { return initial !== draft(); }
 function sessionAction() {
   const selected = el('session').value;
   const available = id => scopedSessions(editorWorkspace()).some(s => s.id === id);
-  el('open-session').hidden = !insideHarness || !editable(current) || !selected || current.sessionId !== selected || !available(selected);
+  el('open-session').hidden = !insideHarness || !editable(current) || deleting(current) || !selected || current.sessionId !== selected || !available(selected);
   el('session-hint').hidden = !current?.sessionId || !editable(current) || available(current.sessionId);
   const phase = current?.execution?.phase;
   el('execution-section').hidden = !phase || !phaseLabels[phase];
@@ -580,7 +585,7 @@ function sessionAction() {
   }
 }
 function openEditor(c) {
-  if (changing || loading || !loaded || (!c && !data.workspaces.length)) return;
+  if (changing || loading || !loaded || deleting(c) || (!c && !data.workspaces.length)) return;
   current = c; conflict = false;
   const unavailable = !!c && !editable(c), done = c?.status === 'done';
   el('project-unavailable').hidden = !unavailable;
@@ -611,14 +616,28 @@ function openEditor(c) {
   requestModels();
   if (!c) (data.workspaces.length > 1 ? el('workspace') : el('title')).focus(); else el('close-editor').focus();
 }
-let confirmResolve;
-function ask(title, msg, yes) {
+let confirmResolve, confirmDelete = false;
+function ask(title, msg, yes, deletionOption = null) {
   if (el('confirm').open) return Promise.resolve(false);
+  confirmDelete = deletionOption !== null;
+  const option = el('confirm-delete-option'), checkbox = el('confirm-delete-session');
+  option.hidden = !deletionOption?.sessionId;
+  checkbox.checked = !!deletionOption?.pending;
+  checkbox.disabled = option.hidden || !!deletionOption?.pending;
+  el('confirm-session-identity').textContent = deletionOption?.sessionId
+    ? '关联会话：' + (deletionOption.sessionTitle || '当前不可用') + '\n会话标识：' + deletionOption.sessionId : '';
+  el('confirm-delete-hint').textContent = deletionOption?.pending
+    ? '此前已明确选择删除本会话；该操作尚待核验，必须继续按原范围确认，不能改为仅删任务。'
+    : '默认保留会话。勾选后将永久删除此 DSH 会话及聊天记录；若另有任务共享或存在派生会话，服务端会拒绝一并删除。';
   el('confirm-heading').textContent = title; el('confirm-text').textContent = msg;
-  el('confirm-yes').textContent = yes; el('confirm').showModal();
+  el('confirm-yes').textContent = yes;el('confirm-yes').classList.toggle('confirm-danger',confirmDelete);
+  el('confirm').showModal();
   return new Promise(resolve => { confirmResolve = resolve; });
 }
-function answer(value) { if (el('confirm').open) el('confirm').close(); confirmResolve?.(value); confirmResolve = null; }
+function answer(value) {
+  const result = confirmDelete && value ? {deleteSession:!el('confirm-delete-option').hidden && el('confirm-delete-session').checked} : value;
+  if (el('confirm').open) el('confirm').close();confirmResolve?.(result);confirmResolve=null;confirmDelete=false;
+}
 el('confirm-yes').addEventListener('click',() => answer(true)); el('confirm-no').addEventListener('click',() => answer(false));
 el('confirm').addEventListener('cancel', e => { e.preventDefault(); answer(false); });
 async function closeEditor() {
@@ -637,14 +656,14 @@ async function leaveFor(action) {
 }
 el('open-session').addEventListener('click',() => {
   const id = el('session').value;
-  if (insideHarness && !conflict && editable(current) && current.sessionId === id &&
+  if (insideHarness && !conflict && editable(current) && !deleting(current) && current.sessionId === id &&
       id && scopedSessions(current.workspaceId).some(s => s.id === id)) {
     const workspaceId = current.workspaceId;
     void leaveFor(() => window.parent.postMessage({type:'board-open-session',id,workspaceId},location.origin));
   }
 });
 function sendOpen(c) {
-  if (insideHarness && editable(c) && c.sessionId && scopedSessions(c.workspaceId).some(s => s.id === c.sessionId))
+  if (insideHarness && editable(c) && !deleting(c) && c.sessionId && scopedSessions(c.workspaceId).some(s => s.id === c.sessionId))
     window.parent.postMessage({type:'board-open-session',id:c.sessionId,workspaceId:c.workspaceId},location.origin);
 }
 function execute(c) {
@@ -716,7 +735,7 @@ async function move(c, status) {
 }
 el('card-form').addEventListener('submit',async e => {
   e.preventDefault();
-  if (changing || loading || conflict) return;
+  if (changing || loading || conflict || deleting(current)) return;
   const value = fields(), c = current, workspaceId = editorWorkspace();
   if (!projectExists(workspaceId) || (c && !editable(c))) { notice('form-error','请选择仍然可用的所属项目。'); return; }
   if (!value.title) { notice('form-error','请填写任务标题。'); el('title').focus(); return; }
@@ -727,11 +746,61 @@ el('card-form').addEventListener('submit',async e => {
   if (c && !Object.keys(changes).length) { el('editor').close(); return; }
   await mutate(workspaceId,c ? cardPath(c) : 'cards',c ? 'PATCH' : 'POST',c ? {version:c.version,...changes} : value,c ? '任务已更新' : '任务已创建',true,c?.id);
 });
-el('delete').addEventListener('click',async () => {
-  const c = current;
-  if (!editable(c) || active(c) || changing || conflict || !(await ask('永久删除任务？','「' + c.title + '」及变更记录将一并删除，关联的 DSH 会话不会删除。','删除任务'))) return;
-  await mutate(c.workspaceId,cardPath(c),'DELETE',{version:c.version},'任务已删除',true);
-});
+let awaitingDeletion = null;
+const sameCard = (a,b) => !!a && !!b && a.id===b.id && a.workspaceId===b.workspaceId;
+const findCurrentCard = c => data.cards.find(row=>sameCard(row,c));
+function deletionNotice(intent, text) {
+  if (el('editor').open && sameCard(current,intent.card)) notice('form-error',text);
+  else if (el('detail').open && sameCard(detailRef,intent.card)) notice('detail-error',text);
+  else notice('page-error',text);
+}
+function completeDeletion(intent) {
+  if(el('editor').open&&sameCard(current,intent.card))el('editor').close();
+  if(el('detail').open&&sameCard(detailRef,intent.card)) {
+    el('detail').close();detailRef=null;detailSignature='';el('detail-feedback').value='';
+  }
+  notify('已确认任务删除'+(intent.deleteSession&&intent.result?.sessionDeleted===true?'，关联会话已删除':''));
+  if(intent.deleteSession&&intent.result?.sessionDeleted!==true)
+    notice('page-error','任务已不存在；关联会话删除结果未收到明确确认，请在 DSH 核对。');
+  if(!el('editor').open&&!el('detail').open&&!el('confirm').open)el('new').focus();
+}
+function reconcileDeletion(intent) {
+  if(!loaded)return;
+  if(!findCurrentCard(intent.card))completeDeletion(intent);
+  else deletionNotice(intent,(intent.error||'暂未确认删除完成。')+' 已同步服务器实际状态，请核对后再决定是否继续。');
+}
+async function deleteCard(c,inEditor=false) {
+  if(!canDelete(c)||changing||loading||!loaded||(inEditor&&conflict))return;
+  const pending=deleting(c), sessionId=pending?(c.deletion.sessionId||c.sessionId):c.sessionId;
+  const session=scopedSessions(c.workspaceId).find(s=>s.id===sessionId);
+  let message='将永久删除任务「'+c.title+'」及其任务记录，无法撤销。';
+  if(sessionId&&!pending)message+=' 未勾选时保留关联会话。';
+  if((inEditor&&dirty())||detailDraft())message+=' 尚未保存或发送的内容也将随任务一并丢弃。';
+  const choice=await ask(pending?'继续核验删除？':'永久删除任务？',message,pending?'继续核验并删除':'确认删除',
+    {sessionId,sessionTitle:session?.title,pending});
+  if(!choice)return;
+  const fresh=findCurrentCard(c);
+  const where=inEditor?'form-error':'detail-error';
+  if(!canDelete(fresh)||fresh.version!==c.version||deleting(fresh)!==pending||changing||loading||!loaded) {
+    notice(where,'任务状态已变化，请重新核对后再确认删除。');return;
+  }
+  const intent={card:fresh,deleteSession:choice.deleteSession===true,result:null,error:''};
+  abandonBackgroundRead();changing=true;controlState();notice(where);
+  try {
+    intent.result=await api(cardPath(fresh),'DELETE',{version:fresh.version,deleteSession:intent.deleteSession},fresh.workspaceId);
+    if(intent.result?.deleted!==true)intent.error='删除请求结果暂未确认。';
+  } catch(err) {intent.error=err?.message||'删除请求结果暂未确认。';}
+  // A response or a visual row removal alone is not proof. Reconcile the
+  // authoritative card snapshot even after a network failure; never replay.
+  await refresh();
+  changing=false;controlState();
+  if(loaded)reconcileDeletion(intent);
+  else {
+    awaitingDeletion=intent;
+    deletionNotice(intent,(intent.error||'删除请求已返回。')+' 尚未取得最新看板状态；恢复连接后自动核对，不会自动重试删除。');
+  }
+}
+el('delete').addEventListener('click',()=>void deleteCard(current,true));
 function readText(id,value,empty='未填写') {
   const target=el(id), has=typeof value==='string' && value.trim()!=='';
   target.textContent=has ? value : empty; target.classList.toggle('empty',!has);
@@ -754,8 +823,10 @@ function controlDetail() {
   if (!dialog.open || !detailRef) return;
   const c=detailCard(), permitted=editable(c), blocked=loading||changing||!loaded||!permitted;
   el('detail-close').disabled=changing;
-  el('detail-edit').disabled=blocked;
-  el('detail-open-session').disabled=blocked;
+  el('detail-edit').disabled=blocked||deleting(c);
+  el('detail-delete').disabled=blocked||!canDelete(c);
+  el('detail-delete').title=deleteBlockedExecution(c)?'尚未确认结束的执行不能删除':isPending(c)?'等待启动请求确认后再删除':'';
+  el('detail-open-session').disabled=blocked||deleting(c);
   el('detail-execute').disabled=blocked||!!dispatching;
   el('detail-feedback').disabled=!permitted||changing;
   el('feedback-send').disabled=blocked||!!dispatching||!canRework(c)||!el('detail-feedback').value.trim();
@@ -779,13 +850,17 @@ function renderDetail() {
   if (!c) {
     el('detail-title').textContent='任务不可用'; el('detail-missing').hidden=false;
     el('detail-sections').hidden=true; el('detail-edit').hidden=true;
-    el('detail-open-session').hidden=true; el('detail-execute').hidden=true;
+    el('detail-open-session').hidden=true; el('detail-execute').hidden=true;el('detail-delete').hidden=true;
+    notice('detail-deletion-status');
     detailSignature=''; controlDetail(); return;
   }
   el('detail-missing').hidden=true; el('detail-sections').hidden=false;
   const permitted=editable(c), phase=c.execution?.phase, eligible=canRework(c), act=executionAction(c);
-  el('detail-edit').hidden=!permitted;
-  el('detail-open-session').hidden=!insideHarness||!permitted||!c.sessionId||!scopedSessions(c.workspaceId).some(s=>s.id===c.sessionId);
+  el('detail-edit').hidden=!permitted||deleting(c);
+  el('detail-delete').hidden=!permitted;
+  el('detail-delete').textContent=deleting(c)?'继续核验删除':'删除任务';
+  notice('detail-deletion-status',deleting(c)?'此前已请求同时删除关联会话，结果尚待核验。只能继续核验原删除请求；请勿再次执行或关联此会话。'+(c.deletion.error?' '+c.deletion.error:''):c.deletion?.phase==='failed'?'上次删除未完成。可重新确认删除范围。'+(c.deletion.error?' '+c.deletion.error:''):'');
+  el('detail-open-session').hidden=!insideHarness||!permitted||deleting(c)||!c.sessionId||!scopedSessions(c.workspaceId).some(s=>s.id===c.sessionId);
   const executeButton=el('detail-execute');
   executeButton.hidden=!insideHarness||!act;
   executeButton.textContent=isPending(c)?'正在处理…':act?.label||'';
@@ -796,6 +871,7 @@ function renderDetail() {
   el('detail-title').textContent=c.title;
   const statusBadge=node('span','pill detail-status',stages[c.status]?.label||'状态待确认');
   const badges=[statusBadge];
+  if(deleting(c))badges.push(node('span','pill deletion-badge','删除待核验'));
   if (phase&&phaseLabels[phase]) {
     const executionBadge=node('span','execution-badge detail-phase',phaseLabel(c,phase));
     executionBadge.dataset.phase=phase;
@@ -808,7 +884,7 @@ function renderDetail() {
   readText('detail-prompt',c.executionPrompt);
   renderDetailChecklist(c);
   renderMessages(c);
-  el('feedback-status').textContent=eligible
+  el('feedback-status').textContent=deleting(c)?'会话删除结果尚待核验，暂不可发送修改意见或确认验收。':eligible
     ? (canApprove(c)?(checklistComplete(c)?'可以确认验收，或填写修改意见退回返工。':'请先勾选全部验收项，或填写修改意见退回返工。'):'') + '发送修改意见只会在原关联会话发送本次文字；不会重发标题或执行 Prompt。'
     : canApprove(c) ? (checklistComplete(c)?'如果已核对交付成果，可在这里人工验收通过。':'请先勾选全部验收项，再确认人工验收。')
     : active(c) ? '任务仍在执行或等待用户；本轮结束前不能发送新的返工意见。'
@@ -825,7 +901,7 @@ function openDetail(c) {
   el('detail-feedback').value=''; el('execution-records').open=false;
   notice('detail-error'); notice('detail-action-status');
   el('detail').showModal();renderDetail();el('detail-close').focus();
-  if (editable(c) && c.execution?.phase==='finished' && !c.handoffs?.some(h=>h.attemptId===c.execution.id)) void recoverDetail(c);
+  if (editable(c) && !deleting(c) && c.execution?.phase==='finished' && !c.handoffs?.some(h=>h.attemptId===c.execution.id)) void recoverDetail(c);
 }
 async function recoverDetail(c) {
   // Passive owner-only retrieval can supplement previously completed tasks;
@@ -851,7 +927,8 @@ async function closeDetail(action) {
 }
 el('detail-close').addEventListener('click',()=>void closeDetail());
 el('detail').addEventListener('cancel',e=>{e.preventDefault();void closeDetail();});
-el('detail-edit').addEventListener('click',()=>{const c=detailCard();if(editable(c))openEditor(c);});
+el('detail-edit').addEventListener('click',()=>{const c=detailCard();if(editable(c)&&!deleting(c))openEditor(c);});
+el('detail-delete').addEventListener('click',()=>void deleteCard(detailCard()));
 el('detail-execute').addEventListener('click',()=>{const c=detailCard();if(c)execute(c);});
 el('detail-open-session').addEventListener('click',()=>{const c=detailCard();if(c)void closeDetail(()=>sendOpen(c));});
 // Actual exchange only; old annotation/audit history remains separate and unchanged.

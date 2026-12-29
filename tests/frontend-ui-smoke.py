@@ -29,7 +29,7 @@ def run(top,url):
     projects={"A":"甲项目","B":"乙项目"}
     state={"A":[],"B":[],"O":[]}
     sessions={"A":"a-session","B":"b-session"}
-    writes=[]; executions=[]; reworks=[]; errors=[]; opens=[]; failure={"rework":None,"bridge":None,"checklist":None,"state":None};bridge_errors=[];reads=[0]
+    writes=[]; executions=[]; reworks=[]; errors=[]; opens=[]; failure={"rework":None,"bridge":None,"checklist":None,"state":None,"delete":None};bridge_errors=[];reads=[0]
     top.on("pageerror",lambda exc: errors.append(str(exc)))
     def card(wid,cid,**values):
         return {"id":cid,"workspaceId":wid,"workspaceTitle":projects.get(wid,"已移除项目"),
@@ -60,7 +60,7 @@ def run(top,url):
                     failure["state"]=None;route.abort();return
                 result={"workspace":"","workspaces":[{"id":k,"title":v} for k,v in projects.items()],
                         "cards":[c for rows in state.values() for c in rows],
-                        "sessions":[{"id":sessions[k],"workspaceId":k,"title":v+"会话"} for k,v in projects.items()]}
+                        "sessions":[{"id":sessions[k],"workspaceId":k,"title":v+"会话"} for k,v in projects.items() if k in sessions]}
                 revision=hashlib.sha256(json.dumps(result,sort_keys=True).encode()).hexdigest()
                 result={"unchanged":True,"revision":revision} if parse_qs(u.query).get("known")==[revision] else {**result,"revision":revision}
         else:
@@ -84,6 +84,8 @@ def run(top,url):
                     c["version"]+=1;failure["checklist"]=None
                 if m=="POST" and action=="rework" and failure["rework"]=="stale":
                     c["version"]+=1;failure["rework"]=None
+                if m=="DELETE" and failure["delete"]=="stale":
+                    c["version"]+=1;failure["delete"]=None
                 if body["version"]!=c["version"]:
                     route.fulfill(status=409,json={"error":"任务已更新。请刷新后再试。"});return
                 if m=="POST":
@@ -115,7 +117,28 @@ def run(top,url):
                     if is_check and failure["checklist"]=="get-fail":
                         failure["checklist"]=None;failure["state"]="block"
                 else:
-                    assert m=="DELETE";rows.pop(idx);result={}
+                    assert m=="DELETE" and set(body)=={"version","deleteSession"} and isinstance(body["deleteSession"],bool)
+                    assert (c.get("execution") or {}).get("phase") not in ("preparing","submitted","running","waiting","uncertain")
+                    pending=(c.get("deletion") or {}).get("phase") in ("pending","uncertain")
+                    if pending: assert body["deleteSession"] is True
+                    sid=c.get("sessionId")
+                    if body["deleteSession"]:
+                        assert sid
+                        if any(x is not c and x.get("sessionId")==sid for group in state.values() for x in group):
+                            route.fulfill(status=409,json={"error":"关联会话由其他任务共享，请取消勾选后仅删除任务。"});return
+                    fail=failure["delete"];failure["delete"]=None
+                    if fail=="before": route.abort();return
+                    if fail=="failed":
+                        assert body["deleteSession"] and sid==sessions[wid]
+                        c["deletion"]={"phase":"failed","deleteSession":True,"sessionId":sid,"error":"会话删除尚未开始"};c["version"]+=1
+                        route.fulfill(status=409,json={"error":"官方会话状态暂不允许删除"});return
+                    if fail=="pending":
+                        assert body["deleteSession"] and sid==sessions[wid]
+                        c["deletion"]={"phase":"uncertain","deleteSession":True,"sessionId":sid,"error":"会话删除结果未确认"};c["version"]+=1
+                        sessions.pop(wid);route.abort();return
+                    if body["deleteSession"] and sessions.get(wid)==sid:sessions.pop(wid)
+                    rows.pop(idx);result={"deleted":True,"sessionDeleted":body["deleteSession"]}
+                    if fail=="after-get-block":failure["state"]="block";route.abort();return
         route.fulfill(status=200,json=result)
 
     def bridge(msg):
@@ -408,6 +431,8 @@ def run(top,url):
     expect(a).to_have_attribute("data-expanded","true")
     # Only the explicit detail action opens the independent read view.
     view_card(a)
+    expect(q("#detail-delete")).to_be_enabled()
+    assert not a.get_by_role("button",name="删除任务",exact=True).count()
     assert not q("#detail-description,#description").count()
     expect(q("#detail-prompt")).to_contain_text("第二段")
     assert q("#detail").bounding_box()["width"]>750 and not q("#detail img").count()
@@ -427,6 +452,7 @@ def run(top,url):
     page.click("#detail-execute");expect(q("#detail-execute")).to_be_disabled()
     q("#detail-execute").evaluate("b=>b.click()")  # disabled busy control cannot dispatch twice
     expect(q("#detail .detail-phase")).to_have_text("执行中")
+    expect(q("#detail-delete")).to_be_disabled()
     expect(q("#detail-execute")).to_be_hidden();expect(q("#detail")).to_be_visible()
     expect(a.locator(".execution-badge")).to_have_text("执行中");close_detail()
     assert len(executions)==1 and executions[0]["workspaceId"]=="A" and len(writes)==base_writes+1
@@ -702,6 +728,7 @@ def run(top,url):
     expect(orphan).to_have_attribute("data-expanded","false")
     view_card(orphan)
     expect(q("#detail-edit")).to_be_hidden();expect(q("#feedback-send")).to_be_disabled()
+    expect(q("#detail-delete")).to_be_hidden()
     assert q("#detail").evaluate("el => el.scrollWidth <= el.clientWidth+2");close_detail()
     edit_card(a.locator(".card-title"));page.fill("#execution-prompt","待复制的修改")
     state["B"][0]["title"]="乙的任务外部更新";state["B"][0]["version"]+=1
@@ -711,11 +738,93 @@ def run(top,url):
     expect(q("#form-error")).to_contain_text("重新打开",timeout=12000);expect(q("#execution-prompt")).to_have_value("待复制的修改")
     expect(q("#save")).to_be_disabled()
     page.click("#cancel");page.click("#confirm-yes");close_detail()
-    edit_card(a.locator(".card-title"));page.click("#delete");page.click("#confirm-yes");expect(a).to_have_count(0);close_detail()
+    # Both detail and the existing editor delete use the same explicit,
+    # optional session-deletion confirmation. A cancel preserves the feedback
+    # and editor drafts and does not send any DELETE whatsoever.
+    view_card(a);page.fill("#detail-feedback","待保留返工草稿")
+    before_delete=len(writes);page.click("#detail-delete")
+    expect(q("#confirm-text")).to_contain_text("甲任务")
+    expect(q("#confirm-text")).to_contain_text("永久删除")
+    expect(q("#confirm-session-identity")).to_contain_text("甲项目会话")
+    expect(q("#confirm-session-identity")).to_contain_text("a-session")
+    expect(q("#confirm-delete-session")).not_to_be_checked()
+    assert len(writes)==before_delete
+    q("#confirm-delete-session").check();page.click("#confirm-no")
+    expect(q("#detail-feedback")).to_have_value("待保留返工草稿");assert len(writes)==before_delete
+    page.click("#detail-edit");page.fill("#execution-prompt","删除前编辑草稿")
+    page.click("#delete");expect(q("#confirm-delete-session")).not_to_be_checked()
+    page.click("#confirm-no");expect(q("#execution-prompt")).to_have_value("删除前编辑草稿")
+    assert len(writes)==before_delete
+    page.click("#delete");expect(q("#confirm-delete-session")).not_to_be_checked();page.click("#confirm-yes")
+    expect(a).to_have_count(0);expect(q("#editor")).to_be_hidden();expect(q("#detail")).to_be_hidden()
+    assert writes[-1][1]=="DELETE" and writes[-1][2]["deleteSession"] is False and sessions["A"]=="a-session"
+    assert len(writes)==before_delete+1
+
+    # Shared session checkbox is visible/default false. The server rejects a
+    # session deletion conflict; an explicit second card-only confirmation may
+    # safely remove this task without removing shared chat or another task.
+    state["A"].extend([card("A","delete-shared",title="共享会话任务一",sessionId="a-session"),
+        card("A","delete-exclusive",title="共享会话任务二",sessionId="a-session"),
+        card("A","delete-plain",title="无会话任务")])
+    shared=q('.card[data-id=delete-shared]');other=q('.card[data-id=delete-exclusive]');plain=q('.card[data-id=delete-plain]')
+    expect(shared).to_have_count(1,timeout=12000)
+    assert not shared.get_by_role("button",name="删除任务",exact=True).count()
+    view_card(shared);page.click("#detail-delete");expect(q("#confirm-delete-session")).not_to_be_checked()
+    q("#confirm-delete-session").check();page.click("#confirm-yes")
+    expect(q("#detail-error")).to_contain_text("其他任务共享")
+    expect(shared).to_have_count(1);expect(other).to_have_count(1);assert sessions["A"]=="a-session"
+    page.click("#detail-delete");expect(q("#confirm-delete-session")).not_to_be_checked();page.click("#confirm-yes")
+    expect(shared).to_have_count(0);expect(q("#detail")).to_be_hidden();expect(other).to_have_count(1)
+    assert writes[-1][2]["deleteSession"] is False and sessions["A"]=="a-session"
+    view_card(other);page.click("#detail-delete");q("#confirm-delete-session").check();page.click("#confirm-yes")
+    expect(other).to_have_count(0);expect(q("#detail")).to_be_hidden();assert "A" not in sessions
+    assert writes[-1][2]["deleteSession"] is True
+    expect(q("#announce")).to_contain_text("关联会话已删除")
+    view_card(plain);page.click("#detail-delete");expect(q("#confirm-delete-option")).to_be_hidden()
+    expect(q("#confirm-delete-session")).not_to_be_checked();before_plain=len(writes)
+    page.click("#confirm-no");expect(plain).to_have_count(1);assert len(writes)==before_plain
+    # Lost response plus failed reconciliation freezes the last known row.
+    failure["delete"]="after-get-block";page.click("#detail-delete");page.click("#confirm-yes")
+    expect(q("#detail-error")).to_contain_text("不会自动重试删除")
+    expect(q("#detail-delete")).to_be_disabled();expect(plain).to_have_count(1)
+    assert len(writes)==before_plain+1 and writes[-1][2]["deleteSession"] is False
+    failure["state"]=None;expect(plain).to_have_count(0,timeout=12000);expect(q("#detail")).to_be_hidden()
+    assert len(writes)==before_plain+1
+
+    # A stale version and a lost request must preserve draft and actual row.
+    # A durably pending joint deletion cannot switch back to card-only, open the
+    # disappearing session, execute, edit, approve, or silently replay.
+    sessions["A"]="a-session-2"
+    state["A"].append(card("A","delete-pending",title="删除核验任务",status="review",sessionId="a-session-2"))
+    pending=q('.card[data-id=delete-pending]');expect(pending).to_have_count(1,timeout=12000)
+    view_card(pending);page.fill("#detail-feedback","保留的修改意见")
+    failure["delete"]="stale";page.click("#detail-delete");q("#confirm-delete-session").check();page.click("#confirm-yes")
+    expect(q("#detail-error")).to_contain_text("任务已更新")
+    expect(q("#detail-feedback")).to_have_value("保留的修改意见");expect(pending).to_have_count(1)
+    failure["delete"]="before";page.click("#detail-delete");q("#confirm-delete-session").check();page.click("#confirm-yes")
+    expect(q("#detail-error")).to_contain_text("实际状态")
+    expect(q("#detail-feedback")).to_have_value("保留的修改意见");expect(pending).to_have_count(1)
+    failure["delete"]="failed";page.click("#detail-delete");q("#confirm-delete-session").check();page.click("#confirm-yes")
+    expect(q("#detail-error")).to_contain_text("官方会话状态暂不允许删除")
+    expect(q("#detail-deletion-status")).to_contain_text("上次删除未完成")
+    page.click("#detail-delete");expect(q("#confirm-delete-session")).not_to_be_checked();expect(q("#confirm-delete-session")).to_be_enabled();page.click("#confirm-no")
+    failure["delete"]="pending";page.click("#detail-delete");q("#confirm-delete-session").check();page.click("#confirm-yes")
+    expect(q("#detail-delete")).to_have_text("继续核验删除")
+    expect(q("#detail-deletion-status")).to_contain_text("尚待核验")
+    expect(q("#detail-edit")).to_be_hidden();expect(q("#detail-open-session")).to_be_hidden();expect(q("#detail-execute")).to_be_hidden()
+    expect(q("#feedback-approve")).to_be_hidden();expect(q("#feedback-send")).to_be_disabled()
+    expect(q("#detail-feedback")).to_have_value("保留的修改意见");expect(pending).to_have_attribute("draggable","false")
+    failed_count=len(writes);wait_poll();assert len(writes)==failed_count
+    page.click("#detail-delete");expect(q("#confirm-delete-session")).to_be_checked();expect(q("#confirm-delete-session")).to_be_disabled()
+    expect(q("#confirm-session-identity")).to_contain_text("a-session-2")
+    page.click("#confirm-no");assert len(writes)==failed_count
+    page.click("#detail-delete");expect(q("#confirm-delete-session")).to_be_checked();page.click("#confirm-yes")
+    expect(pending).to_have_count(0);expect(q("#detail")).to_be_hidden()
+    assert len(writes)==failed_count+1 and writes[-1][2]["deleteSession"] is True
     projects.pop("A");expect(q("#project-count")).to_contain_text("1 个可用",timeout=12000)
     page.click("#new");expect(q("#workspace")).to_have_value("B");expect(q("#workspace")).to_be_disabled();page.click("#cancel")
     assert len(executions)==5 and len(reworks)==2 and not errors, errors
-    print(f"PASS: simulated document visibility pause/immediate resume, live polling/failure recovery without manual controls, full-height independent lanes, scroll and draft preservation, no priority UI/body/order influence, text-only checklist editor preserves row flags/new false, interactive review checklist immediate persistence, stale/network/sync recovery, busy guard, detail-only execution/retry/recovery with busy, error and unavailable-model guards, passive reopen to todo, feedback-only restart and drag, legacy doing+finished support, title/Prompt-only UI and search, legacy description retained but hidden without fallback, chat-only approval/rework and safe drag focus, readonly detail/edit status, safe assistant Markdown and plain human text, equal empty/card row heights and inline geometry at 1200/820/760/360, compact default, keyboard/body toggle, explicit detail, retained expansion, wide read detail, real wait, chronological chat bubbles, genuine handoff, explicit rework/drag/focus, conflict and network uncertainty, cancel ack, global board, exact execution Prompt field, model and reasoning, explicit start click/drop/detail, retry/resume, review, scoped sessions, conflict and mobile. {len(writes)} writes, {len(executions)} simulated dispatches (no models).")
+    print(f"PASS: detail/editor delete confirmation, optional default-off linked session deletion, shared/conflict/pending/network recovery, no implicit delete or replay, simulated document visibility pause/immediate resume, live polling/failure recovery without manual controls, full-height independent lanes, scroll and draft preservation, no priority UI/body/order influence, text-only checklist editor preserves row flags/new false, interactive review checklist immediate persistence, stale/network/sync recovery, busy guard, detail-only execution/retry/recovery with busy, error and unavailable-model guards, passive reopen to todo, feedback-only restart and drag, legacy doing+finished support, title/Prompt-only UI and search, legacy description retained but hidden without fallback, chat-only approval/rework and safe drag focus, readonly detail/edit status, safe assistant Markdown and plain human text, equal empty/card row heights and inline geometry at 1200/820/760/360, compact default, keyboard/body toggle, explicit detail, retained expansion, wide read detail, real wait, chronological chat bubbles, genuine handoff, explicit rework/drag/focus, conflict and network uncertainty, cancel ack, global board, exact execution Prompt field, model and reasoning, explicit start click/drop/detail, retry/resume, review, scoped sessions, conflict and mobile. {len(writes)} writes, {len(executions)} simulated dispatches (no models).")
 
 
 if __name__=="__main__":

@@ -76,3 +76,17 @@ Markdown 采用本地固定 [markdown-it 15.2.2](https://registry.npmjs.org/mark
 
 v1.0.10 同时将用户人工验收与反馈返工入口收拢到详情交接区；看板拖动仍只引导到
 相应明确确认，不直接绕过人工验收或必填反馈。没有新的任务状态或服务权限。
+
+## v1.0.17 任务与可选关联会话删除
+
+核对实际固定 npm `@deepseek-ai/dsh-workspace@0.4.0-rc.1` 的公开服务
+`WorkspaceRegistry.deleteSession(sessionId)`、`workspace/session-activity` 事件，以及相同版本
+`dsh-session-persistence` 的 `list/stat/capabilities` 与 `dsh-session-query.readSession`。
+官方删除会停止持有者、预留存储写锁，并级联子代理/侧边会话；并不原子检查空闲状态，也不保证崩溃恢复。
+插件仅在明确 owner 选中删除会话、确认实际独占身份且无活动/队列/派生会话后调用官方接口，
+不操作任何会话文件、不归档、不自动停止活跃任务；通过独立 SQLite CAS 预约、版本和绑定守卫保持看板自身一致性。
+
+固定版 `dsh-api-session-controller/src/agent.ts` 的普通会话 create/resume 返回值仅保留 Agent，
+不暴露其所有者持有的 `AgentHandle.dispose()`；`dsh-agent/src/archive-admission.ts` 的官方
+`workspace/session-stop` 监听仅取消正在运行的普通 Agent，不释放闲置 holder。插件不越权拆卸
+其他所有者的 scope、写句柄或文件，热会话拒绝删除并引导完整退出重启后显式重试。

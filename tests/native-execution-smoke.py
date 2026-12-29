@@ -460,7 +460,13 @@ def external_live_acceptance(browser,board,page,origin,log,watch_responses):
         page.set_viewport_size(original)
         ids={c['id'] for c in all_created}
         existing=[c for c in state(page)['cards'] if c['id'] in ids]
-        if existing:change_external_cards(page,existing,method='DELETE')
+        # These are intentionally synthetic manual status fixtures, not
+        # executions. v1.0.17 refuses deletion while legacy doing is unresolved.
+        # Explicitly return them to todo before fixture-only cleanup.
+        unsettled=[c for c in existing if c['status']=='doing' and not c.get('execution')]
+        if unsettled:change_external_cards(page,unsettled,changes={'status':'todo'})
+        existing=[c for c in state(page)['cards'] if c['id'] in ids]
+        if existing:change_external_cards(page,existing,method='DELETE',changes={'deleteSession':False})
         expect(board.locator('article.card')).to_have_count(0,timeout=20000)
     # Separate real same-owner browser tab blocks only the watch transport.
     # Ordinary authenticated GETs still reach the official host and must

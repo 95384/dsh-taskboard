@@ -46,12 +46,14 @@
       <div class="detail-actions">
         <button id="detail-open-session" class="secondary small" type="button" hidden><svg class="icon" aria-hidden="true"><use href="#i-open"/></svg>打开会话</button>
         <button id="detail-edit" class="secondary small" type="button">编辑任务</button>
+        <button id="detail-delete" class="secondary small danger" type="button">删除任务</button>
         <button id="detail-close" class="icon-btn" type="button" title="关闭详情" aria-label="关闭任务详情"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
       </div>
     </header>
     <div class="detail-body">
       <div id="detail-error" class="notice" role="alert" hidden></div>
       <p id="detail-action-status" class="detail-secondary" role="status" hidden></p>
+      <p id="detail-deletion-status" class="notice" role="status" hidden></p>
       <p id="detail-missing" class="notice" hidden>该任务已删除或暂时不可用。</p>
       <div id="detail-sections">
         <section class="detail-section" aria-labelledby="content-title">
@@ -108,7 +110,7 @@
     </form>
   </dialog>
   <dialog id="confirm" aria-labelledby="confirm-heading" aria-describedby="confirm-text">
-    <div class="confirm-body"><p class="eyebrow">操作确认</p><h2 id="confirm-heading"></h2><p id="confirm-text"></p><div class="foot-actions"><button type="button" id="confirm-no" class="secondary" autofocus>返回</button><button type="button" id="confirm-yes" class="primary">确认</button></div></div>
+    <div class="confirm-body"><p class="eyebrow">操作确认</p><h2 id="confirm-heading"></h2><p id="confirm-text"></p><div id="confirm-delete-option" hidden><p id="confirm-session-identity"></p><label class="delete-choice"><input type="checkbox" id="confirm-delete-session"><span>同时删除关联会话</span></label><p id="confirm-delete-hint" class="delete-choice-hint"></p></div><div class="foot-actions"><button type="button" id="confirm-no" class="secondary" autofocus>返回</button><button type="button" id="confirm-yes" class="primary">确认</button></div></div>
   </dialog>
 </body>
 </html>

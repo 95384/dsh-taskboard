@@ -1,3 +1,73 @@
+# v1.0.17 删除任务及可选删除会话
+
+基线用户仓库 main `17c709b5a73ef433a3133199e873bf3de028f47e` 的 32/32 源码文件与原 v1.0.16 源码包逐字匹配。
+正式包名 `dsh-taskboard@1.0.17`，原生 DSH 0.4.0-rc.1，SQLite 由 v1 无损增量升级到 v2。
+全部测试在独立 Linux x64、Node.js 24.24.0、Chromium、临时 DSH_HOME/profile 与本地确定性合成模型中运行。
+没有用户真实项目/配置、Windows Electron 实机操作、外部模型或真实费用。
+
+## 实现及宿主边界
+
+详情及编辑中的删除按钮共用明确确认；有关联会话时显示标题与 ID，勾选框默认不勾，
+无会话不显示选项。取消确认无请求。默认仅永久删除任务及其审计/交接记录、保留 DSH 会话；勾选才使用官方
+`workspaceRegistry.deleteSession(sessionId)`，严格验证所属工作区、全局任务关联独占、不可含子代理/侧边会话、
+原生当前活动、不存在排队、历史无未闭合执行及会话身份。
+运行中/不确定任务不允许从两种范围删除；所有者本机同源鉴权不变，模型和 Agent 工具没有新删除权限。
+SQLite 即时事务保留预约、会话创建时间和版本，冻结相关发起执行/编辑等写入，跨工作区关联守卫，
+删除确认后原子退休该会话标识并删除任务；未知结果保留任务和锁，需用户再次明确勾选核对，不自动重试。
+
+**官方 RC1 热会话限制（已实测）**：官方永久删除 API 删除根和侧边/子代理后代，会停止其持有者，
+不提供原子 require-idle；普通 API 会话创建/恢复时仅返回 Agent，没有向插件提供 AgentHandle 的独占 disposer，
+其官方 workspace/session-stop 监听也只取消运行中普通 Agent，未释放闲置 holder。
+前期实际调用返回错误，独立官方 session/list、session/state 均确认原会话仍存在，active=true、running=false、
+空队列，任务保留待核验。正式版提前拒绝这种热闲置会话且不改变任务状态，说明完全退出并重启 DSH、
+不要打开/继续原会话、回看板重新勾选确认，或取消勾选只删卡。冷会话真正通过官方 API 删除。
+不越权操作内部 scope 或直接删除文件。原生异步校验和删除不是跨服务原子性的；操作期间不应同时在其他窗口继续目标会话。
+
+## 本版验收
+
+- Node 回归 **86/86**，其中 store **54/54**：SQLite v1→v2 既有行和事件保留，旧版 fail-closed；
+  独占、预约/退休、两连接同时关联/删除竞争、CAS、确定失败/不确定恢复、错误回滚和实时变更通知。
+  执行测试核对两种删除范围、版本/双击、运行/冷队列/活动/派生树/工作区/存储故障、会话身份与响应丢失、
+  保留锁和显式恢复，所有者同源及 Agent 原权限回归。
+- 真实官方 Desktop 认证流式转发 **4/4**（含未明确结束的旧进行中卡片删除拒绝、后续合法状态仅删任务、外域拒绝）。
+- Chromium 独立 UI **PASS**（36 次写入、5 次合成派发）：详情/编辑同一确认、默认 false、无会话隐藏、
+  取消保留草稿、共享拒绝/更改范围、独占会话选择、stale/failed/uncertain、安全处理响应丢失及 GET 断线，
+  重试强制确认原范围、窄屏（360px）、原验收/派发/同步功能。Markdown **PASS**，零外部请求。
+- **真实正式 TGZ 原生删除专项 EXIT0（11 PASS）**：普通独立任务删除及取消确认零写入；编辑入口默认未勾删除任务保留
+  真实人工会话；运行/等待/队列均拒绝、取消完成后热闲置提示且卡及会话原样保留；真实普通 fork 独立保留；
+  另一工作区和错误标识/陈旧版本校验；完整重启后官方 passive session/state 证实目标 cold、版本不变。
+  真实界面勾选删除已取消/正常完成任务的原会话与原手工会话，独立官方 session/list 中消失，
+  session/state 明确返回 not-found；共享同一会话两张卡勾选拒绝，未勾只删一张且保留会话，余卡变独占后并发
+  两次 DELETE 恰好一次成功。第二次完整宿主重启已删会话不可再访问、预期卡片和其他会话原样保留，且全过程
+  仅6条明确合成模型调用，删除/重启没有新增模型调用。
+- **完整真实正式 TGZ 原生执行回归 EXIT0**：旧全高布局、SSE/断线恢复/滚动草稿、验收/返工/重开/重试/等待取消、
+  实际 Markdown、彻底重启均通过，独立官方 durable user/message 核验10条，每 UUID 恰一次、逐字相同。
+  本版严格拒绝旧 manual doing 状态直接删除，历史测试的合成占位卡先合法移回待办再清理。
+
+- **真实旧 v1.0.16→新 v1.0.17 同名升级 EXIT0**：在官方临时 profile 中安装真实旧包
+  （SHA1 `90b29aa23a6aa4860a48a904eaca49121dff2559`），真实建立有合成历史的关联会话与另一张旧任务。
+  完全停止宿主，CLI 卸载旧包、安装新版同名包，整个原数据库保持不变；启动新版 schema 1→2，
+  原 SQLite card body 和事件逐字相同，原会话仍可官方查询且未唤醒模型；从新版真实界面明确勾选删除旧关联冷会话，
+  独立官方 session/list 与 session/state 核实已不存在，另一张旧任务仍在。
+
+包校验：`dsh-taskboard-1.0.17.tgz` 17 个运行文件均与交付源代码字节匹配，SHA1
+`5da97301f8d39354ad6ad3958e82cdd1dbd311e6`，SHA256
+`d6a1a4b26347755797c2ee906875ec15f2eef71893148929eade6cee6a3e1578`。
+
+## 复验
+
+```sh
+node --test tests/store.test.mjs tests/host-policy.test.mjs tests/client-execution.test.mjs tests/execution.test.mjs
+npm pack --ignore-scripts
+python tests/markdown-render-smoke.py
+python tests/frontend-ui-smoke.py
+python tests/native-deletion-smoke.py ./dsh-taskboard-1.0.17.tgz
+python tests/native-delete-upgrade-smoke.py /path/to/dsh-taskboard-1.0.16.tgz ./dsh-taskboard-1.0.17.tgz
+python tests/native-execution-smoke.py ./dsh-taskboard-1.0.17.tgz
+```
+
+---
+
 # v1.0.16 改名 dsh-taskboard，原 profile 数据无损接续
 
 开发前读取 GitHub 固定提交 `908a2a37f5ea70b19567d7516134655bba12dfc0`（v1.0.15），

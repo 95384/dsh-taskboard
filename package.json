@@ -1,6 +1,6 @@
 {
   "name": "dsh-taskboard",
-  "version": "1.0.16",
+  "version": "1.0.17",
   "description": "DSH 全项目任务派发、独立会话模型与人工验收",
   "type": "module",
   "main": "./host.mjs",

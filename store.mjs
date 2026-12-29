@@ -24,6 +24,7 @@ const has = (obj, key) => Object.hasOwn(obj, key);
 
 const activePhases = new Set(['preparing', 'submitted', 'running', 'waiting', 'uncertain']);
 const activeExecution = card => activePhases.has(card.execution?.phase);
+const pendingDeletion = card => ['pending', 'uncertain'].includes(card.deletion?.phase);
 const retryPhases = new Set(['failed', 'canceled']);
 // Preparing and submitted are explicit owner/host capabilities, not observer events.
 const observedTransitions = {
@@ -44,7 +45,7 @@ const defaultIntervention = () => ({ mode: 'auto', note: '' });
 const interventionModes = new Set(['auto', 'required', 'clear']);
 const interventionLabel = { auto: '自动判断', required: '标记需要人工介入', clear: '清除手动介入提示' };
 const parseCard = body => ({ modelSelection: null, execution: null, executionPrompt: '',
-  intervention: defaultIntervention(), comments: [], handoffs: [], ...JSON.parse(body) });
+  intervention: defaultIntervention(), comments: [], handoffs: [], deletion: null, ...JSON.parse(body) });
 
 function objectFields(value, allowed) {
   if (!value || typeof value !== 'object' ||
@@ -168,7 +169,7 @@ export class BoardStore {
       this.#db.exec('PRAGMA journal_mode = WAL;');
       this.#tx(true, () => {
         const version = this.#db.prepare('PRAGMA user_version').get().user_version;
-        if (version > 1) throw new Error('看板数据库需要更新版本的 Studio。');
+        if (version > 2) throw new Error('看板数据库需要更新版本的 Studio。');
         if (!version) this.#db.exec(`
           CREATE TABLE board_cards (id TEXT PRIMARY KEY, workspace TEXT NOT NULL, body TEXT NOT NULL) STRICT;
           CREATE INDEX cards_by_workspace ON board_cards(workspace);
@@ -176,6 +177,20 @@ export class BoardStore {
                                      at TEXT NOT NULL, text TEXT NOT NULL) STRICT;
           CREATE INDEX events_by_card ON board_events(card_id, seq);
           PRAGMA user_version = 1;
+        `);
+        // v2 is additive. Retired session IDs must survive removal of their
+        // task, and older binaries must refuse to bypass a durable reservation.
+        // Never rewrite any pre-existing card body or history event.
+        if (version < 2) this.#db.exec(`
+          CREATE TABLE board_session_deletions (
+            session_id TEXT PRIMARY KEY, workspace TEXT NOT NULL, card_id TEXT NOT NULL UNIQUE,
+            reservation_id TEXT NOT NULL, worker_id TEXT NOT NULL,
+            session_created_at INTEGER CHECK(session_created_at IS NULL OR session_created_at >= 0),
+            generation INTEGER NOT NULL CHECK(generation >= 1),
+            state TEXT NOT NULL CHECK(state IN ('pending', 'uncertain', 'retired')),
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+          ) STRICT;
+          PRAGMA user_version = 2;
         `);
       });
     } catch (err) { this.close(); throw err; }
@@ -236,11 +251,13 @@ export class BoardStore {
     this.#changed = true;
   }
 
-  #find(workspace, id, version) {
+  #find(workspace, id, version, allowDeletion = false) {
     const row = this.#db.prepare('SELECT body FROM board_cards WHERE workspace = ? AND id = ?').get(workspace, id);
     if (!row) fail(404, '未找到此任务。');
     const card = parseCard(row.body);
     if (version !== undefined && card.version !== version) fail(409, '任务已更新。请刷新后再试。');
+    if (!allowDeletion && pendingDeletion(card))
+      fail(409, '任务的关联会话删除尚待核验，不能修改或重新执行此任务。');
     return card;
   }
 
@@ -299,6 +316,7 @@ export class BoardStore {
     return this.#tx(false, () => this.#db.prepare(`
       SELECT id, workspace, body FROM board_cards
       WHERE ${scoped ? 'workspace = ? AND' : ''} json_extract(body, '$.execution.phase') IN (${phases.map(() => '?').join(',')})
+        AND COALESCE(json_extract(body, '$.deletion.phase'), '') NOT IN ('pending', 'uncertain')
       ORDER BY rowid DESC
     `).all(...(scoped ? [key, ...phases] : phases))
       .map(({ id, workspace, body }) => ({ ...parseCard(body), id, workspaceId: workspace })));
@@ -313,9 +331,10 @@ export class BoardStore {
     // older owner clients; never rewrite checked states of existing cards.
     if (has(changes, 'checklist')) changes.checklist = changes.checklist.map(item => ({ ...item, done: false }));
     return this.#tx(true, () => {
+      this.#assertBindableSession(changes.sessionId);
       const now = new Date().toISOString();
       const card = { id: randomUUID(), description: '', executionPrompt: '', status: 'todo', priority: 'normal', checklist: [], sessionId: null,
-                     modelSelection: null, execution: null, intervention: defaultIntervention(), comments: [], handoffs: [],
+                     modelSelection: null, execution: null, intervention: defaultIntervention(), comments: [], handoffs: [], deletion: null,
                      ...changes, version: 1, createdAt: now, updatedAt: now };
       this.#db.prepare('INSERT INTO board_cards(id, workspace, body) VALUES (?, ?, ?)').run(card.id, key, JSON.stringify(card));
       const text = '创建任务：待办';
@@ -354,6 +373,7 @@ export class BoardStore {
         fail(409, '执行中的任务不能修改任务内容、会话、模型或推进状态。');
       if (card.execution?.sessionId && changed.includes('sessionId'))
         fail(409, '已派发的任务固定使用原会话，重试与返工须复用该会话。');
+      if (changed.includes('sessionId')) this.#assertBindableSession(next.sessionId);
       if (card.execution && changed.includes('status') && card.status === 'doing' && next.status === 'review')
         fail(409, '此任务须等待对应官方执行正常结束，不能手动跳过执行核验。');
       if (card.status === 'review' && next.status === 'doing')
@@ -374,8 +394,15 @@ export class BoardStore {
     return card;
   }
 
+  #assertBindableSession(sessionId) {
+    if (!sessionId) return;
+    if (this.#db.prepare('SELECT 1 FROM board_session_deletions WHERE session_id = ?').get(sessionId))
+      fail(409, '此会话已经被删除或正在核验删除，不能重新关联。');
+  }
+
   #ensureAvailableSession(key, id, sessionId) {
     if (!sessionId) return;
+    this.#assertBindableSession(sessionId);
     const busy = this.#db.prepare(`
       SELECT id FROM board_cards WHERE workspace = ? AND id <> ?
         AND json_extract(body, '$.sessionId') = ?
@@ -675,15 +702,177 @@ export class BoardStore {
     });
   }
 
+  #checkDeletable(card) {
+    if (activeExecution(card) || (card.status === 'doing' && !card.execution))
+      fail(409, '尚未结束或尚待核实的执行不能删除。');
+  }
+
+  #deleteCard(key, id) {
+    const deleted = this.#db.prepare('DELETE FROM board_cards WHERE workspace = ? AND id = ?').run(key, id);
+    if (deleted.changes !== 1) fail(409, '任务已被其他操作变更。');
+    this.#changed = true;
+  }
+
+  // The same official session ID is global. Never delete a session still
+  // referenced by another task, including a frozen execution or real handoff.
+  #checkExclusiveDeletionSession(id, sessionId) {
+    const shared = this.#db.prepare(`
+      SELECT id FROM board_cards c WHERE c.id <> ? AND (
+        json_extract(c.body, '$.sessionId') = ? OR json_extract(c.body, '$.execution.sessionId') = ?
+        OR EXISTS (SELECT 1 FROM json_each(c.body, '$.handoffs') h
+          WHERE CASE WHEN h.type = 'object' THEN json_extract(h.value, '$.sessionId') END = ?)
+      ) LIMIT 1`).get(id, sessionId, sessionId, sessionId);
+    if (shared) fail(409, '此会话仍被其他任务引用。请保留会话，或先处理其他关联任务。');
+  }
+
+  #reservation(card, key, id) {
+    const d = card.deletion;
+    if (!pendingDeletion(card) || d.deleteSession !== true || !d.sessionId || card.sessionId !== d.sessionId)
+      fail(409, '删除预约已变更或不存在。');
+    const row = this.#db.prepare('SELECT * FROM board_session_deletions WHERE session_id = ?').get(d.sessionId);
+    if (!row || row.workspace !== key || row.card_id !== id || row.reservation_id !== d.id ||
+        row.worker_id !== d.workerId || row.state !== d.phase || row.session_created_at !== d.sessionCreatedAt ||
+        row.generation !== d.generation)
+      fail(409, '删除预约的持久记录与任务不一致，请先核对。');
+    return row;
+  }
+
+  // Owner-requested card deletion, with durable exclusive reservation *before*
+  // any async official session deletion. sessionCreatedAt is the stable
+  // official identity checked by the host, or null only when proven absent.
+  reserveDeletion(workspace, id, fields) {
+    const key = workspaceKey(workspace);
+    id = cardId(id);
+    const input = objectFields(fields, ['version', 'deleteSession', 'sessionId', 'sessionCreatedAt']);
+    const version = expectedVersion(input);
+    if (typeof input.deleteSession !== 'boolean') fail(400, '须明确是否同时删除会话。');
+    const expectedSession = input.sessionId === null ? null : string(input.sessionId, '关联会话编号', 256, { trim: false });
+    const hasCreatedAt = has(input, 'sessionCreatedAt');
+    const identity = hasCreatedAt ? input.sessionCreatedAt : null;
+    if (identity !== null && (!Number.isSafeInteger(identity) || identity < 0))
+      fail(400, '会话创建时间无效。');
+    if (input.deleteSession && expectedSession && !hasCreatedAt)
+      fail(400, '缺少已核实的会话创建时间。');
+    return this.#tx(true, () => {
+      const card = this.#find(key, id, version, true);
+      this.#checkDeletable(card);
+      const actualSession = card.sessionId ?? null;
+      if (actualSession !== expectedSession) fail(409, '任务关联的会话已变更，请刷新后再试。');
+      if (pendingDeletion(card)) {
+        // A new explicit owner retry gets a fresh worker token but never a
+        // different target/session identity, and cannot choose card-only.
+        if (!input.deleteSession || !actualSession || identity !== card.deletion.sessionCreatedAt)
+          fail(409, '关联会话删除尚待核验，须明确按原会话继续核验，不能仅删除任务。');
+        const row = this.#reservation(card, key, id);
+        this.#checkExclusiveDeletionSession(id, actualSession);
+        const now = new Date().toISOString();
+        const generation = row.generation + 1;
+        if (!Number.isSafeInteger(generation)) fail(409, '删除预约次数超出上限。');
+        const workerId = randomUUID();
+        const deletion = { ...card.deletion, phase: 'pending', generation, workerId, updatedAt: now };
+        delete deletion.error;
+        this.#db.prepare(`
+          UPDATE board_session_deletions SET worker_id = ?, generation = ?, state = 'pending', updated_at = ?
+          WHERE session_id = ?`).run(workerId, generation, now, actualSession);
+        const saved = this.#save(key, card, { ...card, deletion }, '用户明确继续核验关联会话删除', now);
+        return { deleted: false, card: saved };
+      }
+      if (!input.deleteSession || !actualSession) {
+        this.#deleteCard(key, id);
+        return { deleted: true, sessionDeleted: false };
+      }
+      if (card.execution?.sessionId && card.execution.sessionId !== actualSession)
+        fail(409, '历史执行与当前关联会话不一致，不能安全删除会话。');
+      this.#assertBindableSession(actualSession);
+      this.#checkExclusiveDeletionSession(id, actualSession);
+      const now = new Date().toISOString();
+      const deletion = { id: randomUUID(), workerId: randomUUID(), generation: 1, phase: 'pending',
+        deleteSession: true, sessionId: actualSession, sessionCreatedAt: identity, createdAt: now, updatedAt: now };
+      this.#db.prepare(`
+        INSERT INTO board_session_deletions(session_id, workspace, card_id, reservation_id, worker_id,
+          session_created_at, generation, state, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`).run(
+          actualSession, key, id, deletion.id, deletion.workerId, identity, deletion.generation, now, now);
+      const saved = this.#save(key, card, { ...card, deletion }, '已登记删除任务及原关联会话，等待官方核验', now);
+      return { deleted: false, card: saved };
+    });
+  }
+
+  #deletionWorker(key, id, reservationId, workerId) {
+    const card = this.#find(key, id, undefined, true);
+    this.#checkDeletable(card);
+    const row = this.#reservation(card, key, id);
+    if (row.state !== 'pending' || row.reservation_id !== reservationId || row.worker_id !== workerId)
+      fail(409, '删除预约已经由其他操作接管或等待再次核验。');
+    return { card, row };
+  }
+
+  // Narrow read-only fence immediately before the host calls the native
+  // deletion API. It cannot make SQLite and that asynchronous API one atomic
+  // transaction, but rejects stale workers and any changed task association
+  // as late as possible without holding a database write lock over the call.
+  assertDeletionWorker(workspace, id, reservationId, workerId) {
+    const key = workspaceKey(workspace);
+    id = cardId(id);
+    reservationId = cardId(reservationId);
+    workerId = cardId(workerId);
+    this.#tx(false, () => {
+      const { row } = this.#deletionWorker(key, id, reservationId, workerId);
+      this.#checkExclusiveDeletionSession(id, row.session_id);
+    });
+  }
+
+  // Trusted host calls this only after it proves the exact official session
+  // is absent. Retirement and task deletion commit atomically.
+  finishDeletion(workspace, id, reservationId, workerId) {
+    const key = workspaceKey(workspace);
+    id = cardId(id);
+    reservationId = cardId(reservationId);
+    workerId = cardId(workerId);
+    return this.#tx(true, () => {
+      const { row } = this.#deletionWorker(key, id, reservationId, workerId);
+      this.#checkExclusiveDeletionSession(id, row.session_id);
+      this.#db.prepare(`UPDATE board_session_deletions SET state = 'retired', updated_at = ?
+        WHERE session_id = ?`).run(new Date().toISOString(), row.session_id);
+      this.#deleteCard(key, id);
+      return { deleted: true, sessionDeleted: true };
+    });
+  }
+
+  // Only the first worker, if the host never called official deletion, may
+  // release a reservation on a definitive preflight refusal. Any attempted or
+  // recovered deletion remains frozen until an explicit owner recheck.
+  failDeletion(workspace, id, reservationId, workerId, fields) {
+    const key = workspaceKey(workspace);
+    id = cardId(id);
+    reservationId = cardId(reservationId);
+    workerId = cardId(workerId);
+    const input = objectFields(fields, ['uncertain', 'error']);
+    if (typeof input.uncertain !== 'boolean') fail(400, '须明确删除结果是否仍待核验。');
+    const error = string(input.error, '删除错误摘要', 1000, { multiline: true });
+    return this.#tx(true, () => {
+      const { card, row } = this.#deletionWorker(key, id, reservationId, workerId);
+      if (!input.uncertain && row.generation !== 1)
+        fail(409, '恢复后的删除仍须保留预约直至官方核验。');
+      const now = new Date().toISOString();
+      const deletion = { ...card.deletion, phase: input.uncertain ? 'uncertain' : 'failed', error, updatedAt: now };
+      if (input.uncertain) this.#db.prepare(`
+        UPDATE board_session_deletions SET state = 'uncertain', updated_at = ? WHERE session_id = ?`).run(now, row.session_id);
+      else this.#db.prepare('DELETE FROM board_session_deletions WHERE session_id = ?').run(row.session_id);
+      return this.#save(key, card, { ...card, deletion },
+        input.uncertain ? '关联会话删除结果待核验；任务保留' : '删除预检查失败；未删除任务或会话', now);
+    });
+  }
+
+  // Legacy card-only deletion. No official session operation is authorized.
   remove(workspace, id, fields) {
     const key = workspaceKey(workspace);
     id = cardId(id);
     const version = expectedVersion(objectFields(fields, ['version']));
     return this.#tx(true, () => {
       const card = this.#find(key, id, version);
-      if (activeExecution(card)) fail(409, '尚未结束的执行不能删除。');
-      const deleted = this.#db.prepare('DELETE FROM board_cards WHERE workspace = ? AND id = ?').run(key, id);
-      if (deleted.changes > 0) this.#changed = true;
+      this.#checkDeletable(card);
+      this.#deleteCard(key, id);
       return {};
     });
   }

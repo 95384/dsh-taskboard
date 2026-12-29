@@ -185,8 +185,18 @@ test('real official DSH Desktop authentication: fixed create/patch/delete via fo
   }
   assert.equal((await f(itemPath(card.id),'DELETE',{version:changed.data.version},{'Origin':'https://foreign.invalid','X-Board-Request':'local'})).status,403);
   assert.deepEqual(store.list('wa'),saved);
-  const dropped=await f(itemPath(card.id),'DELETE',{version:changed.data.version});
+  // The legacy manual doing state is now explicitly unresolved; neither
+  // checkbox option may silently remove the execution tracking.
+  for(const deleteSession of [false,true]){
+    const busy=await f(itemPath(card.id),'DELETE',{version:changed.data.version,deleteSession});
+    assert.equal(busy.status,409,JSON.stringify(busy.data));
+    assert.deepEqual(store.list('wa'),saved);
+  }
+  const settled=await f(itemPath(card.id),'PATCH',{version:changed.data.version,status:'review'});
+  assert.equal(settled.status,200,JSON.stringify(settled.data));
+  const dropped=await f(itemPath(card.id),'DELETE',{version:settled.data.version,deleteSession:false});
   assert.equal(dropped.status,200,JSON.stringify(dropped.data));
+  assert.deepEqual(dropped.data,{deleted:true,sessionDeleted:false});
   assert.equal(store.list('wa').length,0);
 });
 
