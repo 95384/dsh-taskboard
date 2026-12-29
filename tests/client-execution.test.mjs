@@ -1,0 +1,92 @@
+// Exercises the real native browser module via its published factory, without
+// executing React's DOM, opening a provider connection, or starting any model.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import vm from 'node:vm';
+import { readFileSync } from 'node:fs';
+
+const js=readFileSync(new URL('../client/client.js',import.meta.url),'utf8');
+const origin='https://isolated.test';
+const clone=v=>JSON.parse(JSON.stringify(v));
+const catalog={default:{provider:'local-fixture',model:'a-model',reasoningEffort:'high'},
+  routableProviders:['local-fixture'], groups:[
+    {id:'local-fixture',name:'Fixture provider',apiKey:'MUST-NOT-FORWARD',models:[
+      {id:'a-model',name:'Fixture model',reasoning:{efforts:[{id:'low',name:'Low'},
+        {id:'high',name:'High',description:'private'}, {id:'high',name:'Duplicate'}],defaultEffort:'low'}},
+      {id:'non-reasoning',name:'Another route'},
+    ]},
+    {id:'unavailable',name:'Unavailable',models:[{id:'x',name:'x'}]},
+  ], failures:[{id:'x',message:'MUST-NOT-FORWARD'}]};
+function moduleFixture(){
+  let registration;
+  const sent=[],listeners=new Map(),fetches=[],cleanups=[];
+  const child={postMessage:(data,target)=>sent.push({data:clone(data),target})};
+  const frame={contentWindow:child, addEventListener(){}, removeEventListener(){}};
+  let apiResponse=async()=>({ok:true,json:async()=>({id:'card'})});
+  const window={location:{href:origin+'/',origin},__ModuleLoader__:{load(x){registration=x;}},
+    addEventListener(key,fn){listeners.set(key,fn);}, removeEventListener(key){listeners.delete(key);}};
+  const globals={window,URL,AbortController,fetch:async(url,opt)=>{
+    fetches.push({url:url.href,method:opt.method,body:opt.body&&JSON.parse(opt.body),headers:opt.headers&&clone(opt.headers)});
+    return apiResponse(url,opt);
+  }};
+  vm.runInNewContext(js,globals,{filename:'client.js'});
+  const fakeReact={createElement(){},useRef(){return {current:frame};},useState(v){return [v,()=>{}];},
+    useEffect(fn){cleanups.push(fn());}};
+  const client=registration.factory(name=>{assert.equal(name,'react');return fakeReact;});
+  const entries=new Map(),opened=[];
+  let panel='dsh-taskboard-studio';
+  const ctx={
+    slots:{inject(key,fn){fn();},register(opts,component){entries.set(opts.name,component);}},
+    layout:{panelInfo:{getSnapshot:()=>({activePanelId:panel}),subscribe:()=>()=>{}},selectPanel(id){panel=id;}},
+    uiWorkspace:{openSession(id){opened.push(id);}},
+    remote:{models:{catalog:async()=>({ok:true,value:catalog})}},
+  };
+  client.apply(ctx); entries.get('main')();
+  const invoke=(data,src=child,from=origin)=>listeners.get('message')?.({data,origin:from,source:src});
+  return {client,invoke,sent,fetches,opened,dispose(){for(const fn of cleanups)fn();},response(fn){apiResponse=fn;}};
+}
+
+test('official catalog normalization selects only routable exact models and reasoning levels, not credentials or provider diagnostics',()=>{
+  const f=moduleFixture();
+  const out=clone(f.client.normalizeModelCatalog(catalog));
+  assert.deepEqual(out.groups,[{id:'local-fixture',title:'Fixture provider',models:[
+    {id:'a-model',title:'Fixture model',reasoning:{levels:[{effort:'low',label:'Low'},{effort:'high',label:'High'}],defaultEffort:'low'}},
+    {id:'non-reasoning',title:'Another route'},
+  ]}]);
+  assert.deepEqual(out.defaultSelection,{provider:'local-fixture',model:'a-model',reasoningEffort:'high'});
+  assert.equal(out.unavailableReason,null);
+  assert.ok(!JSON.stringify(out).includes('MUST-NOT-FORWARD'));
+  const empty=clone(f.client.normalizeModelCatalog({...catalog,routableProviders:[]}));
+  assert.deepEqual(empty.groups,[]);assert.equal(empty.defaultSelection,null);assert.ok(empty.unavailableReason);
+  const badDefault=clone(f.client.normalizeModelCatalog({...catalog,default:{provider:'local-fixture',model:'a-model',reasoningEffort:'imaginary'}}));
+  assert.equal(badDefault.defaultSelection,null);
+  f.dispose();
+});
+
+test('native bridge checks source+origin and does not auto execute or accept arbitrary prompt/model values',async()=>{
+  const f=moduleFixture(),message={type:'board-execute',workspaceId:'ws',cardId:'card',version:4,prompt:'Injected',modelSelection:{provider:'wrong',model:'injected'}};
+  assert.equal(f.fetches.length,0);
+  await f.invoke(message,undefined,'https://foreign.test');
+  await f.invoke(message,{postMessage(){}});
+  await f.invoke({...message,type:'board-start-session'});
+  assert.equal(f.fetches.length,0);
+  await f.invoke({type:'board-models-request'});
+  assert.ok(f.sent.some(x=>x.data.type==='board-models' && x.target===origin));
+  let release;
+  f.response(()=>new Promise(resolve=>{release=()=>resolve({ok:true,json:async()=>({id:'card'})});}));
+  const active=f.invoke(message); await Promise.resolve();
+  await f.invoke(message);
+  assert.equal(f.fetches.length,1);
+  assert.equal(f.fetches[0].url,origin+'/studio-taskboard-api/cards/card/start?workspace=ws');
+  assert.equal(f.fetches[0].method,'POST');
+  assert.deepEqual(f.fetches[0].body,{version:4});
+  assert.equal(f.fetches[0].headers['X-Board-Request'],'local');
+  release();await active;
+  assert.ok(f.sent.some(x=>x.data.type==='board-execution'&&x.data.phase==='done'));
+  assert.ok(f.sent.some(x=>x.data.type==='board-refresh'));
+  assert.deepEqual(f.opened,[]);
+  await f.invoke({...message,retry:true,resume:true});
+  assert.equal(f.fetches.length,1);
+  assert.ok(f.sent.some(x=>x.data.type==='board-execution'&&x.data.phase==='error'));
+  f.dispose();
+});

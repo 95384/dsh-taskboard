@@ -1,5 +1,5 @@
-/* Original client face for DSH 0.4.0-rc.1; the Host discovers this package from its Loader mount.
-   React is provided by the running DSH page. No build step, patched upstream asset or global ctx. */
+/* Original client face for DSH 0.4.0-rc.1. React provided by running DSH;
+   no build step, patched upstream asset, or global ctx. */
 window.__ModuleLoader__.load({
   id: 'dsh-taskboard-studio',
   factory(require) {
@@ -9,68 +9,93 @@ window.__ModuleLoader__.load({
     const PANEL_ID = 'dsh-taskboard-studio';
     const validId = (s) => typeof s === 'string' && s.trim() === s && s.length > 0
       && s.length <= 512 && !/[\u0000-\u001f\u007f]/u.test(s);
+    const isPlainObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+    const exactIdentifier = (s, max) => validId(s) && s.length <= max;
+    const displayText = (value, fallback) => typeof value === 'string' && value.trim()
+      ? value.slice(0, 200) : fallback;
 
-    // The authenticated Host is authoritative for workspace membership, card links and versions.
-    async function boardApi(workspace, path, patch) {
+    // Only allowlisted official catalog fields leave the native plugin.
+    // Do not forward provider exception text, settings or credentials.
+    function normalizeModelCatalog(value) {
+      if (!isPlainObject(value) || !Array.isArray(value.groups) || !Array.isArray(value.routableProviders))
+        return { groups: [], defaultSelection: null, unavailableReason: 'DSH 模型目录暂不可用，请检查模型配置后重试。' };
+      const routable = new Set(value.routableProviders);
+      const groups = [], seenGroups = new Set();
+      for (const group of value.groups) {
+        if (!isPlainObject(group) || !exactIdentifier(group.id, 128) || !routable.has(group.id)
+          || seenGroups.has(group.id) || !Array.isArray(group.models)) continue;
+        const models = [], seenModels = new Set();
+        for (const model of group.models) {
+          if (!isPlainObject(model) || !exactIdentifier(model.id, 256) || seenModels.has(model.id)) continue;
+          const out = { id: model.id, title: displayText(model.name, model.id) };
+          if (isPlainObject(model.reasoning) && Array.isArray(model.reasoning.efforts)) {
+            const levels = [], used = new Set();
+            for (const effort of model.reasoning.efforts) {
+              if (!isPlainObject(effort) || !exactIdentifier(effort.id, 64) || used.has(effort.id)) continue;
+              used.add(effort.id);
+              levels.push({ effort: effort.id, label: displayText(effort.name, effort.id) });
+            }
+            if (levels.length) out.reasoning = { levels,
+              ...(used.has(model.reasoning.defaultEffort) ? { defaultEffort: model.reasoning.defaultEffort } : {}) };
+          }
+          seenModels.add(model.id); models.push(out);
+        }
+        if (models.length) {
+          seenGroups.add(group.id);
+          groups.push({ id: group.id, title: displayText(group.name, group.id), models });
+        }
+      }
+      let defaultSelection = null;
+      if (isPlainObject(value.default)) {
+        const group = groups.find(g => g.id === value.default.provider);
+        const model = group?.models.find(m => m.id === value.default.model);
+        const effort = value.default.reasoningEffort;
+        if (model && (effort === undefined || model.reasoning?.levels.some(l => l.effort === effort))) {
+          defaultSelection = { provider: group.id, model: model.id, ...(effort === undefined ? {} : { reasoningEffort: effort }) };
+        }
+      }
+      return { groups, defaultSelection, unavailableReason: !groups.length
+        ? '没有 DSH 当前可用的模型。请在 DSH 模型设置中登录或添加 API Key 后刷新。'
+        : defaultSelection === null ? 'DSH 默认模型当前不可用，请明确选择以下可用模型。' : null };
+    }
+    async function readCatalog(ctx) {
+      try {
+        const result = await ctx.remote.models.catalog();
+        return normalizeModelCatalog(result?.ok ? result.value : null);
+      } catch { return normalizeModelCatalog(null); }
+    }
+    async function boardApi(workspace, path, method='GET', body) {
       const url = new URL('/studio-taskboard-api/' + path, window.location.href);
       url.searchParams.set('workspace', workspace);
-      const init = { method: patch ? 'PATCH' : 'GET', credentials: 'same-origin', cache: 'no-store' };
-      if (patch) {
+      const init = { method, credentials: 'same-origin', cache: 'no-store' };
+      if (body !== undefined) {
         init.headers = { 'Content-Type': 'application/json', 'X-Board-Request': 'local' };
-        init.body = JSON.stringify(patch);
+        init.body = JSON.stringify(body);
       }
-      const response = await fetch(url, init);
-      const data = await response.json();
-      if (!response.ok) throw new Error(data?.error || '本地看板未响应');
+      let response, data;
+      try { response = await fetch(url, init); data = await response.json(); }
+      catch { throw new Error(method === 'POST'
+        ? '无法确认启动请求是否已到达 DSH。请刷新任务状态，不要重复创建执行。'
+        : '无法连接本地看板，请刷新后重试。'); }
+      if (!response.ok) throw new Error(typeof data?.error === 'string' ? data.error.slice(0, 500) : '本地看板未响应。');
       return data;
     }
-    async function prepareDraft(ctx, msg, signal) {
-      const workspace = msg.workspaceId, id = msg.cardId;
-      const state = await boardApi(workspace, 'state');
-      signal.throwIfAborted();
-      const card = state.workspace === workspace && state.cards.find((c) => c.id === id);
-      if (!card || card.version !== msg.version) throw new Error('任务已被修改或移除；请刷新并重新打开详情。');
-      if (card.status === 'done') throw new Error('已完成的任务请先重新打开，再起草。');
-      if (card.sessionId && !state.sessions.some((s) => s.id === card.sessionId)) {
-        throw new Error('关联会话已归档或不再属于该工作区。请先重新关联。');
-      }
-      let sessionId = card.sessionId, created = false, linked = Boolean(card.sessionId);
-      try {
-        if (!sessionId) {
-          sessionId = await ctx.sessions.create({ workspaceId: workspace });
-          if (!validId(sessionId)) throw new Error('DSH 未返回有效的会话编号。');
-          created = true;
-        }
-        signal.throwIfAborted();
-        await ctx.sessions.using(sessionId, { source: 'boardDraft', facets: { conversation: true }, signal }, async (ref) => {
-          signal.throwIfAborted();
-          // CAS before touching a draft. A stale second browser never appends to an unintended conversation.
-          await boardApi(workspace, 'cards/' + encodeURIComponent(id), {
-            version: msg.version, sessionId, ...(card.status === 'todo' ? { status: 'doing' } : {}),
-          });
-          linked = true;
-          signal.throwIfAborted();
-          const result = ctx.conversation.input.requestDraftInitialization(ref.binding, {
-            prompt: msg.prompt, whenDraftExists: 'append',
-          });
-          if (result !== 'applied') throw new Error('DSH 输入框当前不可编辑。');
-          ctx.uiWorkspace.openSession(sessionId);
-        });
-      } catch (e) {
-        if (signal.aborted) throw e;
-        const reason = typeof e?.message === 'string' ? e.message.slice(0, 360) : '请稍后重试。';
-        const partial = e?.rpcError?.data?.sessionId;
-        const recovery = created && !linked ? 'DSH 已新建会话 ' + sessionId + '，但无法确认关联。请刷新任务；如仍未关联，可从列表选择该会话。'
-          : validId(partial) ? 'DSH 已创建会话 ' + partial + '，但未能确认关联。'
-          : linked ? '会话已关联。可手动打开关联会话并检查草稿。' : '';
-        throw new Error([reason, recovery].filter(Boolean).join(' '));
-      }
+    // Versioned persisted card is the only authority for model, session and
+    // canonical prompt. No arbitrary prompt/model accepts this client message.
+    async function executeCard(msg, api=boardApi) {
+      if (!validId(msg?.workspaceId) || !validId(msg?.cardId)
+        || !Number.isSafeInteger(msg?.version) || msg.version < 1
+        || (msg.retry !== undefined && msg.retry !== true)
+        || (msg.resume !== undefined && msg.resume !== true) || (msg.retry && msg.resume))
+        throw new Error('任务启动信息不完整，请刷新后重试。');
+      return await api(msg.workspaceId, 'cards/' + encodeURIComponent(msg.cardId) + '/start', 'POST', {
+        version: msg.version,
+        ...(msg.retry === true ? { retry: true } : {}),
+        ...(msg.resume === true ? { resume: true } : {}),
+      });
     }
 
     function apply(ctx) {
-      // Independent sidebar icon; DSH owns the labeled navigation row (including
-      // pinning, highlight, mobile rail and selection). Main panel selection
-      // does not mutate the Session workspace until an explicit card action.
       function BoardIcon({ size = 18 }) {
         return h('svg', {
           viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
@@ -78,66 +103,99 @@ window.__ModuleLoader__.load({
         }, h('rect', { x: 2.5, y: 4, width: 19, height: 16, rx: 3 }),
         h('path', { d: 'M8.5 4v16m7-16v16M5.5 8v4m6.5-4v7m6.5-7v2', strokeLinecap: 'round' }));
       }
-
+      // Native panel navigation does not cancel an explicitly authorized Host
+      // start. Suppress duplicate gestures here, and rely on Host CAS/durable
+      // execution state across page reloads and separate clients.
+      const pending = new Map();
+      const observers = new Set();
       function BoardPanel() {
         const frame = useRef(null);
         const [error, setError] = useState('');
         useEffect(() => {
           const lifetime = new AbortController();
-          let busy = false;
-          const onMessage = async (ev) => {
-            // Not even another same-origin tab or frame may dispatch a card action.
-            if (ctx.layout.panelInfo.getSnapshot().activePanelId !== PANEL_ID || !frame.current
-              || ev.origin !== window.location.origin || busy
-              || ev.source !== frame.current.contentWindow || !ev.data || typeof ev.data !== 'object') return;
+          let navigationBusy = false, catalogBusy = false;
+          const child = frame.current?.contentWindow;
+          const validChild = ev => ctx.layout.panelInfo.getSnapshot().activePanelId === PANEL_ID
+            && frame.current?.contentWindow === child
+            && ev.origin === window.location.origin && ev.source === child
+            && isPlainObject(ev.data);
+          const post = message => {
+            if (!lifetime.signal.aborted && frame.current?.contentWindow === child)
+              child?.postMessage(message, window.location.origin);
+          };
+          const catalog = async () => {
+            if (catalogBusy) return;
+            catalogBusy = true;
+            try { post({ type: 'board-models', ...await readCatalog(ctx) }); }
+            finally { catalogBusy = false; }
+          };
+          const observe = message => {
+            if (lifetime.signal.aborted) return;
+            post(message);
+            if (message.type === 'board-execution') {
+              if (message.phase === 'error') setError(message.error);
+              if (message.phase === 'busy' || message.phase === 'done') setError('');
+            }
+          };
+          observers.add(observe);
+          const publish = message => { for (const listener of observers) listener(message); };
+          const onMessage = async ev => {
+            if (!validChild(ev)) return;
             const data = ev.data;
-            try {
-              if (data.type === 'board-open-session' && validId(data.id) && validId(data.workspaceId)) {
-                busy = true;
+            if (data.type === 'board-models-request') {
+              await catalog();
+            } else if (data.type === 'board-open-session' && !navigationBusy
+              && validId(data.id) && validId(data.workspaceId)) {
+              navigationBusy = true;
+              try {
                 const state = await boardApi(data.workspaceId, 'state');
                 lifetime.signal.throwIfAborted();
                 if (state.workspace !== data.workspaceId || !state.sessions.some(s => s.id === data.id))
                   throw Error('关联会话已归档或不再属于该工作区。');
                 ctx.uiWorkspace.openSession(data.id);
-              } else if (data.type === 'board-start-session' && validId(data.workspaceId)
-                && validId(data.cardId) && Number.isSafeInteger(data.version) && data.version >= 1
-                && typeof data.prompt === 'string' && data.prompt.trim() && data.prompt.length <= 65536) {
-                busy = true;
-                setError('正在准备会话草稿…');
-                const run = () => prepareDraft(ctx, data, lifetime.signal);
-                try {
-                  if (navigator.locks?.request) {
-                    await navigator.locks.request('dsh-board-draft:' + data.workspaceId + ':' + data.cardId, {
-                      signal: lifetime.signal,
-                    }, run);
-                  } else await run();
-                } finally {
-                  if (!lifetime.signal.aborted) ev.source.postMessage({
-                    type: 'board-refresh', workspaceId: data.workspaceId, cardId: data.cardId,
-                  }, ev.origin);
-                }
-                if (lifetime.signal.aborted) return;
-                setError('');
-              } else return;
-              // uiWorkspace.openSession intentionally brings its target into
-              // the conversation column; never choose an implicit blank here.
-            } catch (e) {
-              if (!lifetime.signal.aborted) setError(e?.message || '未能打开会话。请刷新后重试。');
-            } finally {
-              busy = false;
+              } catch (e) {
+                if (!lifetime.signal.aborted) setError(e?.message || '未能打开关联会话。');
+              } finally { navigationBusy = false; }
+            } else if (data.type === 'board-execute' && validId(data.workspaceId) && validId(data.cardId)) {
+              const identity = { workspaceId: data.workspaceId, cardId: data.cardId };
+              const key = JSON.stringify([identity.workspaceId, identity.cardId]);
+              if (pending.has(key)) { post({ type: 'board-execution', ...identity, phase: 'busy' }); return; }
+              pending.set(key, identity);
+              publish({ type: 'board-execution', ...identity, phase: 'busy' });
+              try {
+                await executeCard(data);
+                publish({ type: 'board-execution', ...identity, phase: 'done' });
+              } catch (e) {
+                publish({ type: 'board-execution', ...identity, phase: 'error',
+                  error: e?.message || '未能确认任务启动，请刷新状态。' });
+              } finally {
+                pending.delete(key);
+                publish({ type: 'board-refresh', ...identity });
+              }
             }
           };
           window.addEventListener('message', onMessage);
+          const announcePending = () => {
+            for (const identity of pending.values())
+              post({ type: 'board-execution', ...identity, phase: 'busy' });
+            post({ type: 'board-visible' });
+            // Requesting at load also covers a very fast child that announced
+            // its catalog request before React's post-commit effect started.
+            void catalog();
+          };
+          const cleanupFrame = frame.current;
+          cleanupFrame?.addEventListener('load', announcePending);
           const withdraw = ctx.layout.panelInfo.subscribe(() => {
             if (ctx.layout.panelInfo.getSnapshot().activePanelId !== PANEL_ID) lifetime.abort();
           });
           return () => {
             lifetime.abort();
+            observers.delete(observe);
             withdraw();
+            cleanupFrame?.removeEventListener('load', announcePending);
             window.removeEventListener('message', onMessage);
           };
         }, []);
-
         return h('section', {
           className: 'dsh-studio-board-panel', 'aria-label': '任务看板页面',
           'data-taskboard-panel': PANEL_ID,
@@ -156,7 +214,7 @@ window.__ModuleLoader__.load({
         name: 'sidebar.panellist', id: PANEL_ID, order: 5, label: '任务看板',
       }, BoardIcon));
     }
-    return { inject: ['slots', 'layout', 'uiWorkspace', 'sessions', 'conversation'], apply };
+    return { inject: ['slots', 'layout', 'uiWorkspace', 'remote', 'remote:models'], apply, normalizeModelCatalog, executeCard };
   },
   meta: () => ({ stylesheets: {
     'board/panel.css': { text: () => `

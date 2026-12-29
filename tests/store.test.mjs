@@ -253,7 +253,7 @@ test('reads existing v1 DB in place; global workspace identity is from SQL and o
 
   db = new BoardStore(dir);
   const [orphan, known] = db.listAll();
-  assert.deepEqual(known, { ...legacyOne, workspaceId: 'known-project',
+  assert.deepEqual(known, { ...legacyOne, modelSelection: null, execution: null, workspaceId: 'known-project',
     history: [{ at, text: '创建任务：待办' }, { at, text: '待办 → 进行中' }] });
   assert.equal(orphan.workspaceId, 'removed-project');
   assert.equal(orphan.id, legacyTwo.id);
@@ -262,6 +262,13 @@ test('reads existing v1 DB in place; global workspace identity is from SQL and o
   assert.deepEqual(legacy.prepare('SELECT name, sql FROM sqlite_schema ORDER BY name').all(), schemaBefore);
   assert.deepEqual(legacy.prepare('SELECT * FROM board_cards ORDER BY rowid').all(), cardsBefore);
   assert.deepEqual(legacy.prepare('SELECT * FROM board_events ORDER BY seq').all(), eventsBefore);
+  assert.equal(db.list('known-project')[0].modelSelection, null);
+  const started = db.beginExecution('known-project', legacyOne.id, { version: legacyOne.version });
+  assert.equal(started.execution.modelSelection, null);
+  assert.equal(started.execution.sessionId, legacyOne.sessionId);
+  assert.match(started.execution.prompt, /Old v1 card/);
+  assert.deepEqual(started.history.slice(0, -1), known.history);
+  assert.equal(legacy.prepare('PRAGMA user_version').get().user_version, 1);
 });
 
 test('global listing returns independent snapshots and observes committed card/history pairs only', t => {
@@ -311,4 +318,266 @@ test('global read does not authorize moving or mutating across projects via spoo
   blocked(404, () => db.remove('project-b', card.id, { version: 1 }));
   blocked(404, () => db.submitForReview('project-b', card.id, { version: 1 }));
   assert.deepEqual(db.listAll(), [globalCard]);
+});
+
+const model = { provider: 'provider-1', model: 'official-model', reasoningEffort: 'high' };
+const start = (db, card, extra = {}) => db.beginExecution('w', card.id, { version: card.version, ...extra });
+const phase = (db, card, value, error) => db.setExecutionPhase('w', card.id, card.execution.id, value, error);
+const bind = (db, card, sid) => db.bindExecution('w', card.id, card.execution.id, sid);
+const resolveModel = (db, card, selection = model) => db.recordExecutionModel('w', card.id, card.execution.id, selection);
+const claim = (db, card) => db.claimSubmission('w', card.id, card.execution.id);
+const resume = (db, card) => db.resumeExecution('w', card.id, { version: card.version });
+const recordTurn = (db, card, turn) => db.recordExecutionTurn('w', card.id, card.execution.id, turn);
+
+test('model selection is strict; owner cannot forge execution metadata or bypass effective route validation', t => {
+  const { db } = setup(t);
+  const base = db.create('w', { title: 'Default model' });
+  assert.equal(base.modelSelection, null);
+  assert.equal(base.execution, null);
+  for (const modelSelection of [false, '', [], {}, { provider:'p' }, { provider:' p',model:'m' },
+    { provider:'p',model:'x'.repeat(257) }, { provider:'p',model:'m',reasoningEffort:3 },
+    { provider:'p',model:'m',temperature:1 }, JSON.parse('{"provider":"p","model":"m","__proto__":{}}')]) {
+    blocked(400, () => db.create('w', { title:'invalid', modelSelection }));
+    blocked(400, () => db.update('w', base.id, { version:1, modelSelection }));
+  }
+  for (const metadata of [{ execution:null }, { phase:'finished' }, { prompt:'spoof' }, { attemptId:'fake' }, { actualModelSelection:model }]) {
+    blocked(400, () => db.create('w', { title:'invalid', ...metadata }));
+    blocked(400, () => db.update('w', base.id, { version:1, ...metadata }));
+    blocked(400, () => start(db, base, metadata));
+  }
+  let c = db.update('w', base.id, {version:1, modelSelection:model, sessionId:'s'});
+  c = start(db,c);
+  blocked(409, () => claim(db,c));
+  blocked(400, () => resolveModel(db,c,null));
+  for (const wrong of [{...model,model:'other'}, {...model,provider:'other'}, {...model,reasoningEffort:'low'}, {provider:model.provider,model:model.model}])
+    blocked(409, () => resolveModel(db,c,wrong));
+  c = resolveModel(db,c);
+  assert.deepEqual(c.execution.actualModelSelection,model);
+  assert.deepEqual(resolveModel(db,c),c);
+  assert.equal(claim(db,c).execution.phase,'submitted');
+});
+
+test('execution snapshots canonical task, model and actual route; owner edits cannot change active content; only actual completion reaches review', t => {
+  const { db,open } = setup(t);
+  let c = db.create('w', {title:'Task title',description:'Multiline instruction\nCheck output',
+    checklist:[{text:'First criterion',done:true},{text:'Second criterion',done:false}],sessionId:'s',modelSelection:model});
+  c = move(db,c,'doing');
+  assert.equal(c.execution,null); // passive/manual legacy state never starts execution
+  c = start(db,c);
+  const attempt = structuredClone(c.execution);
+  assert.equal(c.status,'doing');
+  assert.match(attempt.id,/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/);
+  assert.equal(attempt.phase,'preparing');
+  assert.deepEqual(attempt.modelSelection,model);
+  for (const value of [c.id,c.title,c.description,'- [x] First criterion','- [ ] Second criterion','人工验收'])
+    assert.ok(attempt.prompt.includes(value),value);
+  blocked(409,()=>start(db,c));
+  blocked(409,()=>start(db,c,{retry:true}));
+  blocked(409,()=>db.remove('w',c.id,{version:c.version}));
+  blocked(409,()=>db.submitForReview('w',c.id,{version:c.version}));
+  for (const patch of [{status:'review'},{title:'new'},{description:'new'},{sessionId:'new'},{checklist:[]},{modelSelection:null}])
+    blocked(409,()=>db.update('w',c.id,{version:c.version,...patch}));
+  c = db.update('w',c.id,{version:c.version,priority:'high',modelSelection:model,title:c.title});
+  assert.deepEqual(c.execution,attempt);
+  c = resolveModel(db,c);
+  db.close();
+  const reopened=open();
+  assert.deepEqual(reopened.list('w'),[c]);
+  blocked(409,()=>phase(reopened,c,'running'));
+  blocked(409,()=>phase(reopened,c,'finished'));
+  c = claim(reopened,c);
+  assert.ok(Number.isFinite(Date.parse(c.execution.submittedAt)));
+  blocked(409,()=>claim(reopened,c));
+  blocked(409,()=>resume(reopened,c));
+  blocked(409,()=>phase(reopened,c,'finished'));
+  c = recordTurn(reopened,c,12);
+  assert.equal(c.execution.turn,12);
+  assert.equal(c.status,'doing');
+  assert.deepEqual(phase(reopened,c,'running'),c);
+  blocked(409,()=>phase(reopened,c,'submitted'));
+  c = phase(reopened,c,'waiting');
+  c = phase(reopened,c,'running');
+  c = phase(reopened,c,'finished');
+  assert.equal(c.status,'review');
+  assert.deepEqual(phase(reopened,c,'finished'),c);
+  blocked(409,()=>phase(reopened,c,'running'));
+  blocked(409,()=>move(reopened,c,'done'));
+  c = reopened.update('w',c.id,{version:c.version,checklist:c.checklist.map(item=>({...item,done:true}))});
+  c = move(reopened,c,'done');
+  assert.deepEqual(phase(reopened,c,'finished'),c);
+  assert.match(c.history.at(-1).text,/人工验收通过/);
+  blocked(409,()=>start(reopened,c));
+  c = move(reopened,c,'doing');
+  const rework=start(reopened,c);
+  assert.notEqual(rework.execution.id,attempt.id);
+  assert.match(rework.execution.prompt,/返工或续做/);
+  assert.match(rework.history.at(-2).text,/人工重新打开/);
+});
+
+test('execution binds an immutable session, stays workspace-scoped and excludes simultaneous board jobs in same session', t => {
+  const {db,open}=setup(t);
+  let c=start(db,db.create('w',{title:'New session'}));
+  c=resolveModel(db,c);
+  assert.equal(c.execution.sessionId,null);
+  blocked(409,()=>claim(db,c));
+  blocked(404,()=>db.bindExecution('other',c.id,c.execution.id,'s'));
+  blocked(404,()=>db.claimSubmission('other',c.id,c.execution.id));
+  blocked(404,()=>db.setExecutionPhase('other',c.id,c.execution.id,'failed'));
+  blocked(404,()=>db.recordExecutionModel('other',c.id,c.execution.id,model));
+  c=bind(db,c,'s');
+  assert.equal(c.sessionId,'s');
+  assert.equal(c.execution.sessionId,'s');
+  const second=open();
+  blocked(409,()=>bind(second,c,'different'));
+  assert.deepEqual(bind(second,c,'s'),c);
+  const task2=db.create('w',{title:'Competing task',sessionId:'s'});
+  blocked(409,()=>start(second,task2));
+  const task3=start(db,db.create('w',{title:'Other new task'}));
+  blocked(409,()=>bind(second,task3,'s'));
+  c=claim(db,c);
+  blocked(409,()=>bind(db,c,'s'));
+  c=recordTurn(db,c,0);
+  c=phase(db,c,'finished');
+  assert.equal(start(db,task2).sessionId,'s');
+  assert.equal(db.list('w').find(card=>card.id===task3.id).sessionId,null);
+});
+
+test('definite failure and cancellation stay doing; explicit retry creates fresh UUID, current model/prompt and retains prior audit', t => {
+  const {db}=setup(t);
+  let c=start(db,db.create('w',{title:'Original',modelSelection:model,sessionId:'s'}));
+  c=claim(db,resolveModel(db,c));
+  c=recordTurn(db,c,4);
+  const old=c.execution.id;
+  c=phase(db,c,'failed','safe diagnostic');
+  assert.equal(c.status,'doing');
+  assert.equal(c.execution.error,'safe diagnostic');
+  assert.ok(!c.history.some(event=>event.text.includes('safe diagnostic')));
+  blocked(409,()=>start(db,c));
+  blocked(409,()=>resume(db,c));
+  blocked(409,()=>db.submitForReview('w',c.id,{version:c.version}));
+  blocked(409,()=>db.update('w',c.id,{version:c.version,status:'review'}));
+  blocked(409,()=>db.update('w',c.id,{version:c.version,sessionId:'other'}));
+  blocked(409,()=>phase(db,c,'finished'));
+  c=db.update('w',c.id,{version:c.version,title:'Corrected',modelSelection:null});
+  assert.deepEqual(c.execution.modelSelection,model);
+  const retried=start(db,c,{retry:true});
+  assert.notEqual(retried.execution.id,old);
+  assert.equal(retried.execution.modelSelection,null);
+  assert.equal(retried.execution.actualModelSelection,undefined);
+  assert.equal(retried.execution.turn,undefined);
+  assert.match(retried.execution.prompt,/Corrected/);
+  assert.ok(retried.history.some(event=>event.text.includes(old)));
+  blocked(409,()=>db.setExecutionPhase('w',c.id,old,'finished'));
+  blocked(409,()=>db.claimSubmission('w',c.id,old));
+  blocked(409,()=>db.bindExecution('w',c.id,old,'s'));
+  const canceled=phase(db,retried,'canceled');
+  assert.equal(canceled.status,'doing');
+  blocked(409,()=>start(db,canceled));
+  assert.notEqual(start(db,canceled,{retry:true}).execution.id,retried.execution.id);
+});
+
+test('uncertain/preparing recovery requires explicit version, same ID, model and prompt; claim replay cannot dispatch',t=>{
+  const {db,open}=setup(t);
+  let c=start(db,db.create('w',{title:'Recover safely',sessionId:'s'}));
+  c=resolveModel(db,c);
+  const original=c.execution;
+  db.close();
+  const restored=open();
+  c=restored.list('w')[0];
+  const beforeResume=c;
+  c=resume(restored,c);
+  assert.equal(c.version,beforeResume.version+1);
+  blocked(409,()=>resume(restored,beforeResume));
+  blocked(409,()=>resolveModel(restored,c,{...model,model:'changed-default'}));
+  c=claim(restored,c);
+  blocked(409,()=>resume(restored,c));
+  const submittedAt=c.execution.submittedAt;
+  c=phase(restored,c,'uncertain','No receipt');
+  blocked(409,()=>start(restored,c,{retry:true}));
+  blocked(409,()=>claim(restored,c));
+  c=resume(restored,c);
+  assert.equal(c.execution.id,original.id);
+  assert.equal(c.execution.prompt,original.prompt);
+  assert.deepEqual(c.execution.actualModelSelection,original.actualModelSelection);
+  assert.equal(c.execution.submittedAt,submittedAt);
+  const second=open();
+  c=claim(second,c);
+  blocked(409,()=>claim(restored,c));
+  c=recordTurn(restored,c,2);
+  c=phase(restored,c,'uncertain');
+  c=resume(restored,c);
+  c=phase(restored,c,'finished'); // verified matching end can reconcile without replay
+  assert.equal(c.status,'review');
+  assert.equal(c.execution.id,original.id);
+});
+
+test('official inbox turn proof immutable; agent evidence is audit-only until matching official completion',t=>{
+  const {db,open}=setup(t);
+  let c=start(db,db.create('w',{title:'Proof',sessionId:'s'}));
+  c=resolveModel(db,c);
+  for (const value of [null,'0',Number.MAX_SAFE_INTEGER+1,2.5,-1]) blocked(400,()=>recordTurn(db,c,value));
+  blocked(409,()=>recordTurn(db,c,1));
+  c=claim(db,c);
+  blocked(409,()=>phase(db,c,'finished'));
+  blocked(409,()=>db.submitForReview('w',c.id,{version:c.version,note:'not proven yet'}));
+  blocked(409,()=>db.recordExecutionTurn('w',c.id,'stale-attempt',1));
+  blocked(404,()=>db.recordExecutionTurn('other',c.id,c.execution.id,1));
+  c=phase(db,c,'uncertain');
+  c=recordTurn(db,c,1);
+  assert.equal(c.execution.phase,'running');
+  assert.deepEqual(recordTurn(db,c,1),c);
+  blocked(409,()=>recordTurn(db,c,2));
+  const evidence=db.submitForReview('w',c.id,{version:c.version,note:'Output verified'});
+  assert.equal(evidence.status,'doing');
+  assert.deepEqual(evidence.execution,c.execution);
+  assert.match(evidence.history.at(-1).text,/等待官方执行结束.*Output verified/);
+  c=phase(db,evidence,'waiting');
+  assert.deepEqual(recordTurn(db,c,1),c);
+  c=phase(db,c,'running');
+  c=phase(db,c,'finished');
+  assert.equal(c.status,'review');
+  assert.deepEqual(recordTurn(db,c,1),c);
+  db.close();
+  const restarted=open();
+  assert.deepEqual(restarted.list('w'),[c]);
+  const returned=move(restarted,c,'doing');
+  assert.match(returned.history.at(-1).text,/人工退回返工/);
+  const next=start(restarted,returned);
+  assert.equal(next.execution.turn,undefined);
+  blocked(409,()=>recordTurn(restarted,c,1));
+});
+
+test('two independent writers racing start and claim cannot both win',async t=>{
+  const {db,dir}=setup(t);
+  const c=db.create('w',{title:'Concurrent execution',sessionId:'s'});
+  const moduleURL=new URL('../store.mjs',import.meta.url).href;
+  const race=data=>new Promise((resolve,reject)=>{
+    const worker=new Worker(`
+      const {workerData:d,parentPort}=require('node:worker_threads');
+      (async()=>{
+        const {BoardStore}=await import(d.moduleURL);
+        const db=new BoardStore(d.dir);
+        try {
+          const r=d.op==='begin' ? db.beginExecution('w',d.id,{version:1}) : db.claimSubmission('w',d.id,d.attemptId);
+          parentPort.postMessage({status:200,identity:r.execution.id});
+        } catch(e) {if(!e.status)throw e;parentPort.postMessage({status:e.status});}
+        finally {db.close();}
+      })().catch(e=>{throw e;});
+    `,{eval:true,workerData:{moduleURL,dir,id:c.id,...data}});
+    let result;
+    worker.once('message',value=>result=value);
+    worker.once('error',reject);
+    worker.once('exit',code=>code===0?resolve(result):reject(Error('Worker code '+code)));
+  });
+  const begins=await Promise.all([race({op:'begin'}),race({op:'begin'})]);
+  assert.deepEqual(begins.map(r=>r.status).sort(),[200,409]);
+  const identity=begins.find(r=>r.status===200).identity;
+  resolveModel(db,db.list('w')[0]);
+  const claims=await Promise.all([race({op:'claim',attemptId:identity}),race({op:'claim',attemptId:identity})]);
+  assert.deepEqual(claims.map(r=>r.status).sort(),[200,409]);
+  const [winner]=db.list('w');
+  assert.equal(winner.execution.phase,'submitted');
+  assert.equal(winner.execution.id,identity);
+  assert.equal(winner.version,4);
+  assert.equal(winner.history.length,4);
 });

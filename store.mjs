@@ -14,13 +14,31 @@ export class BoardError extends Error {
 }
 
 const fail = (status, message) => { throw new BoardError(status, message); };
-const mutable = ['title', 'description', 'status', 'priority', 'checklist', 'sessionId'];
+const mutable = ['title', 'description', 'status', 'priority', 'checklist', 'sessionId', 'modelSelection'];
 const transitions = {
   todo: ['doing'], doing: ['todo', 'review'], review: ['doing', 'done'], done: ['doing'],
 };
 const statusLabel = { todo: '待办', doing: '进行中', review: '待验收', done: '已完成' };
 const priorityLabel = { low: '低', normal: '普通', high: '高' };
 const has = (obj, key) => Object.hasOwn(obj, key);
+
+const activePhases = new Set(['preparing', 'submitted', 'running', 'waiting', 'uncertain']);
+const activeExecution = card => activePhases.has(card.execution?.phase);
+const retryPhases = new Set(['failed', 'canceled']);
+// Preparing and submitted are explicit owner/host capabilities, not observer events.
+const observedTransitions = {
+  preparing: ['running', 'waiting', 'failed', 'canceled', 'finished', 'uncertain'],
+  submitted: ['running', 'waiting', 'failed', 'canceled', 'finished', 'uncertain'],
+  running: ['waiting', 'failed', 'canceled', 'finished', 'uncertain'],
+  waiting: ['running', 'failed', 'canceled', 'finished', 'uncertain'],
+  uncertain: ['running', 'waiting', 'failed', 'canceled', 'finished'],
+  failed: [], canceled: [], finished: [],
+};
+const phaseLabel = {
+  preparing: '准备中', submitted: '已登记提交', running: '执行中', waiting: '等待输入或操作',
+  failed: '执行失败', canceled: '已取消', finished: '执行结束，待人工验收', uncertain: '待确认执行状态',
+};
+const parseCard = body => ({ modelSelection: null, execution: null, ...JSON.parse(body) });
 
 function objectFields(value, allowed) {
   if (!value || typeof value !== 'object' ||
@@ -65,6 +83,34 @@ function cleanChecklist(items) {
   return result;
 }
 
+function modelIdentifier(value, field, max) {
+  const raw = string(value, field, max, { trim: false });
+  if (raw.trim() !== raw) fail(400, `${field}不能带首尾空白。`);
+  return raw;
+}
+function cleanModelSelection(value) {
+  if (value === null) return null;
+  const fields = objectFields(value, ['provider', 'model', 'reasoningEffort']);
+  const selection = {
+    provider: modelIdentifier(fields.provider, '模型服务商', 128),
+    model: modelIdentifier(fields.model, '模型编号', 256),
+  };
+  if (has(fields, 'reasoningEffort'))
+    selection.reasoningEffort = modelIdentifier(fields.reasoningEffort, '思考强度', 64);
+  return selection;
+}
+function executionPrompt(card) {
+  return [
+    '请执行用户通过任务看板明确启动的任务。完成本轮后说明所做工作、验证结果、仍未解决的问题，交由用户人工验收。',
+    ...(card.execution?.phase === 'finished' ? ['用户明确启动返工或续做，请结合此前交付与下列最新任务要求处理。'] : []),
+    '任务编号：' + card.id,
+    '任务标题：' + card.title,
+    '任务说明：',
+    card.description || '（无额外说明）',
+    '验收清单：',
+    ...(card.checklist.length ? card.checklist.map(item => '- [' + (item.done ? 'x' : ' ') + '] ' + item.text) : ['（无指定项目）']),
+  ].join('\n');
+}
 function cleanChanges(fields) {
   const changes = {};
   if (has(fields, 'title')) changes.title = string(fields.title, '标题', 200);
@@ -79,6 +125,7 @@ function cleanChanges(fields) {
   }
   if (has(fields, 'checklist')) changes.checklist = cleanChecklist(fields.checklist);
   if (has(fields, 'sessionId')) changes.sessionId = fields.sessionId === null ? null : string(fields.sessionId, '会话编号', 256);
+  if (has(fields, 'modelSelection')) changes.modelSelection = cleanModelSelection(fields.modelSelection);
   return changes;
 }
 
@@ -86,12 +133,17 @@ function humanEvent(card, next, changed) {
   const parts = [];
   if (changed.includes('status')) parts.push(card.status === 'review' && next.status === 'done'
     ? '人工验收通过：待验收 → 已完成'
-    : `${statusLabel[card.status]} → ${statusLabel[next.status]}`);
+    : card.status === 'review' && next.status === 'doing'
+      ? '人工退回返工：待验收 → 进行中'
+      : card.status === 'done' && next.status === 'doing'
+        ? '人工重新打开：已完成 → 进行中'
+        : `${statusLabel[card.status]} → ${statusLabel[next.status]}`);
   if (changed.includes('title')) parts.push('修改了标题');
   if (changed.includes('description')) parts.push('修改了说明');
   if (changed.includes('priority')) parts.push(`优先级改为${priorityLabel[next.priority]}`);
   if (changed.includes('checklist')) parts.push(`更新验收清单（${next.checklist.filter(i => i.done).length}/${next.checklist.length}）`);
   if (changed.includes('sessionId')) parts.push(next.sessionId ? '关联了会话' : '取消了会话关联');
+  if (changed.includes('modelSelection')) parts.push(next.modelSelection ? '更新任务模型配置' : '恢复默认模型配置');
   return parts.join('；');
 }
 
@@ -152,8 +204,8 @@ export class BoardStore {
   #find(workspace, id, version) {
     const row = this.#db.prepare('SELECT body FROM board_cards WHERE workspace = ? AND id = ?').get(workspace, id);
     if (!row) fail(404, '未找到此任务。');
-    const card = JSON.parse(row.body);
-    if (card.version !== version) fail(409, '任务已更新。请刷新后再试。');
+    const card = parseCard(row.body);
+    if (version !== undefined && card.version !== version) fail(409, '任务已更新。请刷新后再试。');
     return card;
   }
 
@@ -161,7 +213,7 @@ export class BoardStore {
     const key = workspaceKey(workspace);
     return this.#tx(false, () => {
       const cards = this.#db.prepare('SELECT body FROM board_cards WHERE workspace = ? ORDER BY rowid DESC').all(key)
-        .map(({ body }) => ({ ...JSON.parse(body), history: [] }));
+        .map(({ body }) => ({ ...parseCard(body), history: [] }));
       const byId = new Map(cards.map(card => [card.id, card]));
       for (const event of this.#db.prepare(`
           SELECT e.card_id AS id, e.at AS at, e.text AS text FROM board_cards c
@@ -178,7 +230,7 @@ export class BoardStore {
   listAll() {
     return this.#tx(false, () => {
       const cards = this.#db.prepare('SELECT id, workspace, body FROM board_cards ORDER BY rowid DESC').all()
-        .map(({ id, workspace, body }) => ({ ...JSON.parse(body), id, workspaceId: workspace, history: [] }));
+        .map(({ id, workspace, body }) => ({ ...parseCard(body), id, workspaceId: workspace, history: [] }));
       const byId = new Map(cards.map(card => [card.id, card]));
       for (const event of this.#db.prepare(`
           SELECT e.card_id AS id, e.at AS at, e.text AS text FROM board_cards c
@@ -197,7 +249,7 @@ export class BoardStore {
     return this.#tx(true, () => {
       const now = new Date().toISOString();
       const card = { id: randomUUID(), description: '', status: 'todo', priority: 'normal', checklist: [], sessionId: null,
-                     ...changes, version: 1, createdAt: now, updatedAt: now };
+                     modelSelection: null, execution: null, ...changes, version: 1, createdAt: now, updatedAt: now };
       this.#db.prepare('INSERT INTO board_cards(id, workspace, body) VALUES (?, ?, ?)').run(card.id, key, JSON.stringify(card));
       const text = '创建任务：待办';
       this.#event(card.id, now, text);
@@ -228,11 +280,189 @@ export class BoardStore {
       const next = { ...card, ...changes };
       const changed = Object.keys(changes).filter(k => JSON.stringify(changes[k]) !== JSON.stringify(card[k]));
       if (!changed.length) return { ...card, history: this.#history(id) };
+      if (activeExecution(card) && changed.some(k => k !== 'priority'))
+        fail(409, '执行中的任务不能修改任务内容、会话、模型或推进状态。');
+      if (card.execution?.sessionId && changed.includes('sessionId'))
+        fail(409, '已派发的任务固定使用原会话，重试与返工须复用该会话。');
+      if (card.execution && changed.includes('status') && card.status === 'doing' && next.status === 'review')
+        fail(409, '此任务须等待对应官方执行正常结束，不能手动跳过执行核验。');
       if (changed.includes('status') && !transitions[card.status].includes(next.status))
         fail(409, '不能直接转到该状态。请按待办、进行中、待验收、已完成的顺序推进。');
       if (next.status === 'done' && (card.checklist.some(i => !i.done) || next.checklist.some(i => !i.done)))
         fail(409, '仍有未完成的验收项，请先核对清单并保存，再验收。');
       return this.#save(key, card, next, humanEvent(card, next, changed));
+    });
+  }
+
+  #findExecution(key, id, attemptId) {
+    const card = this.#find(key, id);
+    if (card.execution?.id !== attemptId) fail(409, '该执行已被替换或不存在。');
+    return card;
+  }
+
+  #ensureAvailableSession(key, id, sessionId) {
+    if (!sessionId) return;
+    const busy = this.#db.prepare(`
+      SELECT id FROM board_cards WHERE workspace = ? AND id <> ?
+        AND json_extract(body, '$.sessionId') = ?
+        AND json_extract(body, '$.execution.phase') IN ('preparing','submitted','running','waiting','uncertain')
+      LIMIT 1`).get(key, id, sessionId);
+    if (busy) fail(409, '此会话正在执行另一个看板任务。');
+  }
+
+  // Explicit owner action commits the durable request ID and task snapshot
+  // before any session creation or dispatch.
+  beginExecution(workspace, id, fields) {
+    const key = workspaceKey(workspace);
+    id = cardId(id);
+    const input = objectFields(fields, ['version', 'retry']);
+    const version = expectedVersion(input);
+    if (has(input, 'retry') && typeof input.retry !== 'boolean') fail(400, '重试标记必须是布尔值。');
+    return this.#tx(true, () => {
+      const card = this.#find(key, id, version);
+      if (!['todo', 'doing'].includes(card.status)) fail(409, '仅待办或进行中的任务可以开始执行。');
+      if (activeExecution(card)) fail(409, '此任务已有尚未结束的执行，请先确认其状态。');
+      if (retryPhases.has(card.execution?.phase) !== (input.retry === true))
+        fail(409, retryPhases.has(card.execution?.phase) ? '执行已失败或取消，请明确重试。' : '此任务没有失败或取消的执行可供重试。');
+      this.#ensureAvailableSession(key, id, card.sessionId);
+      const now = new Date().toISOString();
+      const execution = {
+        id: randomUUID(), phase: 'preparing', prompt: executionPrompt(card),
+        modelSelection: structuredClone(card.modelSelection), sessionId: card.sessionId,
+        createdAt: now, updatedAt: now,
+      };
+      const text = (input.retry ? '用户明确重试' : '用户明确启动') + '执行：' + execution.id +
+        (card.execution ? '；上一次执行：' + card.execution.id + '（' + phaseLabel[card.execution.phase] + '）' : '');
+      return this.#save(key, card, { ...card, status: 'doing', execution }, text);
+    });
+  }
+
+  // Resume reuses the same official deduplicated request ID and snapshot.
+  // The host must check official state and exclude live in-process dispatch.
+  resumeExecution(workspace, id, fields) {
+    const key = workspaceKey(workspace);
+    id = cardId(id);
+    const version = expectedVersion(objectFields(fields, ['version']));
+    return this.#tx(true, () => {
+      const card = this.#find(key, id, version);
+      if (card.status !== 'doing' || !['preparing', 'uncertain'].includes(card.execution?.phase))
+        fail(409, '仅准备中或状态待确认的执行可以恢复。');
+      this.#ensureAvailableSession(key, id, card.sessionId);
+      const execution = { ...card.execution, phase: 'preparing', updatedAt: new Date().toISOString() };
+      delete execution.error;
+      return this.#save(key, card, { ...card, execution }, '用户明确恢复同一执行：' + execution.id);
+    });
+  }
+
+  // Host-only binding. The linked session cannot change for this attempt.
+  bindExecution(workspace, id, attemptId, sessionId) {
+    const key = workspaceKey(workspace);
+    id = cardId(id);
+    attemptId = cardId(attemptId);
+    sessionId = string(sessionId, '会话编号', 256);
+    return this.#tx(true, () => {
+      const card = this.#findExecution(key, id, attemptId);
+      if (card.execution.phase !== 'preparing') fail(409, '只能在提交前绑定执行会话。');
+      if ((card.sessionId && card.sessionId !== sessionId) ||
+          (card.execution.sessionId && card.execution.sessionId !== sessionId))
+        fail(409, '当前执行已经固定了一个会话。');
+      this.#ensureAvailableSession(key, id, sessionId);
+      if (card.sessionId === sessionId && card.execution.sessionId === sessionId)
+        return { ...card, history: this.#history(id) };
+      const execution = { ...card.execution, sessionId, updatedAt: new Date().toISOString() };
+      return this.#save(key, card, { ...card, sessionId, execution }, '已绑定执行会话');
+    });
+  }
+
+  // Record the verified effective official route before committing a dispatch.
+  // A recovery can neither change an explicitly requested option nor switch
+  // the route previously resolved for this request ID.
+  recordExecutionModel(workspace, id, attemptId, selection) {
+    const key = workspaceKey(workspace);
+    id = cardId(id);
+    attemptId = cardId(attemptId);
+    const actual = cleanModelSelection(selection);
+    if (!actual) fail(400, '需要已验证的实际执行模型。');
+    return this.#tx(true, () => {
+      const card = this.#findExecution(key, id, attemptId);
+      if (card.execution.phase !== 'preparing') fail(409, '只能在提交前核对实际执行模型。');
+      const requested = card.execution.modelSelection;
+      if (requested && (actual.provider !== requested.provider || actual.model !== requested.model ||
+          (has(requested, 'reasoningEffort') && requested.reasoningEffort !== actual.reasoningEffort)))
+        fail(409, '实际模型或思考强度与任务冻结的选择不一致。');
+      if (card.execution.actualModelSelection) {
+        if (JSON.stringify(card.execution.actualModelSelection) !== JSON.stringify(actual))
+          fail(409, '该执行已经固定了另一个实际模型配置。');
+        return { ...card, history: this.#history(id) };
+      }
+      const execution = { ...card.execution, actualModelSelection: actual, updatedAt: new Date().toISOString() };
+      return this.#save(key, card, { ...card, execution }, '已核对实际执行模型配置');
+    });
+  }
+
+  // Host-only write-ahead claim; duplicate claims fail so they cannot authorize
+  // another dispatch. Explicit resume permits reclaiming the SAME request ID.
+  claimSubmission(workspace, id, attemptId) {
+    const key = workspaceKey(workspace);
+    id = cardId(id);
+    attemptId = cardId(attemptId);
+    return this.#tx(true, () => {
+      const card = this.#findExecution(key, id, attemptId);
+      if (card.execution.phase !== 'preparing' || !card.sessionId || card.execution.sessionId !== card.sessionId)
+        fail(409, '尚未就绪或此执行已经登记提交。');
+      if (!card.execution.actualModelSelection) fail(409, '尚未核对实际执行模型配置。');
+      this.#ensureAvailableSession(key, id, card.sessionId);
+      const now = new Date().toISOString();
+      const alreadyClaimed = Boolean(card.execution.submittedAt);
+      const execution = { ...card.execution, phase: 'submitted', submittedAt: card.execution.submittedAt || now, updatedAt: now };
+      return this.#save(key, card, { ...card, execution },
+        (alreadyClaimed ? '以原请求编号恢复登记提交：' : '登记提交：') + attemptId);
+    });
+  }
+
+  // Host-only official inbox-claim proof. First verified turn is immutable,
+  // and a repeated claim cannot regress a waiting or terminal phase.
+  recordExecutionTurn(workspace, id, attemptId, turn) {
+    const key = workspaceKey(workspace);
+    id = cardId(id);
+    attemptId = cardId(attemptId);
+    if (!Number.isSafeInteger(turn) || turn < 0) fail(400, '执行轮次必须是有效的非负整数。');
+    return this.#tx(true, () => {
+      const card = this.#findExecution(key, id, attemptId);
+      if (has(card.execution, 'turn')) {
+        if (card.execution.turn !== turn) fail(409, '该执行已经关联了不同的轮次。');
+        return { ...card, history: this.#history(id) };
+      }
+      if (!activeExecution(card) || !card.execution.submittedAt || !card.execution.sessionId)
+        fail(409, '尚未登记提交或已结束，不能关联执行轮次。');
+      const execution = { ...card.execution, phase: 'running', turn, updatedAt: new Date().toISOString() };
+      delete execution.error;
+      return this.#save(key, card, { ...card, execution }, '官方执行轮次已确认：' + turn);
+    });
+  }
+
+  // Host-only observer. Match attempt identity; stale and conflicting events
+  // cannot regress a task. Pass sanitized diagnostics, never raw exceptions.
+  setExecutionPhase(workspace, id, attemptId, phase, error) {
+    const key = workspaceKey(workspace);
+    id = cardId(id);
+    attemptId = cardId(attemptId);
+    if (typeof phase !== 'string' || !has(observedTransitions, phase)) fail(400, '执行状态无效。');
+    if (error !== undefined) error = string(error, '执行错误摘要', 1000, { empty: true, multiline: true });
+    return this.#tx(true, () => {
+      const card = this.#findExecution(key, id, attemptId);
+      const previous = card.execution.phase;
+      if (phase === previous) return { ...card, history: this.#history(id) };
+      if (!observedTransitions[previous]?.includes(phase)) fail(409, '过期或不允许的执行状态变化。');
+      if (['running', 'waiting', 'finished'].includes(phase) && (!card.execution.submittedAt || !card.execution.sessionId))
+        fail(409, '该执行尚未登记提交，不能报告执行结果。');
+      if (phase === 'finished' && !Number.isSafeInteger(card.execution.turn))
+        fail(409, '尚未核实该请求对应的官方执行轮次。');
+      const execution = { ...card.execution, phase, updatedAt: new Date().toISOString() };
+      delete execution.error;
+      if (error && ['uncertain', 'failed', 'canceled'].includes(phase)) execution.error = error;
+      return this.#save(key, card, { ...card, status: phase === 'finished' ? 'review' : 'doing', execution },
+        '执行状态：' + phaseLabel[previous] + ' → ' + phaseLabel[phase]);
     });
   }
 
@@ -247,6 +477,14 @@ export class BoardStore {
     return this.#tx(true, () => {
       const card = this.#find(key, id, version);
       if (card.status !== 'doing') fail(409, '仅进行中的任务可以提交验收。');
+      if (card.execution) {
+        if (!['running', 'waiting'].includes(card.execution.phase) || !Number.isSafeInteger(card.execution.turn))
+          fail(409, '尚未核实对应的执行轮次或执行已结束，不能提交验收说明。');
+        // This records evidence, not early completion. Only a matching official
+        // turn ending successfully can move an execution-backed card to review.
+        const text = '代理提交验收说明（等待官方执行结束）' + (note ? '：' + note : '');
+        return this.#save(key, card, { ...card }, text);
+      }
       return this.#save(key, card, { ...card, status: 'review' }, '代理提交人工验收' + (note ? '：' + note : ''));
     });
   }
@@ -256,7 +494,8 @@ export class BoardStore {
     id = cardId(id);
     const version = expectedVersion(objectFields(fields, ['version']));
     return this.#tx(true, () => {
-      this.#find(key, id, version);
+      const card = this.#find(key, id, version);
+      if (activeExecution(card)) fail(409, '尚未结束的执行不能删除。');
       this.#db.prepare('DELETE FROM board_cards WHERE workspace = ? AND id = ?').run(key, id);
       return {};
     });

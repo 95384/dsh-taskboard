@@ -4,8 +4,9 @@ import { readFile, mkdir, realpath, lstat } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { BoardStore } from './store.mjs';
 import { defineTool } from '@deepseek-ai/dsh-tools';
+import { BoardExecution } from './execution.mjs';
 export const name='dsh-taskboard-studio';
-export const inject=['profileContext','webServer','connection','connection:authentication','workspaceRegistry','tools','sessions','sessionProjections'];
+export const inject=['profileContext','webServer','connection','connection:authentication','workspaceRegistry','tools','sessions','sessionProjections','sessionController','sessionQuery','agents','llm'];
 const here=path.dirname(fileURLToPath(import.meta.url));
 const files=new Map([['/studio-taskboard','index.html'],['/studio-taskboard/','index.html'],['/studio-taskboard/index.html','index.html'],['/studio-taskboard/board.css','board.css'],['/studio-taskboard/board.js','board.js']]);
 const mime={html:'text/html; charset=utf-8',js:'text/javascript; charset=utf-8',css:'text/css; charset=utf-8'};
@@ -79,13 +80,13 @@ function sessionRows(ctx,w){
 }
 export function linkedEvent(store,workspaceId,sessionId,event){
   if(event?.type!=='turn/end'||event.data?.reason?.kind!=='completed')return false;
-  const matches=store.list(workspaceId).filter(c=>c.sessionId===sessionId&&c.status==='doing');
+  const matches=store.list(workspaceId).filter(c=>c.sessionId===sessionId&&c.status==='doing'&&!c.execution);
   // More than one active card makes intent ambiguous; explicit agent tool or human is required.
   if(matches.length!==1)return false;
   const c=matches[0];
   store.submitForReview(workspaceId,c.id,{version:c.version,note:'关联会话本轮正常结束，请人工核对结果。'});return true;
 }
-export function boardHandler(ctx,store){
+export function boardHandler(ctx,store,execution=new BoardExecution(ctx,store)){
   return async(req,res,peer)=>{
     try {
       const origin=localOrigin(ctx,req);
@@ -100,6 +101,7 @@ export function boardHandler(ctx,store){
         return {...card,workspaceId,workspaceTitle:w?.title??('已移除的工作区 · '+String(workspaceId).slice(0,12)),workspaceAvailable:Boolean(w)};
       };
       if(p==='/studio-taskboard-api/state'&&req.method==='GET'){
+        await execution.synchronize(wid);
         // Owner-visible tasks across all workspaces by default. The actual SQLite workspace key is
         // authoritative. Explicit scope is retained for native draft validation and old callers.
         if(wid){
@@ -113,6 +115,8 @@ export function boardHandler(ctx,store){
       if(!mutationSourceAllowed(ctx,req,origin,peer))throw error(403,'写入仅允许来自本实例的页面');
       if(!wid||!u.searchParams.has('workspace'))throw error(400,'请明确选择工作区。');
       const w=workspaceOf(ctx,wid), body=await bodyOf(req);
+      const start=/^\/studio-taskboard-api\/cards\/([\w-]+)\/start$/.exec(p);
+      if(start&&req.method==='POST')return json(res,200,decorate(await execution.start(w.id,start[1],body),w.id));
       if(body.sessionId!=null&&!sessionRows(ctx,w).some(s=>s.id===body.sessionId))throw error(400,'关联的会话不属于当前工作区，或已归档。');
       if(p==='/studio-taskboard-api/cards'&&req.method==='POST')return json(res,201,decorate(store.create(w.id,body),w.id));
       const m=/^\/studio-taskboard-api\/cards\/([\w-]+)$/.exec(p);
@@ -137,8 +141,9 @@ export async function apply(ctx){
   if((await lstat(dir)).isSymbolicLink()||await realpath(dir)!==dir)throw Error('看板数据路径不能是符号链接。');
   // A package reinstall must retain the existing database.
   const store=new BoardStore(dir);
-  ctx.effect(()=>()=>store.close(),'studio: database');
-  ctx.effect(()=>ctx.webServer.register({kind:'prefix',path:'/studio-taskboard-api',auth:'required',handler:boardHandler(ctx,store)}),'studio: owner API');
+  const execution=new BoardExecution(ctx,store);
+  ctx.effect(()=>()=>{execution.close();store.close();},'studio: execution and database');
+  ctx.effect(()=>ctx.webServer.register({kind:'prefix',path:'/studio-taskboard-api',auth:'required',handler:boardHandler(ctx,store,execution)}),'studio: owner API');
   ctx.effect(()=>ctx.webServer.register({kind:'prefix',path:'/studio-taskboard',auth:'required',handler:async(req,res,peer)=>{
     if(!owned(peer)||!localOrigin(ctx,req))return json(res,403,{error:'任务看板只允许通过本机回环地址访问'});
     if(!['GET','HEAD'].includes(req.method))return json(res,405,{error:'仅支持读取'});
@@ -150,14 +155,19 @@ export async function apply(ctx){
     res.end(req.method==='HEAD'?null:raw);
   }}),'studio: board page');
   ctx.on('session/event',(session,event)=>{
+    try{execution.onSessionEvent(session,event);}catch{/* a stale observer must not interrupt DSH */}
     if(event.type!=='turn/end'||event.data?.reason?.kind!=='completed')return;
     try {const w=locate(ctx,session.id);if(w)linkedEvent(store,w.id,session.id,event);}catch(e){ctx.logger.warn('Board did not move a linked card: '+e.message);}
   },{global:true});
+  ctx.on('agent/inbox/claimed',payload=>{try{execution.onClaim(payload);}catch{}},{global:true});
+  ctx.on('agent/inbox/discarded',payload=>{try{execution.onDiscard(payload);}catch{}},{global:true});
+  ctx.on('agent/paused',payload=>{try{execution.onPause(payload);}catch{}},{global:true});
+  ctx.on('agent/resumed',payload=>{try{execution.onResume(payload);}catch{}},{global:true});
   ctx.tools.register(defineTool({name:'studio_my_cards',host:'independent',description:'Read task cards explicitly linked to your current DSH session. Does not list other sessions or workspaces.',parameters:{},output,isConcurrencySafe:()=>true,execute:async(_args,exec)=>{
     const id=exec.agent?.session?.id,w=locate(ctx,id);
     return JSON.stringify(w?store.list(w.id).filter(c=>c.sessionId===id).map(({id,title,description,status,version,checklist})=>({id,title,description,status,version,checklist})):[]);
   }}));
-  ctx.tools.register(defineTool({name:'studio_submit_review',host:'independent',description:'Submit a linked in-progress task for human review with evidence. Cannot accept, finish, or edit cards.',parameters:{id:{type:'string',required:true},version:{type:'integer',required:true},note:{type:'string',required:true}},output,isConcurrencySafe:()=>false,execute:async(args,exec)=>{
+  ctx.tools.register(defineTool({name:'studio_submit_review',host:'independent',description:'Record concise review evidence for your own linked task. Actual DSH turn completion drives review; cannot complete or change an execution status.',parameters:{id:{type:'string',required:true},version:{type:'integer',required:true},note:{type:'string',required:true}},output,isConcurrencySafe:()=>false,execute:async(args,exec)=>{
     const sid=exec.agent?.session?.id,w=locate(ctx,sid),c=w&&store.list(w.id).find(c=>c.id===args.id&&c.sessionId===sid);
     if(!c)throw Error('Card is not linked to this session.');
     const row=store.submitForReview(w.id,c.id,{version:args.version,note:args.note});return JSON.stringify({id:row.id,status:row.status,version:row.version});

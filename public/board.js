@@ -1,5 +1,5 @@
 // The iframe owns only board state. Session actions are explicit, same-origin
-// messages to Harness; loading, moving or saving a card never runs a model.
+// messages to Harness. Only explicit start, retry, recovery or pending-to-doing starts execution.
 const el = id => document.getElementById(id);
 const node = (tag, cls = '', text) => {
   const n = document.createElement(tag);
@@ -25,7 +25,7 @@ function btn(label, cls, action, mark) {
   return n;
 }
 const stages = {
-  todo:   {label:'待办', next:'doing', action:'开始', accepts:['doing'], empty:'暂无待办任务'},
+  todo:   {label:'待办', next:'doing', action:'开始执行', accepts:['doing'], empty:'暂无待办任务'},
   doing:  {label:'进行中', next:'review', action:'提交验收', accepts:['todo','review'], empty:'暂无进行中的任务'},
   review: {label:'待验收', next:'done', action:'人工验收', accepts:['doing','done'], empty:'暂无待验收任务'},
   done:   {label:'已完成', next:'doing', action:'重新打开', accepts:['doing'], empty:'暂无已完成任务'}
@@ -35,6 +35,83 @@ const insideHarness = window.parent !== window;
 let data = {cards:[],sessions:[],workspaces:[]};
 let loading = true, loaded = false, changing = false, current = null, initial = '', conflict = false;
 let drag = null, refreshTicket = 0;
+let catalog = {groups:[], defaultSelection:null, unavailableReason:''}, catalogReady = false;
+let dispatching = null, bridgeError = '';
+const phaseLabels = {preparing:'正在启动',submitted:'等待执行',running:'执行中',waiting:'等待用户',failed:'执行失败',canceled:'已取消',finished:'待验收',uncertain:'需要核验'};
+function phaseLabel(c, phase) {
+  if (phase === 'finished') return c.status === 'done' ? '已验收' : c.status === 'review' ? '待验收' : '上次执行结束';
+  return phaseLabels[phase];
+}
+const activePhases = new Set(['preparing','submitted','running','waiting','uncertain']);
+const active = c => activePhases.has(c?.execution?.phase);
+const blockedFields = c => !!c && (!editable(c) || c.status === 'done' || active(c));
+const isPending = c => !!dispatching && c?.id === dispatching.cardId && c?.workspaceId === dispatching.workspaceId;
+function executionAction(c) {
+  if (!editable(c) || c.status !== 'todo' && c.status !== 'doing') return null;
+  const phase = c.execution?.phase;
+  if (!phase) return {label:'开始执行'};
+  if (phase === 'finished') return {label:'开始返工'};
+  if (phase === 'failed' || phase === 'canceled') return {label:'重试执行',retry:true};
+  if (phase === 'preparing' || phase === 'uncertain') return {label:'恢复核验',resume:true};
+  return null;
+}
+function allowedTargets(c) {
+  if (!editable(c) || active(c)) return [];
+  return (stages[c.status]?.accepts || []).filter(status => !(c.execution && c.status === 'doing' && status === 'review'));
+}
+const modelValue = selection => selection ? JSON.stringify([selection.provider,selection.model]) : '';
+function catalogModel(selection) {
+  return catalog.groups.find(g => g.id === selection?.provider)?.models?.find(m => m.id === selection?.model);
+}
+function modelLabel(selection) {
+  if (!selection) return 'DSH 默认模型';
+  const group = catalog.groups.find(g => g.id === selection.provider), m = catalogModel(selection);
+  const effort = m?.reasoning?.levels?.find(l => l.effort === selection.reasoningEffort);
+  return (group?.title || selection.provider) + ' / ' + (m?.title || selection.model) +
+    (selection.reasoningEffort ? ' · ' + (effort?.label || selection.reasoningEffort) : '');
+}
+function selectedModel() {
+  const key = el('model').value;
+  if (!key) return null;
+  let provider, model;
+  try { [provider,model] = JSON.parse(key); } catch { return null; }
+  return {provider,model,...(el('reasoning').value ? {reasoningEffort:el('reasoning').value} : {})};
+}
+function updateEffort(selection) {
+  const reason = selection && catalogModel(selection)?.reasoning;
+  const levels = Array.isArray(reason?.levels) ? reason.levels : [];
+  const defaultLabel = levels.find(l => l.effort === reason?.defaultEffort)?.label || reason?.defaultEffort;
+  const previous = selection?.reasoningEffort;
+  const opts = [selectOption('','模型默认' + (defaultLabel ? '（' + defaultLabel + '）' : ''))];
+  for (const level of levels) opts.push(selectOption(level.effort,level.label || level.effort));
+  if (previous && !levels.some(l => l.effort === previous)) opts.push(selectOption(previous,previous+'（当前不可用）'));
+  el('reasoning').replaceChildren(...opts); el('reasoning').value = previous || '';
+  el('effort-field').hidden = !levels.length && !previous;
+  const configured = catalog.defaultSelection;
+  let hint = !selection ? '新会话使用 DSH 默认模型'+(configured ? '（'+modelLabel(configured)+'）' : '')+'；已有会话保留其模型选择。' :
+    !catalogModel(selection) && catalogReady ? '此模型当前不在 DSH 可用目录中，请重新选择后执行。' :
+    previous && !levels.some(l => l.effort === previous) && catalogReady ? '此思考强度当前不受支持，请重新选择后执行。' :
+    '执行时使用这里保存的模型和思考强度。';
+  if (!catalogReady) hint += insideHarness ? ' 正在读取可用模型。' : ' 请在 DSH 主区打开看板以读取模型。';
+  if (catalog.unavailableReason) hint += ' ' + catalog.unavailableReason;
+  el('model-hint').textContent = hint + ' 创建任务本身不会调用模型。';
+}
+function renderModels(selection) {
+  const list = [selectOption('','使用 DSH 默认模型')];
+  for (const group of catalog.groups) {
+    const g = node('optgroup'); g.label = group.title || group.id;
+    for (const m of group.models || []) g.append(selectOption(modelValue({provider:group.id,model:m.id}),m.title || m.id));
+    if (g.children.length) list.push(g);
+  }
+  if (selection && !catalogModel(selection)) list.push(selectOption(modelValue(selection),modelLabel(selection)+(catalogReady ? '（当前不可用）' : '')));
+  el('model').replaceChildren(...list);
+  el('model').value = modelValue(selection); updateEffort(selection);
+  el('model').disabled = el('reasoning').disabled = blockedFields(current);
+  el('refresh-models').disabled = !insideHarness;
+}
+function requestModels() {
+  if (insideHarness) window.parent.postMessage({type:'board-models-request'},location.origin);
+}
 const projectExists = id => data.workspaces.some(w => w.id === id);
 const editable = c => Boolean(c?.workspaceAvailable && projectExists(c.workspaceId));
 const workspaceTitle = c => c.workspaceTitle || data.workspaces.find(w => w.id === c.workspaceId)?.title || c.workspaceId || '未知项目';
@@ -57,10 +134,11 @@ function controlState() {
   el('workspace').disabled = !!current || loading || changing || data.workspaces.length === 1;
   const blocked = changing || loading || conflict || !loaded || (current && !editable(current));
   el('save').disabled = blocked || !editorWorkspace();
-  el('delete').disabled = blocked;
+  el('delete').disabled = blocked || active(current);
   el('open-session').disabled = blocked;
-  el('compose').disabled = blocked;
-  for (const b of document.querySelectorAll('.quick')) b.disabled = loading || changing || !loaded;
+  el('compose').disabled = blocked || !!dispatching;
+  for (const b of document.querySelectorAll('.quick')) b.disabled = loading || changing || !loaded ||
+    (b.classList.contains('execute-action') && !!dispatching);
   el('lanes').setAttribute('aria-busy', String(loading || changing));
 }
 async function api(path, method = 'GET', body, workspaceId) {
@@ -106,7 +184,7 @@ function renderSessions(keep = null) {
   }
   el('session').replaceChildren(selectOption('','不关联会话'),...sessions.map(s => selectOption(s.id,s.title || s.id)));
   el('session').value = sessions.some(s => s.id === keep) ? keep : '';
-  el('session').disabled = !wid || current?.status === 'done' || !!current && !editable(current);
+  el('session').disabled = !wid || current?.status === 'done' || blockedFields(current) || !!current?.execution?.sessionId;
   sessionAction();
 }
 async function refresh() {
@@ -131,7 +209,7 @@ async function refresh() {
       const selected = el('session').value, previous = editorWorkspace();
       renderProject(); renderSessions(previous === editorWorkspace() ? selected : null);
     }
-    notice('page-error');
+    notice('page-error',bridgeError);
     el('sync-indicator').textContent = '已同步 ' + new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit'}).format(new Date());
   } catch (err) {
     if (ticket !== refreshTicket) return;
@@ -162,7 +240,7 @@ function renderCard(c) {
   a.dataset.id = c.id;
   a.dataset.workspace = c.workspaceId;
   a.dataset.unavailable = String(!editable(c));
-  a.draggable = editable(c);
+  a.draggable = editable(c) && allowedTargets(c).length > 0;
   const meta = node('div','card-meta'), pill = node('span','pill',priorities[c.priority] || '普通');
   pill.dataset.priority = c.priority;
   const date = node('time','',stateDate(c.updatedAt));
@@ -176,6 +254,14 @@ function renderCard(c) {
   project.append(icon('workspace'),node('span','',projectLabel));
   a.append(meta,title,project);
   if (c.description) a.append(node('p','card-desc',c.description));
+  const model = node('div','model-label'), label = modelLabel(c.modelSelection);
+  model.title = label; model.append(node('span','',label)); a.append(model);
+  const phase = isPending(c) && !c.execution?.phase ? 'preparing' : c.execution?.phase;
+  if (phase && phaseLabels[phase]) {
+    const row = node('div','execution-row'), badge = node('span','execution-badge',phaseLabel(c,phase));
+    badge.dataset.phase = phase; row.append(badge); a.append(row);
+    if (c.execution?.error) a.append(node('p','execution-error',String(c.execution.error)));
+  }
   const foot = node('div','card-foot'), indicators = node('div','indicators');
   if (c.checklist?.length) {
     const text = c.checklist.filter(i => i.done).length + '/' + c.checklist.length;
@@ -185,15 +271,23 @@ function renderCard(c) {
     const name = scopedSessions(c.workspaceId).find(s => s.id === c.sessionId)?.title || '原关联会话（不可用）';
     indicators.append(indicator('link','','关联会话：' + name));
   }
-  const stage = stages[c.status];
-  const advance = btn(stage.action,'quick',() => move(c,stage.next));
-  advance.append(icon(c.status === 'review' ? 'check' : 'arrow'));
-  advance.setAttribute('aria-label',stage.action + '：' + c.title);
-  foot.append(indicators);
-  if (editable(c)) foot.append(advance);
+  const stage = stages[c.status], act = executionAction(c), actions = node('div','card-actions');
+  if (insideHarness && editable(c) && c.sessionId && scopedSessions(c.workspaceId).some(s => s.id === c.sessionId)) {
+    const open = btn('','quick session-link',() => sendOpen(c),'open');
+    open.title = '打开会话'; open.setAttribute('aria-label','打开会话：'+c.title); actions.append(open);
+  }
+  if (act) {
+    const advance = btn(isPending(c) ? '正在处理…' : act.label,'quick execute-action',() => execute(c));
+    advance.append(icon('arrow')); advance.setAttribute('aria-label',act.label+'：'+c.title); actions.append(advance);
+  } else if (allowedTargets(c).includes(stage.next)) {
+    const advance = btn(stage.action,'quick',() => move(c,stage.next));
+    advance.append(icon(c.status === 'review' ? 'check' : 'arrow'));
+    advance.setAttribute('aria-label',stage.action+'：'+c.title); actions.append(advance);
+  }
+  foot.append(indicators,actions);
   a.append(foot);
   a.addEventListener('dragstart', e => {
-    if (!editable(c) || !loaded || changing || !e.dataTransfer) { e.preventDefault(); return; }
+    if (!editable(c) || !allowedTargets(c).length || !loaded || changing || !e.dataTransfer) { e.preventDefault(); return; }
     drag = c;
     e.dataTransfer.effectAllowed = 'move';
     e.dataTransfer.setData('text/plain',c.id);
@@ -234,7 +328,7 @@ function render() {
       if (!filtered && id === 'todo' && loaded && data.workspaces.length) empty.append(btn('＋ 创建待办','plain',() => openEditor(null)));
       lane.append(empty);
     }
-    const allowed = () => drag && editable(drag) && stages[drag.status]?.accepts.includes(id) && !changing && loaded;
+    const allowed = () => drag && allowedTargets(drag).includes(id) && !changing && loaded && !(drag.status === 'todo' && dispatching);
     lane.addEventListener('dragover',e => {
       if (!allowed()) return;
       e.preventDefault(); e.dataTransfer.dropEffect = 'move'; clearOver(); lane.classList.add('over');
@@ -253,7 +347,7 @@ function updateChecks() {
   const rows = [...el('checklist').children];
   el('check-empty').hidden = rows.length > 0;
   el('check-count').textContent = rows.length ? rows.filter(r => r.querySelector('input').checked).length + '/' + rows.length : '';
-  el('add-check').disabled = current?.status === 'done' || !!current && !editable(current) || rows.length >= 100;
+  el('add-check').disabled = blockedFields(current) || rows.length >= 100;
 }
 function addCheck(text = '', done = false, focus = false) {
   const row = node('div','check-row'), cb = node('input'), input = node('input');
@@ -263,14 +357,14 @@ function addCheck(text = '', done = false, focus = false) {
   input.placeholder = '填写检查项'; input.setAttribute('aria-label','检查项内容');
   const remove = btn('','icon-btn',() => { row.remove(); updateChecks(); el('add-check').focus(); },'close');
   remove.setAttribute('aria-label','移除检查项');
-  cb.disabled = input.disabled = remove.disabled = current?.status === 'done' || !!current && !editable(current);
+  cb.disabled = input.disabled = remove.disabled = blockedFields(current);
   row.append(cb,input,remove); el('checklist').append(row); updateChecks();
   if (focus) input.focus();
 }
 function fields() {
   return {
     title:el('title').value.trim(), description:el('description').value, priority:el('priority').value,
-    ...(current ? {status:el('status').value} : {}), sessionId:el('session').value || null,
+    ...(current ? {status:el('status').value} : {}), sessionId:el('session').value || null, modelSelection:selectedModel(),
     checklist:[...el('checklist').children].map(r => ({text:r.querySelector('[type=text]').value.trim(),done:r.querySelector('[type=checkbox]').checked}))
   };
 }
@@ -281,12 +375,21 @@ function sessionAction() {
   const available = id => scopedSessions(editorWorkspace()).some(s => s.id === id);
   el('open-session').hidden = !insideHarness || !editable(current) || !selected || current.sessionId !== selected || !available(selected);
   el('session-hint').hidden = !current?.sessionId || !editable(current) || available(current.sessionId);
-  el('compose-section').hidden = !insideHarness || !editable(current) || current.status === 'done' ||
-    (current.sessionId && !available(current.sessionId));
-  if (current) {
-    el('compose-label').textContent = current.sessionId ? '在关联会话起草' : '在 DSH 起草任务';
-    const target = current.sessionId ? '使用已关联的会话' : '新建并关联 DSH 会话';
-    el('compose-hint').textContent = target + (current.status === 'todo' ? '，并将任务移至“进行中”。' : '。') + '只生成草稿，手动发送后才调用模型。';
+  const act = executionAction(current);
+  el('compose-section').hidden = !insideHarness || !act;
+  if (act) {
+    el('compose-label').textContent = isPending(current) ? '正在处理…' : act.label;
+    el('compose-hint').textContent = act.resume ? '核验现有执行，不自动创建或重发任务。' :
+      act.retry ? '重试会开启一次新的执行，调用所选模型。' : '会在 DSH 中创建或使用任务关联的会话，发送任务并调用所选模型。';
+  }
+  const phase = current?.execution?.phase;
+  el('execution-section').hidden = !phase || !phaseLabels[phase];
+  if (phase && phaseLabels[phase]) {
+    el('execution-status').textContent = phaseLabel(current,phase); el('execution-status').dataset.phase = phase;
+    notice('execution-error',current.execution.error ? String(current.execution.error) : '');
+    el('execution-hint').textContent = active(current) ? '执行尚未结束，任务内容、模型及验收清单暂不能修改。请在关联会话中处理后续操作。' :
+      phase === 'finished' ? '模型执行已结束，请人工核对成果再完成任务。' :
+      phase === 'failed' || phase === 'canceled' ? '可查看关联会话确认原因，或明确选择重试。' : '';
   }
 }
 function openEditor(c) {
@@ -299,10 +402,11 @@ function openEditor(c) {
   notice('form-error');
   el('editor-heading').textContent = c ? '任务详情' : '新建任务';
   el('title').value = c?.title || ''; el('description').value = c?.description || '';
-  el('priority').value = c?.priority || 'normal'; el('status').value = c?.status || 'todo'; el('status').disabled = !c || unavailable;
-  for (const opt of el('status').options) opt.disabled = !!c && opt.value !== c.status && !stages[c.status].accepts.includes(opt.value);
-  for (const id of ['title','description','priority']) el(id).disabled = done || unavailable;
-  renderSessions(c?.sessionId);
+  el('priority').value = c?.priority || 'normal'; el('status').value = c?.status || 'todo'; el('status').disabled = !c || unavailable || !allowedTargets(c).length;
+  for (const opt of el('status').options) opt.disabled = !!c && opt.value !== c.status && !allowedTargets(c).includes(opt.value);
+  for (const id of ['title','description']) el(id).disabled = blockedFields(c);
+  el('priority').disabled = done || unavailable;
+  renderModels(c?.modelSelection || null); renderSessions(c?.sessionId);
   el('checklist').replaceChildren(); (c?.checklist || []).forEach(item => addCheck(item.text,item.done)); updateChecks();
   const history = (c?.history || []).slice().reverse();
   el('history-section').hidden = !c; el('history-section').open = false;
@@ -317,6 +421,7 @@ function openEditor(c) {
   el('save').hidden = unavailable; el('delete').hidden = !c || unavailable;
   el('cancel').textContent = unavailable ? '关闭' : '取消';
   initial = draft(); controlState(); el('editor').showModal();
+  requestModels();
   if (!c) (data.workspaces.length > 1 ? el('workspace') : el('title')).focus(); else el('close-editor').focus();
 }
 let confirmResolve;
@@ -351,22 +456,45 @@ el('open-session').addEventListener('click',() => {
     void leaveFor(() => window.parent.postMessage({type:'board-open-session',id,workspaceId},location.origin));
   }
 });
+function sendOpen(c) {
+  if (insideHarness && editable(c) && c.sessionId && scopedSessions(c.workspaceId).some(s => s.id === c.sessionId))
+    window.parent.postMessage({type:'board-open-session',id:c.sessionId,workspaceId:c.workspaceId},location.origin);
+}
+function execute(c) {
+  const act = executionAction(c);
+  if (!act || dispatching || changing || loading || !loaded) return;
+  if (!insideHarness) { notice('page-error','请在 DSH 主界面打开看板以执行任务。'); return; }
+  if (catalogReady && c.modelSelection && !act.resume) {
+    const model = catalogModel(c.modelSelection), effort = c.modelSelection.reasoningEffort;
+    if (!model || effort && !model.reasoning?.levels?.some(l => l.effort === effort)) {
+      notice('page-error','该任务保存的模型或思考强度当前不可用，请重新选择并保存。'); return;
+    }
+  }
+  bridgeError = ''; notice('page-error');
+  dispatching = {cardId:c.id,workspaceId:c.workspaceId};
+  window.parent.postMessage({type:'board-execute',...dispatching,version:c.version,
+    ...(act.retry ? {retry:true} : {}),...(act.resume ? {resume:true} : {})},location.origin);
+  render();
+}
 el('compose').addEventListener('click',() => {
   const c = current;
-  if (!insideHarness || conflict || !editable(c) || c.status === 'done') return;
-  const lines = ['任务：' + c.title];
-  if (c.description) lines.push('',c.description);
-  if (c.checklist?.length) lines.push('','验收清单：',...c.checklist.map(i => (i.done ? '- [x] ' : '- [ ] ') + i.text));
-  const prompt = lines.join('\n');
-  void leaveFor(() => window.parent.postMessage({type:'board-start-session',workspaceId:c.workspaceId,cardId:c.id,version:c.version,prompt},location.origin));
+  if (conflict || !executionAction(c)) return;
+  if (dirty()) { notice('form-error','请先保存修改，再开始执行。执行会使用已保存的任务内容及模型设置。'); return; }
+  el('editor').close(); execute(c);
 });
+el('model').addEventListener('change',() => {
+  const sel = selectedModel(); if (sel) delete sel.reasoningEffort; updateEffort(sel);
+});
+el('reasoning').addEventListener('change',() => updateEffort(selectedModel()));
+el('refresh-models').addEventListener('click',requestModels);
 async function mutate(workspaceId, path, method, body, message, inEditor = false, focusId = '') {
   if (changing || !loaded || !projectExists(workspaceId)) return;
   changing = true; controlState();
   const where = inEditor ? 'form-error' : 'page-error';
-  notice(where);
+  bridgeError = ''; notice(where);
+  let result;
   try {
-    await api(path,method,body,workspaceId);
+    result = await api(path,method,body,workspaceId);
   } catch (err) {
     if ([404,409].includes(err.status)) {
       await refresh();
@@ -381,6 +509,7 @@ async function mutate(workspaceId, path, method, body, message, inEditor = false
   if (inEditor) el('editor').close();
   await refresh(); changing = false; controlState(); notify(message);
   if (focusId) titleFocus(focusId,workspaceId);
+  return {ok:true,result};
 }
 const cardPath = c => 'cards/' + encodeURIComponent(c.id);
 async function approve(c) {
@@ -388,7 +517,8 @@ async function approve(c) {
   return ask('确认人工验收通过？','请核对「' + c.title + '」的交付结果。通过后，任务将移入“已完成”。','验收通过');
 }
 async function move(c, status) {
-  if (changing || loading || !loaded || !editable(c) || !stages[c.status]?.accepts.includes(status)) return;
+  if (changing || loading || !loaded || !editable(c) || !allowedTargets(c).includes(status)) return;
+  if (c.status === 'todo' && status === 'doing') { execute(c); return; }
   if (status === 'done') {
     if (c.checklist?.some(i => !i.done)) {
       openEditor(c); notice('form-error','还有未核对的检查项。请逐项核对并保存，再执行人工验收。'); return;
@@ -411,13 +541,27 @@ el('card-form').addEventListener('submit',async e => {
     }
     if (!(await approve(c))) return;
   }
-  const changes = c ? Object.fromEntries(Object.entries(value).filter(([key,v]) => JSON.stringify(v) !== JSON.stringify(c[key]))) : value;
+  const changes = c ? Object.fromEntries(Object.entries(value).filter(([key,v]) =>
+    JSON.stringify(v) !== JSON.stringify(key === 'modelSelection' ? c[key] || null : c[key]))) : value;
+  const startAfterSave = c?.status === 'todo' && value.status === 'doing';
+  if (startAfterSave) {
+    if (dispatching) { notice('form-error','正在启动其他任务，请稍后重试。'); return; }
+    delete changes.status;
+    if (!Object.keys(changes).length) { el('editor').close(); execute(c); return; }
+    const saved = await mutate(workspaceId,cardPath(c),'PATCH',{version:c.version,...changes},'任务已保存',true,c.id);
+    if (saved?.ok) {
+      const fresh = data.cards.find(row => row.id === c.id && row.workspaceId === c.workspaceId);
+      if (fresh && fresh.version === saved.result?.version && fresh.status === 'todo') execute(fresh);
+      else notice('page-error','任务已保存，但状态发生变化。请重新打开任务确认后再执行。');
+    }
+    return;
+  }
   if (c && !Object.keys(changes).length) { el('editor').close(); return; }
   await mutate(workspaceId,c ? cardPath(c) : 'cards',c ? 'PATCH' : 'POST',c ? {version:c.version,...changes} : value,c ? '任务已更新' : '任务已创建',true,c?.id);
 });
 el('delete').addEventListener('click',async () => {
   const c = current;
-  if (!editable(c) || changing || conflict || !(await ask('永久删除任务？','「' + c.title + '」及变更记录将一并删除，关联的 DSH 会话不会删除。','删除任务'))) return;
+  if (!editable(c) || active(c) || changing || conflict || !(await ask('永久删除任务？','「' + c.title + '」及变更记录将一并删除，关联的 DSH 会话不会删除。','删除任务'))) return;
   await mutate(c.workspaceId,cardPath(c),'DELETE',{version:c.version},'任务已删除',true);
 });
 el('new').addEventListener('click',() => openEditor(null));
@@ -431,8 +575,41 @@ el('workspace').addEventListener('change',() => {
   }
 });
 window.addEventListener('message', e => {
-  if (!insideHarness || e.source !== window.parent || e.origin !== location.origin || changing) return;
-  if (e.data?.type === 'board-refresh' ||
-      (e.data?.type === 'board-visible' && !loading && !el('editor').open)) void refresh();
+  if (!insideHarness || e.source !== window.parent || e.origin !== location.origin) return;
+  if (e.data?.type === 'board-models') {
+    const chosen = el('editor').open ? selectedModel() : null;
+    catalogReady = true;
+    catalog = {groups:Array.isArray(e.data.groups) ? e.data.groups : [],
+      defaultSelection:e.data.defaultSelection || null, unavailableReason:e.data.unavailableReason || e.data.error || ''};
+    if (el('editor').open) renderModels(chosen);
+    render(); return;
+  }
+  if (e.data?.type === 'board-execution') {
+    if (e.data.phase === 'busy') {
+      // The native panel can recreate its frame while a request still exists.
+      // Adopt that explicit in-flight request; never replay or create one here.
+      if (!dispatching && typeof e.data.cardId === 'string' && typeof e.data.workspaceId === 'string') {
+        dispatching = {cardId:e.data.cardId,workspaceId:e.data.workspaceId}; render();
+      }
+      return;
+    }
+    if (!dispatching || dispatching.cardId !== e.data.cardId || dispatching.workspaceId !== e.data.workspaceId) return;
+    if (['done','error'].includes(e.data.phase)) {
+      dispatching = null;
+      bridgeError = e.data.phase === 'error' ? String(e.data.error || '任务执行请求未确认，请查看任务状态。') : '';
+      if (!changing) void refresh(); else { render(); notice('page-error',bridgeError); }
+    }
+    return;
+  }
+  if (e.data?.type === 'board-visible') {
+    requestModels(); if (!changing && !loading && !el('editor').open) void refresh();
+  } else if (e.data?.type === 'board-refresh' && !changing) void refresh();
 });
+requestModels();
 await refresh();
+// Observe persisted state while an execution is outstanding. This is a
+// read-only GET: no retry/start occurs from visibility, polling, or reload.
+setInterval(() => {
+  if (document.visibilityState === 'visible' && loaded && !loading && !changing &&
+      !drag && !el('editor').open && !el('confirm').open && data.cards.some(active)) void refresh();
+},3000);

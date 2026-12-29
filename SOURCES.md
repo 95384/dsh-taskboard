@@ -16,3 +16,13 @@
 - [Desktop HTTP 转发](https://github.com/deepseek-ai/deepseek-harness/blob/a27af8b2726eccfcbdbffc1c79b5100248bb81bc/apps/desktop/src/web-document.ts)：桌面页面通过受信任应用协议转发，Host 请求的 Origin、Sec-Fetch-Site 等头由官方壳处理。
 - [Desktop 启动器](https://github.com/deepseek-ai/deepseek-harness/blob/a27af8b2726eccfcbdbffc1c79b5100248bb81bc/apps/desktop-host/src/index.ts)：Desktop 使用专属 profile，并安装私有凭据验证。
 - [官方 Desktop 认证](https://github.com/deepseek-ai/deepseek-harness/blob/a27af8b2726eccfcbdbffc1c79b5100248bb81bc/packages/host/authentication-desktop/src/index.ts) 与 [ConnectionAuthentication](https://github.com/deepseek-ai/deepseek-harness/blob/a27af8b2726eccfcbdbffc1c79b5100248bb81bc/packages/client/connection/src/authentication.ts)：校验私有桌面凭据并返回已验证的 Peer。插件不读取宿主密钥、不修改 DSH 官方代码，仅在缺失 Origin 的桌面转发路径重新调用官方验证服务，必须返回同一已认证 owner Peer。
+
+
+## v1.0.3 派发与状态依据
+
+验证所依据的官方运行时是发布的 `@deepseek-ai/dsh@0.4.0-rc.1` 同版依赖：
+- `@deepseek-ai/dsh-api-session-controller`：真实会话创建、固定会话 ID、请求去重身份、prompt、resumeQueue。插件不复制这套队列，也不直接发 HTTP 给模型服务。
+- `@deepseek-ai/dsh-llm`：实际模型目录、能力及思考等级解析，调用前核验有效路线。
+- `@deepseek-ai/dsh-agent`：会话模型选择、inbox claimed/discarded、paused/resumed 原生事件；不修改全局默认模型。
+- `@deepseek-ai/dsh-session` 及 `@deepseek-ai/dsh-session-query`：官方可靠日志与请求头、用户输入、助手响应、turn/end 结束原因。被动核验不激活会话。
+- 产品参考仍使用 cloader/dsh-taskboard 与 Alma 公开工作流的“任务派发 / 待人验收 / 复用会话返工”概念；全部实现自行编写，不引入其代码。

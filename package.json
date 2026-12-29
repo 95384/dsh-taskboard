@@ -1,7 +1,7 @@
 {
   "name": "dsh-taskboard-studio",
-  "version": "1.0.2",
-  "description": "DSH 原生主区全项目任务看板、会话关联与人工验收",
+  "version": "1.0.3",
+  "description": "DSH 全项目任务派发、独立会话模型与人工验收",
   "type": "module",
   "main": "./host.mjs",
   "exports": {
@@ -17,7 +17,8 @@
     "cordis.patch.yml",
     "README.md",
     "licenses/",
-    "SOURCES.md"
+    "SOURCES.md",
+    "execution.mjs"
   ],
   "engines": {
     "node": "^24.22.3 || >=26.13.1",
@@ -38,6 +39,7 @@
     "client": {
       "platform": "web",
       "inject": [
+        "@deepseek-ai/dsh-api-remotes",
         "@deepseek-ai/dsh-api-session-controller",
         "@deepseek-ai/dsh-client-ui-conversation",
         "@deepseek-ai/dsh-client-ui-layout",
