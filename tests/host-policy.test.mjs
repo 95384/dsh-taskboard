@@ -149,3 +149,43 @@ test('Desktop forwarding: strict same-origin fallback requires reauthentication 
   // Reauthentication never includes a second credential, host cookie or request origin.
   assert.ok(presented.every(headers=>Object.keys(headers).length===1&&Object.hasOwn(headers,'cookie')));
 });
+
+test('detail, intervention, comments and cancel routes retain owner/local/workspace/version boundaries',async t=>{
+ const store=setup(t),ws={id:'a',title:'A',getSessionHeaders:()=>[]},other={id:'b',title:'B',getSessionHeaders:()=>[]};
+ const owner={principal:{kind:'owner'},signal:new AbortController().signal},guest={principal:{kind:'guest'},signal:new AbortController().signal};
+ const origin='http://127.0.0.1:4317',seen=[];
+ const ctx={logger:{warn(){}},webServer:{getOrigin:()=>origin},workspaceRegistry:{list:()=>[ws,other],get:id=>[ws,other].find(w=>w.id===id),archivedSessionIds:[]},sessions:{get:()=>undefined},sessionProjections:{}};
+ const exec={
+  async synchronize(){},
+  async detail(w,id){seen.push(['detail',w,id]);const c=store.list(w).find(c=>c.id===id);if(!c)throw Object.assign(Error('not found'),{status:404});return c;},
+  async cancel(w,id,body){seen.push(['cancel',w,id,body]);throw Object.assign(Error('No live task execution'),{status:409});},
+ };
+ const run=boardHandler(ctx,store,exec),base='/studio-taskboard-api/cards/';
+ let c=store.create('a',{title:'Task'});
+ const headers={host:'127.0.0.1:4317',origin,'x-board-request':'local','content-type':'application/json'};
+ async function send(op,method='GET',body,workspace='a',h=headers,peer=owner){
+  const req={url:base+c.id+'/'+op+'?workspace='+workspace,method,headers:h,async *[Symbol.asyncIterator](){if(body!==undefined)yield Buffer.from(JSON.stringify(body));}};
+  let result;await run(req,{writeHead(status){result={status};},end(s){result.data=JSON.parse(s);}},peer);return result;
+ }
+ assert.equal((await send('detail','GET',undefined,'a',headers,guest)).status,403);
+ assert.equal(seen.length,0);
+ assert.equal((await send('detail','GET',undefined,'b')).status,404);
+ assert.equal((await send('detail')).status,200);
+ const i={version:c.version,mode:'required',note:'Needs user'};
+ assert.equal((await send('intervention','POST',i,'a',{...headers,origin:'https://foreign.invalid'})).status,403);
+ assert.equal((await send('intervention','POST',i,'a',headers,guest)).status,403);
+ assert.equal((await send('intervention','POST',i,'b')).status,404);
+ assert.equal((await send('intervention','POST',{...i,execution:{phase:'finished'}})).status,400);
+ const marked=await send('intervention','POST',i);assert.equal(marked.status,200);
+ assert.equal(marked.data.intervention.mode,'required');assert.equal(marked.data.status,'todo');
+ c=marked.data;
+ assert.equal((await send('comments','POST',{version:c.version-1,text:'stale'})).status,409);
+ const note=await send('comments','POST',{version:c.version,text:'Only owner text'});
+ assert.equal(note.status,200);assert.equal(note.data.comments[0].text,'Only owner text');
+ c=note.data;
+ assert.equal((await send('cancel','POST',{version:c.version},'a',{...headers,'x-board-request':undefined})).status,403);
+ assert.ok(!seen.some(x=>x[0]==='cancel'));
+ assert.equal((await send('cancel','POST',{version:c.version})).status,409);
+ assert.equal(seen.filter(x=>x[0]==='cancel').length,1);
+ assert.equal(store.list('a')[0].status,'todo');
+});

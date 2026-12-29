@@ -35,6 +35,10 @@ const insideHarness = window.parent !== window;
 let data = {cards:[],sessions:[],workspaces:[]};
 let loading = true, loaded = false, changing = false, current = null, initial = '', conflict = false;
 let drag = null, refreshTicket = 0;
+let detailRef = null, detailNoteBase = '', detailSignature = '', suppressClickUntil = 0;
+const detailCard = () => detailRef && data.cards.find(c => c.id === detailRef.id && c.workspaceId === detailRef.workspaceId);
+const canCancel = c => editable(c) && (['submitted','running','waiting'].includes(c.execution?.phase) ||
+  c.execution?.phase==='uncertain' && !!c.sessionId);
 let catalog = {groups:[], defaultSelection:null, unavailableReason:''}, catalogReady = false;
 let dispatching = null, bridgeError = '';
 const phaseLabels = {preparing:'正在启动',submitted:'等待执行',running:'执行中',waiting:'等待用户',failed:'执行失败',canceled:'已取消',finished:'待验收',uncertain:'需要核验'};
@@ -140,10 +144,11 @@ function controlState() {
   for (const b of document.querySelectorAll('.quick')) b.disabled = loading || changing || !loaded ||
     (b.classList.contains('execute-action') && !!dispatching);
   el('lanes').setAttribute('aria-busy', String(loading || changing));
+  controlDetail();
 }
 async function api(path, method = 'GET', body, workspaceId) {
   const url = new URL('/studio-taskboard-api/' + path, location.origin);
-  if (method !== 'GET') {
+  if (method !== 'GET' || workspaceId) {
     if (!workspaceId || !projectExists(workspaceId)) throw new Error('所属项目不可用，请刷新后重试。');
     url.searchParams.set('workspace', workspaceId);
   }
@@ -247,7 +252,7 @@ function renderCard(c) {
   if (c.updatedAt) date.dateTime = c.updatedAt;
   date.title = '更新于 ' + stateDate(c.updatedAt,true);
   meta.append(pill,date);
-  const title = btn(c.title,'card-title',() => openEditor(c));
+  const title = btn(c.title,'card-title',() => openDetail(c));
   const projectLabel = workspaceTitle(c) + (editable(c) ? '' : '（不可用）');
   const project = node('div','card-project');
   project.title = projectLabel;
@@ -257,9 +262,14 @@ function renderCard(c) {
   const model = node('div','model-label'), label = modelLabel(c.modelSelection);
   model.title = label; model.append(node('span','',label)); a.append(model);
   const phase = isPending(c) && !c.execution?.phase ? 'preparing' : c.execution?.phase;
-  if (phase && phaseLabels[phase]) {
-    const row = node('div','execution-row'), badge = node('span','execution-badge',phaseLabel(c,phase));
-    badge.dataset.phase = phase; row.append(badge); a.append(row);
+  if (phase && phaseLabels[phase] || c.intervention?.mode === 'required') {
+    const row = node('div','execution-row');
+    if (phase && phaseLabels[phase]) {
+      const badge = node('span','execution-badge',phaseLabel(c,phase));
+      badge.dataset.phase = phase; row.append(badge);
+    }
+    if (c.intervention?.mode === 'required') row.append(node('span','manual-badge attention','人工标记'));
+    a.append(row);
     if (c.execution?.error) a.append(node('p','execution-error',String(c.execution.error)));
   }
   const foot = node('div','card-foot'), indicators = node('div','indicators');
@@ -293,7 +303,12 @@ function renderCard(c) {
     e.dataTransfer.setData('text/plain',c.id);
     a.classList.add('dragging');
   });
-  a.addEventListener('dragend', () => { drag = null; a.classList.remove('dragging'); clearOver(); });
+  a.addEventListener('dragend', () => { suppressClickUntil = performance.now()+200; drag = null; a.classList.remove('dragging'); clearOver(); });
+  a.addEventListener('click', e => {
+    if (e.defaultPrevented || performance.now()<suppressClickUntil || e.target.closest('button,a,input,textarea,select,label') ||
+        window.getSelection()?.toString()) return;
+    openDetail(c);
+  });
   return a;
 }
 function clearOver() { document.querySelectorAll('.lane.over').forEach(n => n.classList.remove('over')); }
@@ -335,7 +350,7 @@ function render() {
     return lane;
   });
   el('lanes').replaceChildren(...lanes);
-  controlState();
+  renderDetail(); controlState();
 }
 function updateChecks() {
   const rows = [...el('checklist').children];
@@ -462,10 +477,10 @@ function execute(c) {
   if (catalogReady && c.modelSelection && !act.resume) {
     const model = catalogModel(c.modelSelection), effort = c.modelSelection.reasoningEffort;
     if (!model || effort && !model.reasoning?.levels?.some(l => l.effort === effort)) {
-      notice('page-error','该任务保存的模型或思考强度当前不可用，请重新选择并保存。'); return;
+      notice(el('detail').open ? 'detail-error' : 'page-error','该任务保存的模型或思考强度当前不可用，请重新选择并保存。'); return;
     }
   }
-  bridgeError = ''; notice('page-error');
+  bridgeError = ''; notice('page-error'); notice('detail-error');
   dispatching = {cardId:c.id,workspaceId:c.workspaceId};
   window.parent.postMessage({type:'board-execute',...dispatching,version:c.version,
     ...(act.retry ? {retry:true} : {}),...(act.resume ? {resume:true} : {})},location.origin);
@@ -485,7 +500,7 @@ el('refresh-models').addEventListener('click',requestModels);
 async function mutate(workspaceId, path, method, body, message, inEditor = false, focusId = '') {
   if (changing || !loaded || !projectExists(workspaceId)) return;
   changing = true; controlState();
-  const where = inEditor ? 'form-error' : 'page-error';
+  const where = inEditor ? 'form-error' : el('detail').open ? 'detail-error' : 'page-error';
   bridgeError = ''; notice(where);
   let result;
   try {
@@ -503,7 +518,7 @@ async function mutate(workspaceId, path, method, body, message, inEditor = false
   }
   if (inEditor) el('editor').close();
   await refresh(); changing = false; controlState(); notify(message);
-  if (focusId) titleFocus(focusId,workspaceId);
+  if (focusId && !el('detail').open) titleFocus(focusId,workspaceId);
   return {ok:true,result};
 }
 const cardPath = c => 'cards/' + encodeURIComponent(c.id);
@@ -559,6 +574,170 @@ el('delete').addEventListener('click',async () => {
   if (!editable(c) || active(c) || changing || conflict || !(await ask('永久删除任务？','「' + c.title + '」及变更记录将一并删除，关联的 DSH 会话不会删除。','删除任务'))) return;
   await mutate(c.workspaceId,cardPath(c),'DELETE',{version:c.version},'任务已删除',true);
 });
+function readText(id,value,empty='未填写') {
+  const target=el(id), has=typeof value==='string' && value.trim()!=='';
+  target.textContent=has ? value : empty; target.classList.toggle('empty',!has);
+}
+function addRecord(list,at,text,tag='') {
+  const li=node('li','record-entry'), t=node('time','',stateDate(at,true));
+  if (at) t.dateTime=at;
+  li.append(t);
+  if (tag) li.append(node('strong','',tag+' · '));
+  li.append(document.createTextNode(text));
+  list.append(li);
+}
+function fillRecords(id,items,empty) {
+  const list=el(id); list.replaceChildren();
+  for (const item of [...items].reverse()) addRecord(list,item.at,item.text);
+  if (!list.children.length) list.append(node('li','record-empty',empty));
+}
+function controlDetail() {
+  const dialog=el('detail');
+  if (!dialog.open || !detailRef) return;
+  const c=detailCard(), permitted=editable(c), blocked=loading||changing||!loaded||!permitted;
+  el('detail-close').disabled=changing;
+  el('detail-edit').disabled=blocked;
+  el('detail-execute').disabled=blocked||!!dispatching;
+  el('detail-open-session').disabled=blocked;
+  for (const id of ['intervention-note','detail-comment']) el(id).disabled=!permitted;
+  for (const id of ['intervention-required','intervention-clear','intervention-auto','comment-add','detail-cancel-execution'])
+    el(id).disabled=blocked;
+  for (const button of el('detail-transition-actions').querySelectorAll('button')) button.disabled=blocked||button.dataset.start==='true'&&!!dispatching;
+}
+function renderDetail() {
+  if (!el('detail').open || !detailRef) return;
+  const c=detailCard();
+  if (!c) {
+    el('detail-title').textContent='任务不可用'; el('detail-missing').hidden=false;
+    el('detail-sections').hidden=true; el('detail-edit').hidden=true;
+    el('detail-execute').hidden=true; el('detail-open-session').hidden=true; el('detail-cancel-execution').hidden=true;
+    detailSignature=''; controlDetail(); return;
+  }
+  el('detail-missing').hidden=true; el('detail-sections').hidden=false;
+  const permitted=editable(c), act=executionAction(c), phase=c.execution?.phase, intervention=c.intervention || {mode:'auto',note:''};
+  el('detail-edit').hidden=!permitted;
+  el('detail-open-session').hidden=!insideHarness||!permitted||!c.sessionId||!scopedSessions(c.workspaceId).some(s=>s.id===c.sessionId);
+  el('detail-execute').hidden=!insideHarness||!act; el('detail-cancel-execution').hidden=!canCancel(c);
+  el('detail-execute').textContent=isPending(c)?'正在处理…':act?.label||'';
+  const signature=JSON.stringify([c.id,c.version,c.workspaceTitle,c.workspaceAvailable,modelLabel(c.modelSelection),isPending(c),permitted]);
+  if (signature===detailSignature) { controlDetail(); return; }
+  detailSignature=signature;
+  el('detail-title').textContent=c.title;
+  el('detail-meta').replaceChildren(node('span','pill',priorities[c.priority]||'普通'),
+    node('span','',workspaceTitle(c)+(permitted?'':'（不可用）')),
+    node('span','',modelLabel(c.modelSelection)),node('span','','版本 '+c.version),
+    node('span','','更新 '+stateDate(c.updatedAt,true)));
+  const badges=el('manual-badges'); badges.replaceChildren();
+  badges.append(node('span','manual-badge'+(phase==='waiting'?' real':''),phase==='waiting'?'DSH 实际等待用户':'DSH 未报告等待用户'));
+  const manual={required:'人工标记：需人介入',clear:'人工标记：已解除',auto:'自动识别'};
+  badges.append(node('span','manual-badge'+(intervention.mode==='required'?' attention':''),manual[intervention.mode]||manual.auto));
+  el('manual-truth').textContent=phase==='waiting'
+    ? 'DSH 当前正在等待用户。请到关联会话处理真实请求；修改人工标记不会解除该等待。'
+    : intervention.mode==='required' ? '人工记录认为需要介入；这不代表 DSH 已暂停或正在等待。'
+    : '当前没有记录到实际等待用户的执行事件。自动识别依据 DSH 的真实状态。';
+  el('manual-saved').textContent=(intervention.note ? '已保存备注：'+intervention.note : '未记录人工备注')+
+    (intervention.updatedAt?' · '+stateDate(intervention.updatedAt,true):'');
+  // Preserve unsaved input across automatic GETs, even if the card's version changes.
+  if (el('intervention-note').value===detailNoteBase || detailNoteBase===null) {
+    detailNoteBase=intervention.note||''; el('intervention-note').value=detailNoteBase;
+  }
+  readText('detail-description',c.description); readText('detail-prompt',c.executionPrompt);
+  el('detail-check-wrap').hidden=!c.checklist?.length;
+  el('detail-checklist').replaceChildren(...(c.checklist||[]).map(i=>node('li','',(i.done?'✓ ':'○ ')+i.text)));
+  const stageTrack=el('detail-stages');stageTrack.replaceChildren(...Object.entries(stages).map(([id,stage])=>{
+    const step=node('span','stage-step',stage.label);if(id===c.status)step.setAttribute('aria-current','step');return step;
+  }));
+  const badge=el('detail-phase'); badge.hidden=!phase||!phaseLabels[phase];badge.textContent=phaseLabel(c,phase)||'';badge.dataset.phase=phase||'';
+  const transitions=el('detail-transition-actions'); transitions.replaceChildren();
+  for(const target of allowedTargets(c)) {
+    const label=c.status==='review'&&target==='doing'?'退回返工':c.status==='todo'&&target==='doing'?'开始执行':
+      target==='done'?'人工验收通过':target==='review'?'提交人工验收':target==='todo'?'移回待办':'重新打开';
+    const button=btn(label,'secondary small',()=>{const fresh=detailCard();if(fresh)void move(fresh,target);});
+    if(c.status==='todo'&&target==='doing')button.dataset.start='true';
+    button.dataset.target=target; transitions.append(button);
+  }
+  el('detail-state-evidence').textContent=phase
+    ? '执行：'+(phaseLabel(c,phase)||'状态待确认')+
+      (c.execution.updatedAt?' · '+stateDate(c.execution.updatedAt,true):'')+
+      (c.execution.id?' · 执行编号 '+c.execution.id:'')
+    : '未记录自动执行。';
+  notice('detail-execution-error',c.execution?.error ? String(c.execution.error):'');
+  fillRecords('detail-comments',c.comments||[],'暂无评论');
+  const output=el('detail-output');output.replaceChildren();
+  const handoffs=Array.isArray(c.handoffs)?c.handoffs:[];
+  if (!handoffs.length) output.append(node('p','detail-secondary','暂无已记录的执行交接；可打开关联会话查看实际内容。'));
+  else {
+    const list=node('ol','record-list');
+    for (const handoff of [...handoffs].reverse()) addRecord(list,handoff.at,handoff.text,handoff.truncated?'DSH 最终回复（节选）':'DSH 最终回复');
+    output.append(list);
+  }
+  fillRecords('detail-history',c.history||[],'暂无变更记录');
+  controlDetail();
+}
+function openDetail(c) {
+  if (changing||loading||!loaded||el('detail').open||el('editor').open) return;
+  detailRef={id:c.id,workspaceId:c.workspaceId};detailSignature='';
+  detailNoteBase=c.intervention?.note||'';el('intervention-note').value=detailNoteBase;
+  el('detail-comment').value=''; notice('detail-error'); notice('detail-action-status');
+  el('detail').showModal();renderDetail();el('detail-close').focus();
+  if (editable(c) && c.execution?.phase==='finished' && !c.handoffs?.some(h=>h.attemptId===c.execution.id)) void recoverDetail(c);
+}
+async function recoverDetail(c) {
+  // Passive owner-only retrieval can supplement previously completed tasks;
+  // the Host validates official persisted turn evidence. No execute bridge.
+  try {
+    const result=await api(cardPath(c)+'/detail','GET',undefined,c.workspaceId);
+    const latest=data.cards.find(row=>row.id===c.id&&row.workspaceId===c.workspaceId);
+    if (result?.id===c.id && result.workspaceId===c.workspaceId && latest && result.version>latest.version) {
+      data.cards=data.cards.map(row=>row===latest?result:row); render();
+    }
+  }catch { /* Existing audit/history and open-session remain available. */ }
+}
+function detailDraft() {
+  return (detailNoteBase!==null && el('intervention-note').value!==detailNoteBase)||el('detail-comment').value.trim()!=='';
+}
+async function closeDetail(action) {
+  if(changing)return;
+  if(detailDraft()&&!(await ask('放弃未保存的记录？','人工备注或评论尚未保存。','放弃并继续')))return;
+  const ref=detailRef;
+  el('detail').close();detailRef=null;detailSignature='';
+  if(typeof action==='function')action();
+  else if(ref)titleFocus(ref.id,ref.workspaceId);
+}
+el('detail-close').addEventListener('click',()=>void closeDetail());
+el('detail').addEventListener('cancel',e=>{e.preventDefault();void closeDetail();});
+el('detail-edit').addEventListener('click',()=>{const c=detailCard();if(editable(c))openEditor(c);});
+el('detail-execute').addEventListener('click',()=>{const c=detailCard();if(c)execute(c);});
+el('detail-open-session').addEventListener('click',()=>{const c=detailCard();if(c)void closeDetail(()=>sendOpen(c));});
+async function detailWrite(path,body,onSuccess,message) {
+  const c=detailCard();
+  if(!editable(c)||!loaded||changing||loading)return;
+  changing=true;controlState();notice('detail-error');notice('detail-action-status');
+  try {
+    await api(cardPath(c)+'/'+path,'POST',{version:c.version,...body},c.workspaceId);
+    onSuccess?.();detailSignature='';
+    await refresh();notify(message);notice('detail-action-status',message);
+  }catch(err) {
+    if([404,409].includes(err.status))await refresh();
+    notice('detail-error',err.message+' 未提交的文字仍保留。');
+  }finally { changing=false;controlState(); }
+}
+for(const mode of ['required','clear','auto'])el('intervention-'+mode).addEventListener('click',()=>{
+  const note=el('intervention-note').value;
+  void detailWrite('intervention',{mode,note},()=>{detailNoteBase=null;},'人工介入记录已更新');
+});
+el('detail-cancel-execution').addEventListener('click',async()=>{
+  const c=detailCard();if(!canCancel(c)||changing||loading)return;
+  if(!(await ask('请求取消该任务的执行？','仅请求 DSH 取消此任务的实际执行。取消结果以 DSH 确认的状态为准。','请求取消')))return;
+  const fresh=detailCard();if(fresh?.id!==c.id||fresh.version!==c.version||!canCancel(fresh)) {
+    notice('detail-error','执行状态已变化，请刷新并重新核对。');return;
+  }
+  void detailWrite('cancel',{},null,'已请求取消，等待 DSH 确认');
+});
+el('detail-comment-form').addEventListener('submit',e=>{
+  e.preventDefault();const text=el('detail-comment').value;if(!text.trim())return;
+  void detailWrite('comments',{text},()=>{el('detail-comment').value='';},'评论已添加');
+});
 el('new').addEventListener('click',() => openEditor(null));
 el('search').addEventListener('input',render); el('priority-filter').addEventListener('change',render);
 el('reset').addEventListener('click',() => { el('search').value = ''; el('priority-filter').value = ''; render(); el('search').focus(); });
@@ -592,6 +771,7 @@ window.addEventListener('message', e => {
     if (['done','error'].includes(e.data.phase)) {
       dispatching = null;
       bridgeError = e.data.phase === 'error' ? String(e.data.error || '任务执行请求未确认，请查看任务状态。') : '';
+      if (el('detail').open && detailRef?.id === e.data.cardId && detailRef?.workspaceId === e.data.workspaceId) notice('detail-error',bridgeError);
       if (!changing) void refresh(); else { render(); notice('page-error',bridgeError); }
     }
     return;
@@ -606,5 +786,5 @@ await refresh();
 // read-only GET: no retry/start occurs from visibility, polling, or reload.
 setInterval(() => {
   if (document.visibilityState === 'visible' && loaded && !loading && !changing &&
-      !drag && !el('editor').open && !el('confirm').open && data.cards.some(active)) void refresh();
+      !drag && !el('editor').open && !el('confirm').open && (data.cards.some(active) || el('detail').open)) void refresh();
 },3000);

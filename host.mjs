@@ -111,12 +111,25 @@ export function boardHandler(ctx,store,execution=new BoardExecution(ctx,store)){
         const sessions=projects.flatMap(w=>sessionRows(ctx,w).map(session=>({...session,workspaceId:w.id})));
         return json(res,200,{workspace:'',workspaces,sessions,cards:store.listAll().map(card=>decorate(card))});
       }
+      const detail=/^\/studio-taskboard-api\/cards\/([\w-]+)\/detail$/.exec(p);
+      if(detail&&req.method==='GET'){
+        if(!wid)throw error(400,'请明确选择工作区。');
+        const w=workspaceOf(ctx,wid);
+        return json(res,200,decorate(await execution.detail(w.id,detail[1]),w.id));
+      }
       if(!['POST','PATCH','DELETE'].includes(req.method))throw error(405,'不支持此操作');
       if(!mutationSourceAllowed(ctx,req,origin,peer))throw error(403,'写入仅允许来自本实例的页面');
       if(!wid||!u.searchParams.has('workspace'))throw error(400,'请明确选择工作区。');
       const w=workspaceOf(ctx,wid), body=await bodyOf(req);
       const start=/^\/studio-taskboard-api\/cards\/([\w-]+)\/start$/.exec(p);
       if(start&&req.method==='POST')return json(res,200,decorate(await execution.start(w.id,start[1],body),w.id));
+      const operation=/^\/studio-taskboard-api\/cards\/([\w-]+)\/(intervention|comments|cancel)$/.exec(p);
+      if(operation&&req.method==='POST'){
+        const [,id,op]=operation;
+        const card=op==='intervention'?store.setIntervention(w.id,id,body):
+          op==='comments'?store.addComment(w.id,id,body):await execution.cancel(w.id,id,body);
+        return json(res,200,decorate(card,w.id));
+      }
       if(body.sessionId!=null&&!sessionRows(ctx,w).some(s=>s.id===body.sessionId))throw error(400,'关联的会话不属于当前工作区，或已归档。');
       if(p==='/studio-taskboard-api/cards'&&req.method==='POST')return json(res,201,decorate(store.create(w.id,body),w.id));
       const m=/^\/studio-taskboard-api\/cards\/([\w-]+)$/.exec(p);

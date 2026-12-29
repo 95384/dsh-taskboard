@@ -33,6 +33,7 @@ def run(top,url):
         return {"id":cid,"workspaceId":wid,"workspaceTitle":projects.get(wid,"已移除项目"),
                 "workspaceAvailable":wid in projects,"version":1,"status":"todo","priority":"normal",
                 "description":"","checklist":[],"sessionId":None,"execution":None,"modelSelection":None,
+                "intervention":{"mode":"auto","note":""},"comments":[],"handoffs":[],
                 "updatedAt":"2025-01-01T00:00:00Z","history":[{"at":"2025-01-01T00:00:00Z","text":"创建任务"}],**values}
     state["B"].append(card("B","old-b",title="乙的旧任务",sessionId="b-session"))
     state["O"].append(card("O","orphan",title="孤立任务",status="done",sessionId="missing"))
@@ -40,10 +41,14 @@ def run(top,url):
     def api(route):
         req=route.request;u=urlparse(req.url);m=req.method
         if m=="GET":
-            assert u.path=="/studio-taskboard-api/state" and not u.query
-            result={"workspace":"","workspaces":[{"id":k,"title":v} for k,v in projects.items()],
-                    "cards":[c for rows in state.values() for c in rows],
-                    "sessions":[{"id":sessions[k],"workspaceId":k,"title":v+"会话"} for k,v in projects.items()]}
+            if u.path.endswith("/detail"):
+                wid=parse_qs(u.query)["workspace"][0]; cid=u.path.split("/")[-2]
+                result=next(c for c in state[wid] if c["id"]==cid)
+            else:
+                assert u.path=="/studio-taskboard-api/state" and not u.query
+                result={"workspace":"","workspaces":[{"id":k,"title":v} for k,v in projects.items()],
+                        "cards":[c for rows in state.values() for c in rows],
+                        "sessions":[{"id":sessions[k],"workspaceId":k,"title":v+"会话"} for k,v in projects.items()]}
         else:
             wid=parse_qs(u.query)["workspace"][0]
             assert wid in projects and req.headers["x-board-request"]=="local"
@@ -51,15 +56,27 @@ def run(top,url):
             if body.get("sessionId"): assert body["sessionId"]==sessions[wid]
             writes.append((wid,m,body))
             rows=state[wid]
-            if m=="POST":
+            action=u.path.split("/")[-1]
+            if m=="POST" and action=="cards":
                 assert body.get("status","todo")=="todo"
                 result=card(wid,"new-"+wid+"-"+str(len(rows)),**body);rows.append(result)
             else:
-                cid=u.path.rsplit("/",1)[-1]; idx=next(i for i,c in enumerate(rows) if c["id"]==cid)
+                cid=u.path.split("/")[-2] if action in ("intervention","comments","cancel") else action
+                idx=next(i for i,c in enumerate(rows) if c["id"]==cid)
                 c=rows[idx]
                 if body["version"]!=c["version"]:
                     route.fulfill(status=409,json={"error":"任务已更新。请刷新后再试。"});return
-                if m=="PATCH":
+                if m=="POST":
+                    if action=="intervention":
+                        c["intervention"]={"mode":body["mode"],"note":body["note"].strip(),"updatedAt":"2025-01-01T00:00:00Z"}
+                    elif action=="comments":
+                        c["comments"].append({"id":"comment-"+str(len(c["comments"])+1),"at":"2025-01-01T00:00:00Z","text":body["text"]})
+                    else:
+                        assert action=="cancel"
+                        # Ack only; DSH decides the eventual real phase.
+                        assert c["execution"]["phase"] in ("running","waiting","submitted","uncertain")
+                    c["version"]+=1; result=c
+                elif m=="PATCH":
                     assert not (c["status"]=="todo" and body.get("status")=="doing"), "Start must use bridge, not status patch"
                     result={**c,**body,"version":c["version"]+1};rows[idx]=result
                 else:
@@ -98,6 +115,11 @@ def run(top,url):
     expect(top.frame_locator("iframe").locator("#new")).to_be_enabled()
     page=next(f for f in top.frames if "/index.html" in f.url)
     q=page.locator
+    def edit_card(title):
+        title.click(); expect(q("#detail")).to_be_visible(); expect(q("#editor")).to_be_hidden()
+        page.click("#detail-edit"); expect(q("#editor")).to_be_visible()
+    def close_detail():
+        page.click("#detail-close"); expect(q("#detail")).to_be_hidden()
     expect(q(".lane")).to_have_count(4);expect(q(".card")).to_have_count(2)
     expect(q("#project-count")).to_contain_text("全部项目")
     assert q(".intro").count()==0 and q("#summary").count()==0
@@ -126,29 +148,59 @@ def run(top,url):
     assert writes[-1][2]["modelSelection"]=={"provider":"fixture-provider","model":"thinker","reasoningEffort":"high"}
     assert executions==[], "Saving a new todo must not execute"
 
+    # Entire card body opens wide, independent read view; keyboard title also opens it.
+    a.locator(".card-project").click(); expect(q("#detail")).to_be_visible();expect(q("#editor")).to_be_hidden()
+    expect(q("#detail-description")).to_have_text("说明")
+    expect(q("#detail-prompt")).to_contain_text("第二段")
+    assert q("#detail").bounding_box()["width"]>750 and not q("#detail img").count()
+    close_detail()
+    a.locator(".card-title").focus();a.locator(".card-title").press("Enter");expect(q("#detail")).to_be_visible();close_detail()
     a.locator(".execute-action").click();expect(a.locator(".execution-badge")).to_have_text("执行中")
+    expect(q("#detail")).to_be_hidden()
     assert len(executions)==1 and executions[0]["workspaceId"]=="A" and len(writes)==1
     assert a.get_attribute("draggable")=="false"
-    a.locator(".card-title").click()
+    edit_card(a.locator(".card-title"))
     expect(q("#execution-prompt")).to_have_value("执行原文\n\n第二段  ")
     for name in ("#title","#description","#execution-prompt","#model","#reasoning","#status","#session","#add-check","#delete"):
         expect(q(name)).to_be_disabled()
-    page.click("#cancel")
-    # Host ends a matched execution; approval remains strictly manual.
+    page.click("#cancel");expect(q("#detail")).to_be_visible()
+    # Inline comments and notes survive a live genuine waiting event; annotations cannot clear that wait.
+    page.fill("#intervention-note","请人工提供凭据")
+    page.fill("#detail-comment","<img onerror=fixture> 交接备注")
+    state["A"][0]["execution"]["phase"]="waiting";state["A"][0]["version"]+=1
+    expect(q("#manual-badges")).to_contain_text("DSH 实际等待用户",timeout=8000)
+    expect(q("#intervention-note")).to_have_value("请人工提供凭据")
+    expect(q("#detail-comment")).to_have_value("<img onerror=fixture> 交接备注")
+    page.click("#intervention-required");expect(q("#manual-badges")).to_contain_text("人工标记：需人介入")
+    page.click("#intervention-clear");expect(q("#manual-badges")).to_contain_text("人工标记：已解除")
+    expect(q("#manual-badges")).to_contain_text("DSH 实际等待用户")
+    page.click("#intervention-auto");expect(q("#manual-badges")).to_contain_text("自动识别")
+    page.click("#comment-add");expect(q("#detail-comments")).to_contain_text("<img onerror=fixture> 交接备注")
+    assert not q("#detail-comments img").count() and len(executions)==1
+    page.click("#detail-cancel-execution");page.click("#confirm-yes")
+    expect(q("#detail-action-status")).to_contain_text("等待 DSH 确认")
+    expect(q("#detail-phase")).to_have_text("等待用户")
+    # Actual completion appears in open detail without replacing user inputs or fabricating text.
     state["A"][0].update(status="review",version=state["A"][0]["version"]+1)
-    state["A"][0]["execution"]["phase"]="finished" # read-only poll will refresh
+    state["A"][0]["execution"]["phase"]="finished"
+    state["A"][0]["handoffs"].append({"attemptId":"attempt-1","sessionId":"a-session","turn":1,"at":"2025-01-01T00:00:00Z","text":"真实最终回复 <img onerror=fixture>","truncated":True})
+    expect(q("#detail-output")).to_contain_text("DSH 最终回复（节选）",timeout=8000)
+    expect(q("#detail-output")).to_contain_text("真实最终回复 <img onerror=fixture>")
+    assert not q("#detail-output img").count()
+    expect(q("#detail-cancel-execution")).to_be_hidden()
+    close_detail()
     expect(q("[data-status=review] .card[data-workspace=A]")).to_have_count(1,timeout=8000)
     a.get_by_role("button",name="人工验收：<img onerror=test> 甲任务").click()
     expect(q("#form-error")).to_contain_text("未核对");q(".check-row input[type=checkbox]").check();page.click("#save")
     a.get_by_role("button",name="人工验收：<img onerror=test> 甲任务").click();page.click("#confirm-yes")
     expect(q("[data-status=done] .card[data-workspace=A]")).to_have_count(1)
-    a.locator(".card-title").click();expect(q("#title")).to_be_disabled()
-    page.select_option("#status","doing");page.click("#save")
+    edit_card(a.locator(".card-title"));expect(q("#title")).to_be_disabled()
+    page.select_option("#status","doing");page.click("#save");close_detail()
     expect(a.locator(".execute-action")).to_have_text("开始返工")
     assert len(executions)==1, "Manual reopen must not dispatch"
 
     # Drag an unrelated pending task into doing, and explicitly retry/verify.
-    b.drag_to(q("[data-status=doing]"));expect(b.locator(".execution-badge")).to_have_text("执行中")
+    b.drag_to(q("[data-status=doing]"));expect(b.locator(".execution-badge")).to_have_text("执行中");expect(q("#detail")).to_be_hidden()
     assert len(executions)==2 and executions[-1]["workspaceId"]=="B"
     state["B"][0]["execution"]["phase"]="failed";state["B"][0]["version"]+=1;page.click("#refresh")
     expect(b.locator(".execution-badge")).to_have_text("执行失败");assert len(executions)==2
@@ -158,12 +210,12 @@ def run(top,url):
     expect(b.locator(".execution-badge")).to_have_text("需要核验")
     b.locator(".execute-action").click();expect(b.locator(".execution-badge")).to_have_text("执行中")
     assert len(executions)==4 and executions[-1]["resume"] and not executions[-1].get("retry")
-    b.locator(".session-link").click();top.wait_for_function("()=>true")
+    b.locator(".session-link").click();expect(q("#detail")).to_be_hidden()
     # Detail status change persists edits first, then starts exact new version.
     page.click("#new");page.select_option("#workspace","B");page.fill("#title","详情开始");page.click("#save")
     detail=page.get_by_role("button",name="详情开始",exact=True);expect(detail).to_be_visible();assert len(executions)==4
-    detail.click();expect(q("#execution-prompt")).to_have_value("");page.fill("#execution-prompt","更新的 Prompt\n保持换行");page.select_option("#model",wanted);page.select_option("#reasoning","medium");page.select_option("#status","doing");page.click("#save")
-    tile=detail.locator("xpath=ancestor::article");expect(tile.locator(".execution-badge")).to_have_text("执行中")
+    edit_card(detail);expect(q("#execution-prompt")).to_have_value("");page.fill("#execution-prompt","更新的 Prompt\n保持换行");page.select_option("#model",wanted);page.select_option("#reasoning","medium");page.select_option("#status","doing");page.click("#save")
+    tile=detail.locator("xpath=ancestor::article");expect(tile.locator(".execution-badge")).to_have_text("执行中");close_detail()
     assert len(executions)==5 and executions[-1]["version"]==2
     assert writes[-1][1]=="PATCH" and "status" not in writes[-1][2]
     assert writes[-1][2]["modelSelection"]["reasoningEffort"]=="medium"
@@ -177,17 +229,17 @@ def run(top,url):
     for control in ("#search","#priority-filter","#new","#refresh","#sync-indicator"):
         expect(q(control)).to_be_visible()
     orphan=q(".card[data-workspace=O]"); assert not orphan.locator(".quick").count()
-    orphan.locator(".card-title").click();expect(q("#project-unavailable")).to_be_visible();expect(q("#title")).to_be_disabled()
-    for name in ("#save","#delete","#open-session","#compose-section"):expect(q(name)).to_be_hidden()
-    page.click("#cancel")
-    a.locator(".card-title").click();page.fill("#execution-prompt","待复制的修改");state["A"][0]["version"]+=1;page.click("#save")
+    orphan.locator(".card-title").click();expect(q("#detail")).to_be_visible()
+    expect(q("#detail-edit")).to_be_hidden();expect(q("#intervention-required")).to_be_disabled();expect(q("#comment-add")).to_be_disabled()
+    assert q("#detail").evaluate("el => el.scrollWidth <= el.clientWidth+2");close_detail()
+    edit_card(a.locator(".card-title"));page.fill("#execution-prompt","待复制的修改");state["A"][0]["version"]+=1;page.click("#save")
     expect(q("#form-error")).to_contain_text("重新打开");expect(q("#execution-prompt")).to_have_value("待复制的修改")
-    page.click("#cancel");page.click("#confirm-yes")
-    a.locator(".card-title").click();page.click("#delete");page.click("#confirm-yes");expect(a).to_have_count(0)
+    page.click("#cancel");page.click("#confirm-yes");close_detail()
+    edit_card(a.locator(".card-title"));page.click("#delete");page.click("#confirm-yes");expect(a).to_have_count(0);close_detail()
     projects.pop("A");page.click("#refresh");expect(q("#project-count")).to_contain_text("1 个可用")
     page.click("#new");expect(q("#workspace")).to_have_value("B");expect(q("#workspace")).to_be_disabled();page.click("#cancel")
     assert len(executions)==5 and not errors, errors
-    print(f"PASS: global board, exact execution Prompt field, model and reasoning, explicit start click/drop/detail, retry/resume, review, scoped sessions, conflict and mobile. {len(writes)} writes, {len(executions)} simulated dispatches (no models).")
+    print(f"PASS: wide read detail, keyboard/full card vs controls, live real wait/manual annotation, comments, genuine handoff, cancel ack, global board, exact execution Prompt field, model and reasoning, explicit start click/drop/detail, retry/resume, review, scoped sessions, conflict and mobile. {len(writes)} writes, {len(executions)} simulated dispatches (no models).")
 
 
 if __name__=="__main__":

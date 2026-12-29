@@ -4,10 +4,10 @@ import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {BoardStore} from '../store.mjs';
-import {BoardExecution,executionProof} from '../execution.mjs';
+import {BoardExecution,executionProof,exclusiveTaskTurn} from '../execution.mjs';
 
 const selected={provider:'local',model:'mock',reasoningEffort:'high'};
-const msg=id=>({content:[{type:'text',text:'Task'}],source:{kind:'user',rpcId:id}});
+const msg=id=>({id:'message-'+id,content:[{type:'text',text:'Task'}],source:{kind:'user',rpcId:id}});
 const ev=(type,data)=>({type,data});
 const log=(id,kind='completed',route=selected)=>[
  ev('agent/inbox/spliced',{target:'next-turn',start:0,removedCount:0,inserted:[msg(id)]}),
@@ -33,7 +33,7 @@ function fixture(t){
  const dir=mkdtempSync(join(tmpdir(),'board-execution-'));
  const store=new BoardStore(dir);
  let current={provider:'local',model:'mock',reasoningEffort:'low'},routeAllowed=true,hold=false;
- const sessions=new Map(),agents=new Map(),headers=[],calls=[];
+ const sessions=new Map(),agents=new Map(),headers=[],calls=[],cancelCalls=[],queueCalls=[];
  const ws={id:'w',getSessionHeaders:()=>headers};
  const ctx={workspaceRegistry:{get:id=>id==='w'?ws:null,archivedSessionIds:[]},sessions,agents,
   sessionQuery:{readSession:async id=>({events:sessions.get(id).snapshotEvents()})},
@@ -41,11 +41,13 @@ function fixture(t){
   sessionController:{
    async create({workspaceId,sessionId}){assert.equal(workspaceId,'w');headers.push({id:sessionId,origin:'human'});const events=[];sessions.set(sessionId,{id:sessionId,events,snapshotEvents:()=>events});agents.set(sessionId,{id:sessionId,status:'idle',inbox:{nextTurn:[],nextStep:[]},model:{current:()=>current,select:x=>{current=x;}}});return {sessionId};},
    async resolveAgent(sid){return {agent:agents.get(sid)};},
+   cancel(payload){cancelCalls.push(payload);return {accepted:true};},
+   async updateQueue(payload){queueCalls.push(payload);return {accepted:true};},
    async prompt(payload){calls.push(payload);const s=sessions.get(payload.sessionId);s.events.push(...log(payload.requestId).map((x,i)=>({...x,seq:i})).slice(0,1));if(hold)throw Error('ack lost');return {accepted:true};}
   }};
  const engine=new BoardExecution(ctx,store);
  t.after(()=>{engine.close();store.close();rmSync(dir,{recursive:true,force:true});});
- return {store,engine,calls,sessions,agents,disableModel:()=>{routeAllowed=false;},lostAck:()=>{hold=true;}};
+ return {store,engine,calls,sessions,agents,cancelCalls,queueCalls,disableModel:()=>{routeAllowed=false;},lostAck:()=>{hold=true;}};
 }
 test('explicit start binds real session fixture, applies local selection, deduplicates, verifies waiting/review and rework',async t=>{
  const {store,engine,calls,sessions,agents}=fixture(t);
@@ -88,4 +90,109 @@ test('lost acknowledgement and passive sync never resend; accepted request canno
  await engine.synchronize();
  c=store.list('w')[0];assert.equal(c.execution.phase,'uncertain');assert.equal(calls.length,1);
  c=await engine.start('w',c.id,{version:c.version,resume:true});assert.equal(calls.length,1);
+});
+
+
+const ownSurface=(type,data)=>({...ev(type,data),surfaceOp:'append'});
+const ownStart=(id)=>[
+ ev('agent/inbox/spliced',{target:'next-turn',start:0,removedCount:0,inserted:[msg(id)]}),
+ ev('turn/start',{turn:7}),
+ ev('agent/inbox/spliced',{target:'next-turn',start:0,removedCount:1,inserted:[]}),
+ ownSurface('user/message',msg(id)),
+ ev('request/header',{header:{config:selected}}),
+];
+const assistant=(text,extra={})=>ownSurface('assistant/message',{turn:7,step:0,message:{role:'assistant',content:[
+ {type:'reasoning',text:'Private reasoning sentinel'},
+ {type:'text',text},
+ {type:'tool-call',arguments:'Private tool arguments sentinel'}
+]},...extra});
+const seq=events=>events.map((e,i)=>({...e,seq:i}));
+const doneEvent=kind=>ev('turn/end',{turn:7,reason:{kind}});
+test('real final visible response only, never reasoning/tool args, replaced message or later unrelated turn',async t=>{
+ const {store,engine,sessions,agents}=fixture(t);
+ let c=store.create('w',{title:'Task',modelSelection:selected});
+ c=await engine.start('w',c.id,{version:c.version});
+ const s=sessions.get(c.sessionId),a=agents.get(c.sessionId);
+ const messages=[...ownStart(c.execution.id),assistant('Earlier interim output'),assistant('Final visible response\nWith validation',{step:2}),
+  {...assistant('Compaction replacement'),surfaceOp:{op:'replace',startSeq:2,endSeq:3}},doneEvent('completed'),
+  ev('turn/start',{turn:8}),ownSurface('user/message',msg('unrelated')),ownSurface('assistant/message',{turn:8,message:{role:'assistant',content:[{type:'text',text:'Unrelated conversation'}]}}),ev('turn/end',{turn:8,reason:{kind:'completed'}})];
+ s.events.splice(0,s.events.length,...seq(messages));a.status='idle';
+ engine.onSessionEvent(s,messages[8]);
+ c=store.list('w')[0];
+ assert.equal(c.execution.phase,'finished');assert.equal(c.status,'review');
+ assert.equal(c.handoffs.length,1);
+ assert.equal(c.handoffs[0].text,'Final visible response\nWith validation');
+ assert.equal(c.handoffs[0].attemptId,c.execution.id);
+ assert.equal((await engine.detail('w',c.id)).handoffs.length,1);
+ // Explicit inspection of a legacy finished card is a passive exact log read;
+ // old assistant text is archived without dispatch.
+});
+test('legacy completed card can recover final real text on detail inspection, once, without sending',async t=>{
+ const {store,engine,calls,sessions}=fixture(t);
+ let c=store.create('w',{title:'Legacy',modelSelection:selected});
+ c=await engine.start('w',c.id,{version:c.version});
+ const s=sessions.get(c.sessionId);
+ s.events.splice(0,s.events.length,...seq([...ownStart(c.execution.id),assistant('Actual legacy reply'),doneEvent('completed')]));
+ c=store.recordExecutionTurn('w',c.id,c.execution.id,7);
+ c=store.setExecutionPhase('w',c.id,c.execution.id,'finished');
+ assert.equal(c.handoffs.length,0);
+ c=await engine.detail('w',c.id);
+ assert.equal(c.handoffs[0].text,'Actual legacy reply');assert.equal(calls.length,1);
+ const again=await engine.detail('w',c.id);assert.deepEqual(again.handoffs,c.handoffs);assert.equal(again.version,c.version);
+});
+test('exclusive cancellation proof rejects another claimed input even before its user/message event',()=>{
+ const e={id:'own',turn:7};
+ assert.equal(exclusiveTaskTurn(ownStart('own'),e).active,true);
+ const mixed=[
+  ev('agent/inbox/spliced',{target:'next-turn',start:0,removedCount:0,inserted:[msg('own'),msg('manual-other')]}),
+  ev('turn/start',{turn:7}),
+  ev('agent/inbox/spliced',{target:'next-turn',start:0,removedCount:2,inserted:[]}),
+  ownSurface('user/message',msg('own')),
+ ];
+ assert.equal(exclusiveTaskTurn(mixed,e).active,false);
+ assert.equal(exclusiveTaskTurn([...ownStart('own'),ownSurface('user/message',msg('unrelated'))],e).active,false);
+ assert.equal(exclusiveTaskTurn([...ownStart('own'),doneEvent('completed')],e).active,false);
+ assert.equal(exclusiveTaskTurn(ownStart('own').filter(x=>x.type!=='user/message'),e).active,false);
+ assert.equal(exclusiveTaskTurn(ownStart('different'),e).active,false);
+ assert.equal(exclusiveTaskTurn([...ownStart('own'),ev('agent/inbox/spliced',{target:'next-step',start:2,removedCount:5,inserted:[]})],e).active,false);
+});
+test('cancel exact live owned turn only: ack cannot mark canceled; durable abort and no duplicate cancellation',async t=>{
+ const {store,engine,sessions,agents,cancelCalls,queueCalls}=fixture(t);
+ let c=store.create('w',{title:'Cancel safely',modelSelection:selected});
+ await assert.rejects(engine.cancel('w',c.id,{version:c.version}),{status:409});
+ c=await engine.start('w',c.id,{version:c.version});
+ const s=sessions.get(c.sessionId),a=agents.get(c.sessionId);
+ a.status='running';s.events.splice(0,s.events.length,...seq(ownStart(c.execution.id)));
+ engine.onClaim({agent:a,message:msg(c.execution.id),turn:7});
+ c=store.list('w')[0];
+ await assert.rejects(engine.cancel('w',c.id,{version:c.version-1}),{status:409});
+ await assert.rejects(engine.cancel('w',c.id,{version:c.version,sessionId:'other'}),{status:400});
+ // An unrelated manually entered prompt during the open turn is never canceled.
+ s.events.push({...ownSurface('user/message',msg('unrelated')),seq:s.events.length});
+ await assert.rejects(engine.cancel('w',c.id,{version:c.version}),{status:409});
+ assert.equal(cancelCalls.length,0);
+ s.events.pop();
+ const ack=await engine.cancel('w',c.id,{version:c.version});
+ assert.equal(cancelCalls.length,1);assert.deepEqual(cancelCalls[0],{sessionId:c.sessionId});
+ assert.equal(ack.execution.phase,'running');assert.equal(ack.status,'doing');
+ await engine.cancel('w',c.id,{version:c.version});assert.equal(cancelCalls.length,1);
+ const terminal={...doneEvent('aborted'),seq:s.events.length};s.events.push(terminal);engine.onSessionEvent(s,terminal);
+ c=store.list('w')[0];assert.equal(c.execution.phase,'canceled');assert.equal(c.status,'doing');
+ assert.equal(queueCalls.length,0);assert.equal(c.handoffs.length,0);
+ await assert.rejects(engine.cancel('w',c.id,{version:c.version}),{status:409});
+});
+test('cancel exact queued message ID, preserving unrelated pending work and awaiting official discard',async t=>{
+ const {store,engine,sessions,agents,cancelCalls,queueCalls}=fixture(t);
+ let c=store.create('w',{title:'Queued',modelSelection:selected});
+ c=await engine.start('w',c.id,{version:c.version});
+ const s=sessions.get(c.sessionId),a=agents.get(c.sessionId);
+ a.inbox.nextTurn=[msg(c.execution.id),msg('manual-other')];
+ s.events.push({...ev('agent/inbox/spliced',{target:'next-turn',start:1,removedCount:0,inserted:[msg('manual-other')]}),seq:s.events.length});
+ const ack=await engine.cancel('w',c.id,{version:c.version});
+ assert.equal(ack.execution.phase,'submitted');
+ assert.deepEqual(queueCalls,[{sessionId:c.sessionId,itemId:'message-'+c.execution.id,action:{kind:'remove'}}]);
+ assert.equal(cancelCalls.length,0);
+ const gone={...ev('agent/inbox/spliced',{target:'next-turn',start:0,removedCount:1,inserted:[],outcome:'canceled'}),seq:s.events.length};
+ s.events.push(gone);a.inbox.nextTurn.shift();engine.onSessionEvent(s,gone);
+ c=store.list('w')[0];assert.equal(c.execution.phase,'canceled');assert.equal(a.inbox.nextTurn[0].source.rpcId,'manual-other');
 });

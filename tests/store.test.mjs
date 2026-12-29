@@ -253,7 +253,7 @@ test('reads existing v1 DB in place; global workspace identity is from SQL and o
 
   db = new BoardStore(dir);
   const [orphan, known] = db.listAll();
-  assert.deepEqual(known, { ...legacyOne, modelSelection: null, execution: null, executionPrompt: '', workspaceId: 'known-project',
+  assert.deepEqual(known, { ...legacyOne, modelSelection: null, execution: null, executionPrompt: '', intervention: {mode:'auto',note:''}, comments: [], handoffs: [], workspaceId: 'known-project',
     history: [{ at, text: '创建任务：待办' }, { at, text: '待办 → 进行中' }] });
   assert.equal(orphan.workspaceId, 'removed-project');
   assert.equal(orphan.id, legacyTwo.id);
@@ -652,4 +652,206 @@ test('v1.0.3 frozen dispatch survives v1.0.4 load and same-ID explicit recovery 
   const draftExecution=start(restored,unsent);
   assert.equal(draftExecution.execution.prompt,'Old unsent draft\n\nPlain text');
   assert.equal(draftExecution.checklist[0].text,'Keep checklist');
+});
+
+const setIntervention=(db,card,mode,note)=>db.setIntervention('w',card.id,{version:card.version,mode,...(note===undefined?{}:{note})});
+const comment=(db,card,text)=>db.addComment('w',card.id,{version:card.version,text});
+
+test('v1.0.4 on-disk rows normalize annotations without rewriting prompt, original events, version or schema',t=>{
+  const {db,dir,open}=setup(t);
+  let c=db.create('w',{title:'An older task',description:'Only actual user text',executionPrompt:'original Prompt',sessionId:'s'});
+  c=claim(db,resolveModel(db,start(db,c)));
+  c=recordTurn(db,c,7);
+  c=phase(db,c,'waiting');
+  db.close();
+  const raw=new DatabaseSync(join(dir,'board.sqlite'));
+  try {
+    const body=JSON.parse(raw.prepare('SELECT body FROM board_cards WHERE id=?').get(c.id).body);
+    delete body.intervention;
+    delete body.comments;
+    delete body.handoffs;
+    raw.prepare('UPDATE board_cards SET body=? WHERE id=?').run(JSON.stringify(body),c.id);
+    const cardsBefore=raw.prepare('SELECT * FROM board_cards ORDER BY rowid').all();
+    const eventsBefore=raw.prepare('SELECT * FROM board_events ORDER BY seq').all();
+    const schemaBefore=raw.prepare('SELECT name,sql FROM sqlite_schema ORDER BY name').all();
+    const restored=open();
+    const [row]=restored.listAll();
+    assert.deepEqual(row,{...c,workspaceId:'w'});
+    assert.deepEqual(row.intervention,{mode:'auto',note:''});
+    assert.deepEqual(row.comments,[]);
+    assert.deepEqual(row.handoffs,[]);
+    assert.deepEqual(raw.prepare('SELECT * FROM board_cards ORDER BY rowid').all(),cardsBefore);
+    assert.deepEqual(raw.prepare('SELECT * FROM board_events ORDER BY seq').all(),eventsBefore);
+    assert.deepEqual(raw.prepare('SELECT name,sql FROM sqlite_schema ORDER BY name').all(),schemaBefore);
+    assert.equal(raw.prepare('PRAGMA user_version').get().user_version,1);
+    const annotated=setIntervention(restored,row,'required','user approval needed');
+    assert.deepEqual(annotated.execution,c.execution);
+    assert.equal(annotated.execution.prompt,c.execution.prompt);
+    assert.deepEqual(annotated.history.slice(0,-1),c.history);
+  } finally {raw.close();}
+});
+
+test('manual intervention is independent of real waiting, status and submitted prompt; real phase events remain authoritative',t=>{
+  const {db,open}=setup(t);
+  let c=db.create('w',{title:'Review test',description:'Description',executionPrompt:'Prompt only',sessionId:'s',modelSelection:model});
+  assert.deepEqual(c.intervention,{mode:'auto',note:''});
+  c=claim(db,resolveModel(db,start(db,c)));
+  c=recordTurn(db,c,12);
+  c=phase(db,c,'waiting');
+  const snapshot=structuredClone(c.execution);
+  const history=structuredClone(c.history);
+  const flagged=setIntervention(db,c,'required','  waiting for review  ');
+  assert.deepEqual(flagged.intervention,{mode:'required',note:'waiting for review'});
+  assert.equal(flagged.status,'doing');
+  assert.deepEqual(flagged.execution,snapshot);
+  assert.equal(flagged.executionPrompt,'Prompt only');
+  assert.deepEqual(flagged.history.slice(0,-1),history);
+  assert.match(flagged.history.at(-1).text,/人工介入设置.*需要人工介入/);
+  assert.deepEqual(setIntervention(db,flagged,'required'),flagged);
+  assert.deepEqual(setIntervention(db,flagged,'required','waiting for review'),flagged);
+  blocked(409,()=>setIntervention(db,c,'clear'));
+  const cleared=setIntervention(db,flagged,'clear','human handled the prompt');
+  assert.equal(cleared.intervention.mode,'clear');
+  assert.equal(cleared.execution.phase,'waiting');
+  assert.deepEqual(cleared.execution,snapshot);
+  const auto=setIntervention(db,cleared,'auto');
+  assert.deepEqual(auto.intervention,{mode:'auto',note:''});
+  assert.deepEqual(auto.execution,snapshot);
+  const resumed=phase(db,auto,'running');
+  assert.equal(resumed.execution.phase,'running');
+  const finished=phase(db,resumed,'finished');
+  assert.equal(finished.status,'review');
+  assert.deepEqual(finished.intervention,auto.intervention);
+  assert.deepEqual(finished.history.slice(0,history.length),history);
+  db.close();
+  assert.deepEqual(open().list('w'),[finished]);
+});
+
+test('owner comments append immutable UUIDs, preserve exact multiline text and never change engine or prompt',t=>{
+  const {db,open}=setup(t);
+  let c=db.create('w',{title:'handoff',executionPrompt:'real prompt',sessionId:'s'});
+  c=claim(db,resolveModel(db,start(db,c)));
+  c=recordTurn(db,c,14);
+  c=phase(db,c,'running');
+  const snapshot=structuredClone(c.execution);
+  const text='  Separate handoff\n- exact formatting  ';
+  const one=comment(db,c,text);
+  assert.equal(one.comments.length,1);
+  assert.equal(one.comments[0].text,text);
+  assert.match(one.comments[0].id,/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/);
+  assert.equal(one.comments[0].at,one.updatedAt);
+  assert.deepEqual(one.history.at(-1),{at:one.comments[0].at,text:'用户添加评论'});
+  assert.deepEqual(one.execution,snapshot);
+  assert.equal(one.executionPrompt,c.executionPrompt);
+  assert.equal(one.status,c.status);
+  assert.equal(one.version,c.version+1);
+  const peer=open();
+  blocked(409,()=>comment(peer,c,text)); // stale replay, no duplicate
+  const two=comment(peer,one,text); // a deliberately new comment may repeat text
+  assert.equal(two.comments.length,2);
+  assert.deepEqual(two.comments[0],one.comments[0]);
+  assert.notEqual(two.comments[0].id,two.comments[1].id);
+  const before=structuredClone(two);
+  two.comments[0].text='mutated snapshot';
+  two.comments.push({id:'fake',at:'fake',text:'fake'});
+  assert.deepEqual(db.list('w'),[before]);
+  assert.ok(!before.execution.prompt.includes('Separate handoff'));
+});
+
+test('annotation methods reject spoofed fields, invalid text/modes, stale versions and cross-workspace access',t=>{
+  const {db}=setup(t);
+  const c=db.create('w',{title:'safe'});
+  const set=input=>db.setIntervention('w',c.id,{version:c.version,...input});
+  const add=input=>db.addComment('w',c.id,{version:c.version,...input});
+  for(const mode of [null,{},'', 'constructor','running','__proto__'])blocked(400,()=>set({mode}));
+  for(const note of [null,false,{},[],1,'x'.repeat(2001),'bad\u0000'])blocked(400,()=>set({mode:'required',note}));
+  for(const text of [null,false,{},[],1,'', ' \n\t','x'.repeat(4001),'bad\u0000'])blocked(400,()=>add({text}));
+  for(const prop of ['workspace','workspaceId','id','at','execution','status','author','comments','intervention','__proto__']){
+    blocked(400,()=>set({mode:'auto',[prop]:'spoof'}));
+    blocked(400,()=>add({text:'comment',[prop]:'spoof'}));
+  }
+  for(const version of [undefined,0,'1',1.2]){
+    blocked(400,()=>set({version,mode:'clear'}));
+    blocked(400,()=>add({version,text:'comment'}));
+  }
+  blocked(404,()=>db.setIntervention('other',c.id,{version:c.version,mode:'required'}));
+  blocked(404,()=>db.addComment('other',c.id,{version:c.version,text:'comment'}));
+  for(const supplied of [{intervention:{mode:'clear',note:'fake'}},{comments:[{id:'fake',text:'fake'}]},{handoffs:[{attemptId:'fake',text:'fake'}]}]){
+    blocked(400,()=>db.create('w',{title:'unsafe',...supplied}));
+    blocked(400,()=>db.update('w',c.id,{version:c.version,...supplied}));
+    blocked(400,()=>db.beginExecution('w',c.id,{version:c.version,...supplied}));
+    blocked(400,()=>db.submitForReview('w',c.id,{version:c.version,...supplied}));
+    blocked(400,()=>db.remove('w',c.id,{version:c.version,...supplied}));
+  }
+  const one=set({mode:'required',note:'needs human'});
+  blocked(409,()=>set({mode:'required',note:'needs human'}));
+  blocked(409,()=>add({text:'stale'}));
+  assert.deepEqual(db.listAll(),[{...one,workspaceId:'w'}]);
+});
+
+test('comment cap does not silently discard earlier comments',t=>{
+  const {db,dir,open}=setup(t);
+  const c=db.create('w',{title:'Many comments'});
+  db.close();
+  const raw=new DatabaseSync(join(dir,'board.sqlite'));
+  try {
+    const body=JSON.parse(raw.prepare('SELECT body FROM board_cards WHERE id=?').get(c.id).body);
+    body.comments=Array.from({length:2000},(_,i)=>({id:String(i),at:c.createdAt,text:'note '+i}));
+    raw.prepare('UPDATE board_cards SET body=? WHERE id=?').run(JSON.stringify(body),c.id);
+    const restored=open();
+    const [card]=restored.list('w');
+    blocked(409,()=>comment(restored,card,'too many'));
+    assert.deepEqual(restored.list('w')[0],card);
+  } finally {raw.close();}
+});
+
+test('official completed-turn handoff is append-only, exact, deduplicated and independent of status/prompt',t=>{
+  const {db,open}=setup(t);
+  let c=db.create('w',{title:'Deliver',description:'Keep user description',executionPrompt:'Keep user prompt',sessionId:'s'});
+  assert.deepEqual(c.handoffs,[]);
+  c=claim(db,resolveModel(db,start(db,c)));
+  c=recordTurn(db,c,15);
+  const save=(card,text,truncated)=>db.recordExecutionSummary('w',card.id,card.execution.id,text,truncated);
+  blocked(409,()=>save(c,'attempt not finished'));
+  c=phase(db,c,'finished');
+  const output='Actual output from the verified turn\n  retained formatting  ';
+  const captured=save(c,output);
+  assert.equal(captured.status,'review');
+  assert.deepEqual(captured.execution,c.execution);
+  assert.equal(captured.executionPrompt,c.executionPrompt);
+  assert.deepEqual(captured.handoffs,[{attemptId:c.execution.id,sessionId:'s',turn:15,at:captured.updatedAt,text:output}]);
+  assert.deepEqual(captured.comments,[]);
+  assert.equal(captured.history.at(-1).text,'已保存官方完成轮次的交付文本');
+  assert.deepEqual(captured.history.slice(0,-1),c.history);
+  assert.deepEqual(save(captured,output),captured);
+  assert.deepEqual(save(captured,output,false),captured);
+  blocked(409,()=>save(captured,output,true));
+  for(const invalid of [null,'true',0,{},[]])blocked(400,()=>save(captured,output,invalid));
+  blocked(409,()=>save(captured,'different output'));
+  blocked(409,()=>db.recordExecutionSummary('w',captured.id,'wrong-attempt','fake'));
+  blocked(404,()=>db.recordExecutionSummary('other',captured.id,captured.execution.id,'fake'));
+  for(const invalid of [null,false,{},[],12,'','   ','x'.repeat(12001),'bad\u0000'])
+    blocked(400,()=>save(captured,invalid));
+  const annotated=comment(db,captured,'Human comment, not final output');
+  assert.deepEqual(annotated.handoffs,captured.handoffs);
+  c=move(db,annotated,'doing');
+  c=claim(db,resolveModel(db,start(db,c)));
+  c=recordTurn(db,c,16);
+  assert.notEqual(c.execution.id,captured.execution.id);
+  assert.deepEqual(c.handoffs,captured.handoffs);
+  blocked(409,()=>db.recordExecutionSummary('w',c.id,captured.execution.id,output));
+  c=phase(db,c,'finished');
+  const excerpt='B'.repeat(12000);
+  const continued=save(c,excerpt,true);
+  assert.equal(continued.handoffs.length,2);
+  assert.deepEqual(continued.handoffs[0],captured.handoffs[0]);
+  assert.equal(continued.handoffs[1].turn,16);
+  assert.equal(continued.handoffs[1].text,excerpt);
+  assert.equal(continued.handoffs[1].truncated,true);
+  assert.deepEqual(save(continued,excerpt,true),continued);
+  blocked(409,()=>save(continued,excerpt,false));
+  const persisted=structuredClone(continued);
+  continued.handoffs[0].text='snapshot mutation';
+  db.close();
+  assert.deepEqual(open().list('w'),[persisted]);
 });

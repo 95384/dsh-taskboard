@@ -31,3 +31,10 @@
 ## v1.0.4 精简实际发送文本
 
 依据用户确认的交互「实际 Prompt = 标题 + 任务描述 + 执行 Prompt」自主实现独立字段及纯文本合成。未引入参考仓库代码。官方模型调用、请求编号和会话状态机制保持 v1.0.3。
+
+
+## v1.0.5 详情、交接与取消
+
+- 详情设计参考用户提供的交互截图：独立宽幅阅读区、人工介入、状态操作与交接记录；未复制相关参考项目源代码。
+- 官方固定 `@deepseek-ai/dsh-api-session-controller@0.4.0-rc.1`：`cancel({sessionId})` 仅限当前已证明唯一归属于任务的运行轮次（保留其他待处理输入），`updateQueue({sessionId,itemId,action:{kind:'remove'}})` 仅删除精确官方队列 ID。调用前检查真实日志、属于工作区、非归档和当前附着 Agent，不主动唤醒冷会话。
+- 同版 `dsh-session` / `dsh-agent` 官方事件：`agent/inbox/spliced`、`user/message`、`turn/start`、`assistant/message`（仅原生 append 且可见 text 区块）、`turn/end` 与真实取消证据；`dsh-session-query` 只读日志补验。保留真实任务状态，仅记录对应完成轮次的真实最后回复，不调用额外模型。

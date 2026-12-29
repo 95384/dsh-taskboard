@@ -38,9 +38,13 @@ const phaseLabel = {
   preparing: '准备中', submitted: '已登记提交', running: '执行中', waiting: '等待输入或操作',
   failed: '执行失败', canceled: '已取消', finished: '执行结束，待人工验收', uncertain: '待确认执行状态',
 };
-// Older v1 rows have no executionPrompt. Normalize only the editable field;
-// the already-frozen execution.prompt and official request ID are never rewritten.
-const parseCard = body => ({ modelSelection: null, execution: null, executionPrompt: '', ...JSON.parse(body) });
+// Existing v1 rows may lack these annotation fields. Reading normalizes only
+// the additions; frozen execution.prompt and real engine events remain intact.
+const defaultIntervention = () => ({ mode: 'auto', note: '' });
+const interventionModes = new Set(['auto', 'required', 'clear']);
+const interventionLabel = { auto: '自动判断', required: '标记需要人工介入', clear: '清除手动介入提示' };
+const parseCard = body => ({ modelSelection: null, execution: null, executionPrompt: '',
+  intervention: defaultIntervention(), comments: [], handoffs: [], ...JSON.parse(body) });
 
 function objectFields(value, allowed) {
   if (!value || typeof value !== 'object' ||
@@ -250,7 +254,8 @@ export class BoardStore {
     return this.#tx(true, () => {
       const now = new Date().toISOString();
       const card = { id: randomUUID(), description: '', executionPrompt: '', status: 'todo', priority: 'normal', checklist: [], sessionId: null,
-                     modelSelection: null, execution: null, ...changes, version: 1, createdAt: now, updatedAt: now };
+                     modelSelection: null, execution: null, intervention: defaultIntervention(), comments: [], handoffs: [],
+                     ...changes, version: 1, createdAt: now, updatedAt: now };
       this.#db.prepare('INSERT INTO board_cards(id, workspace, body) VALUES (?, ?, ?)').run(card.id, key, JSON.stringify(card));
       const text = '创建任务：待办';
       this.#event(card.id, now, text);
@@ -258,9 +263,9 @@ export class BoardStore {
     });
   }
 
-  #save(key, card, next, text) {
+  #save(key, card, next, text, at = new Date().toISOString()) {
     next.version = card.version + 1;
-    next.updatedAt = new Date().toISOString();
+    next.updatedAt = at;
     this.#db.prepare('UPDATE board_cards SET body = ? WHERE workspace = ? AND id = ?').run(JSON.stringify(next), key, next.id);
     this.#event(next.id, next.updatedAt, text);
     return { ...next, history: this.#history(next.id) };
@@ -464,6 +469,72 @@ export class BoardStore {
       if (error && ['uncertain', 'failed', 'canceled'].includes(phase)) execution.error = error;
       return this.#save(key, card, { ...card, status: phase === 'finished' ? 'review' : 'doing', execution },
         '执行状态：' + phaseLabel[previous] + ' → ' + phaseLabel[phase]);
+    });
+  }
+
+  // Host-only official result capture, never an owner or model mutation
+  // capability. Call only with text from the exact officially completed turn.
+  // Preserve previous handoffs when the owner starts rework or retries.
+  recordExecutionSummary(workspace, id, attemptId, summary, truncated = false) {
+    const key = workspaceKey(workspace);
+    id = cardId(id);
+    attemptId = cardId(attemptId);
+    const text = string(summary, '官方执行交付文本', 12000, { multiline: true, trim: false });
+    if (typeof truncated !== 'boolean') fail(400, '交付文本截取标记必须是布尔值。');
+    return this.#tx(true, () => {
+      const card = this.#findExecution(key, id, attemptId);
+      const { phase, sessionId, turn } = card.execution;
+      if (phase !== 'finished' || !sessionId || !Number.isSafeInteger(turn) || turn < 0)
+        fail(409, '仅可保存已核实并正常结束的官方执行轮次交付文本。');
+      const previous = card.handoffs.find(item => item.attemptId === attemptId);
+      if (previous) {
+        if (previous.sessionId !== sessionId || previous.turn !== turn || previous.text !== text ||
+            (previous.truncated === true) !== truncated)
+          fail(409, '该执行的官方交付文本已保存，不允许覆盖。');
+        return { ...card, history: this.#history(id) };
+      }
+      if (card.handoffs.length >= 2000) fail(409, '此任务已达到 2000 条官方交付记录上限；既有记录未被删除。');
+      const at = new Date().toISOString();
+      const handoff = { attemptId, sessionId, turn, at, text, ...(truncated ? { truncated: true } : {}) };
+      return this.#save(key, card, { ...card, handoffs: [...card.handoffs, handoff] }, '已保存官方完成轮次的交付文本', at);
+    });
+  }
+
+  // Owner-only annotation. It never replaces execution.phase or changes task
+  // status: clearing a manual flag cannot remove a real waiting engine state.
+  setIntervention(workspace, id, fields) {
+    const key = workspaceKey(workspace);
+    id = cardId(id);
+    const input = objectFields(fields, ['version', 'mode', 'note']);
+    const version = expectedVersion(input);
+    if (typeof input.mode !== 'string' || !interventionModes.has(input.mode))
+      fail(400, '人工介入标记无效。');
+    const suppliedNote = has(input, 'note') ? string(input.note, '介入说明', 2000, { empty: true, multiline: true }) : undefined;
+    return this.#tx(true, () => {
+      const card = this.#find(key, id, version);
+      const note = suppliedNote ?? (card.intervention.mode === input.mode ? card.intervention.note : '');
+      const intervention = { mode: input.mode, note };
+      if (card.intervention.mode === intervention.mode && card.intervention.note === intervention.note)
+        return { ...card, history: this.#history(id) };
+      return this.#save(key, card, { ...card, intervention },
+        '人工介入设置：' + interventionLabel[intervention.mode] + (note ? '；说明：' + note : ''));
+    });
+  }
+
+  // Owner-only append. Comments are independent handoff/context annotations,
+  // not task prompts, execution results, proof of completion or agent events.
+  addComment(workspace, id, fields) {
+    const key = workspaceKey(workspace);
+    id = cardId(id);
+    const input = objectFields(fields, ['version', 'text']);
+    const version = expectedVersion(input);
+    const text = string(input.text, '评论', 4000, { multiline: true, trim: false });
+    return this.#tx(true, () => {
+      const card = this.#find(key, id, version);
+      if (card.comments.length >= 2000) fail(409, '此任务已达到 2000 条评论上限；既有评论未被删除。');
+      const at = new Date().toISOString();
+      const comment = { id: randomUUID(), at, text };
+      return this.#save(key, card, { ...card, comments: [...card.comments, comment] }, '用户添加评论', at);
     });
   }
 

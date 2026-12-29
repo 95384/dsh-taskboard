@@ -1,4 +1,4 @@
-# DSH 任务看板插件 · v1.0.4
+# DSH 任务看板插件 · v1.0.5
 
 `dsh-taskboard-studio` 是一个标准 DeepSeek Harness bundle。保留 DSH 自带聊天、模型、工作区和设置；在已有界面的左侧栏新增中文任务看板，点击后使用 DSH 原生中间主工作区，不再弹出独立窗口、弹层或浏览器标签页。默认汇总显示全部工作区的任务。不需要再安装另一套 Harness。
 
@@ -13,8 +13,8 @@
 ## Windows 安装（也可使用本地 TGZ）
 
 1. 检查 DSH「关于」或 CLI `dsh --version`。本版插件明确锁定 **DSH 0.4.0-rc.1**（CLI 要求 Node.js 24.22.3+ 的 24.x 或 >=26.13.1；桌面版自带运行时），其他版本请先适配，不要强行豁免版本检查。
-2. 如需本地包，先克隆源码，在源码目录执行 `npm pack --ignore-scripts`，得到 `dsh-taskboard-studio-1.0.4.tgz`。**不必再解压 TGZ**，将安装包保留在固定位置。
-3. 打开 DSH 中「设置 → 插件管理」→ 添加插件，在输入框粘贴 **TGZ 文件的完整本机路径**（例如 `D:\DSH-Plugins\Taskboard\dsh-taskboard-studio-1.0.4.tgz`），执行安装并启用。若没有立即显示，完全退出并重新开启 DSH。安装操作需你主动发起。
+2. 如需本地包，先克隆源码，在源码目录执行 `npm pack --ignore-scripts`，得到 `dsh-taskboard-studio-1.0.5.tgz`。**不必再解压 TGZ**，将安装包保留在固定位置。
+3. 打开 DSH 中「设置 → 插件管理」→ 添加插件，在输入框粘贴 **TGZ 文件的完整本机路径**（例如 `D:\DSH-Plugins\Taskboard\dsh-taskboard-studio-1.0.5.tgz`），执行安装并启用。若没有立即显示，完全退出并重新开启 DSH。安装操作需你主动发起。
 4. 展开 DSH 左侧栏，在原生全局导航列表中找「任务看板」（图标与其它 DSH 面板一样，可由 DSH 自己管理显示）。若 DSH 还没有工作区，先用 DSH 本身的功能添加/选择一个文件夹。
 
 本插件提供预构建 JavaScript，不要求 npm/pnpm 安装脚本授权，不包含 install/prepare、自动下载私有执行文件或联网业务。**DSH 插件代码在宿主权限下运行，不受 Agent 沙箱约束**，应只安装你信任的源码。这里不使用版本豁免或额外授权。
@@ -25,19 +25,19 @@
 
 ```powershell
 dsh --version
-dsh plugin --profile web add "D:\DSH-Plugins\Taskboard\dsh-taskboard-studio-1.0.4.tgz"
+dsh plugin --profile web add "D:\DSH-Plugins\Taskboard\dsh-taskboard-studio-1.0.5.tgz"
 dsh --profile web --dump-config
 dsh web
 ```
 
 CLI 插件管理需要当前环境有 pnpm（DSH 桌面程序的图形界面自带其使用的包管理器）。如果使用独立命名 profile，请把上述 `web` 换成你当前使用的 profile。Desktop 客户端使用本身的「插件管理」，不要用普通 npm CLI 操作保留的 `desktop` profile。
 
-## 从 v1.0.0 / v1.0.1 / v1.0.2 / v1.0.3 升级
+## 从 v1.0.0 / v1.0.1 / v1.0.2 / v1.0.3 / v1.0.4 升级
 
-包名仍是 `dsh-taskboard-studio`，继续使用用户原有 profile。新版本仍读取原先的 `board.sqlite`，数据库 schema 保持 v1，不用导出、导入或重建任务。v1.0.4 新增独立可选「执行 Prompt」，真实派发消息只含用户填写的标题、非空任务描述与非空执行 Prompt，按顺序以空行连接；保留 v1.0.3 的会话派发、模型、思考强度、执行状态与验收，及 v1.0.2 的 Desktop 写入兼容修复。旧卡片字段默认留空，不自动发出、修改或撤回历史消息；已有执行仍保持同一请求 ID 和冻结文本。
+包名仍是 `dsh-taskboard-studio`，继续使用用户原有 profile。新版本仍读取原先的 `board.sqlite`，数据库 schema 保持 v1，不用导出、导入或重建任务。v1.0.5 增加整卡打开宽幅只读详情、独立编辑、人工介入备注、评论与官方会话最终回复交接，以及真实、严格限于本任务的取消执行。保留 v1.0.4 纯 Prompt、v1.0.3 的会话派发、模型、思考强度、执行状态与验收，及 v1.0.2 的 Desktop 写入兼容修复。旧卡片字段默认留空，不自动发出、修改或撤回历史消息；已有执行仍保持同一请求 ID 和冻结文本。
 
 - 推荐桌面用户先备份当前 profile 中的 `taskboard-studio-data` 文件夹（停止 DSH 后复制最稳妥）。在插件管理界面卸载旧版（这一步保留看板数据），然后添加新 TGZ 并启用。若已有本地安装升级入口，也可选择新 TGZ；不要强制忽略兼容性检查。
-- CLI 用户在同一个 profile 停止服务后，执行 `dsh plugin --profile web add "D:\DSH-Plugins\Taskboard\dsh-taskboard-studio-1.0.4.tgz"`，然后重启 `dsh web`。这会更新同名软件包而非安装另一个看板。不要执行 profile reset。
+- CLI 用户在同一个 profile 停止服务后，执行 `dsh plugin --profile web add "D:\DSH-Plugins\Taskboard\dsh-taskboard-studio-1.0.5.tgz"`，然后重启 `dsh web`。这会更新同名软件包而非安装另一个看板。不要执行 profile reset。
 - 需要回退时，先确认所有派发均已停止或结束并备份数据目录，再卸载新版本并安装旧版。旧版可读取原有卡片字段，但不能识别新版执行记录或安全恢复；如回退后在旧版编辑任务，可能丢失新版执行元数据。建议恢复升级前备份，不要删除 DSH 会话。
 
 ## 功能
@@ -51,6 +51,15 @@ CLI 插件管理需要当前环境有 pnpm（DSH 桌面程序的图形界面自�
 - 「待验收」需人核对产物与清单，主动验收通过才进入「已完成」。将任务退回进行中后再点「开始返工」，复用原会话并提交一个新的独立请求；已完成卡片亦可人工重新打开。执行中模型可以使用 `studio_my_cards` 查看自身关联的卡片，`studio_submit_review` 记录交付说明，不能替用户验收或将正在运行的任务提前移入待验收。
 - 请求编号、目标会话、任务说明快照、已核实的模型路线及官方轮次持久化到同一 SQLite 数据库。重复按钮/拖放、过期版本及并发提交受到防重保护。一张卡同一时刻只有一条执行，同一会话拒绝并行执行多个看板任务。状态未确认时可「恢复核验」，仅检查或恢复同一请求编号，不能新发第二条。明确失败/取消后的「重试执行」才产生新编号。任务不会从失败或不明状态自动变成完成，亦不能手动跳过实际执行核验直接进入待验收。已派发任务固定使用该会话，后续重试与返工不能换绑。
 - 仍支持全部工作区看板、优先级、历史、搜索、人工验收及每张卡自己的项目范围。删除卡片不会删除 DSH 会话；运行中或状态未确认的卡片禁止删除或改变核心任务字段。不会自动导入既有聊天或定时自动派单。模型实际请求可能发生费用并调用 DSH 已配置的工具；在真实项目中点击启动或拖动表示你授权 DSH 执行该任务，遵循 DSH 自己的工具和权限控制。
+
+### 任务详情与人工介入
+
+- 点击卡片任意非按钮区域（键盘也可通过标题按钮打开），进入独立宽幅详情；快捷执行、打开会话、拖动仍保留自身功能，不误开详情。点击「编辑任务」才进入原有表单。
+- 详情展示卡片状态、所属项目、模型及实际执行配置、版本、任务描述、独立执行 Prompt、验收检查项、合法的四列状态转移与会话入口。已派发任务仍不能手动绕过真实执行核验。
+- 「人工等待」区同时显示真实 DSH 执行状态与用户介入标记。可填写需要操作的备注，并选择标为需人介入、解除需人介入、或恢复自动识别。人工标记与备注独立于真实运行：不能暂停、恢复、取消模型或伪造完成；即使手动解除，官方仍在等待用户时也会如实显示并提示打开会话处理。
+- 「评论/交接记录」支持持久化用户评论，显示实际任务历史（执行、验收、返工等）以及已完成执行的真实 DSH 最后可见答复。只保存有相同会话、请求 UUID、轮次和正常结束证据的官方助手文本，不读取隐藏推理或工具参数，不编造改动、验证成果，也不额外问模型。超过 12000 字符时清楚标注节选，可打开原会话查看完整回复。旧任务若仍能严格匹配官方日志，则在打开详情时按需读回；证据缺失时不推断交付。
+- 保存的用户备注/评论只用于看板，不附进实际发送的 Prompt。活跃执行也可增加备注评论，核心任务字段及真实状态仍受原有保护。不同执行的交接文本留在原卡中，可和返工历史对照。
+- 运行中的卡片可主动点击「取消执行」并确认。宿主仅调用官方 DSH 对唯一、已证明属于该卡当前的运行轮次的停止接口，或仅删除精确匹配的待处理队列消息。若无法确认归属、有混入的其他人工输入或会话已关闭，拒绝并提示到关联会话核对。取消请求获准本身不等于取消结束；实际官方取消/终止事件才更新为已取消，卡片留在进行中可显式重试。不会强删队列或干扰无关会话。
 
 ### 执行 Prompt
 
@@ -112,7 +121,7 @@ $env:PNPM_HOME = "$lab\pnpm-home"
 Remove-Item Env:\DEEPSEEK_API_KEY,Env:\OPENAI_API_KEY,Env:\ANTHROPIC_API_KEY -ErrorAction SilentlyContinue
 Set-Location "$lab\work"
 dsh --profile board-acceptance --from-default-profile web --help
-dsh plugin --profile board-acceptance add "D:\DSH-Plugins\Taskboard\dsh-taskboard-studio-1.0.4.tgz"
+dsh plugin --profile board-acceptance add "D:\DSH-Plugins\Taskboard\dsh-taskboard-studio-1.0.5.tgz"
 dsh --profile board-acceptance --host 127.0.0.1 --port 4317 --no-open
 ```
 

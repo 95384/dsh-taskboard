@@ -3,6 +3,7 @@
 // It records only the synthetic model, effort and exact synthetic user text
 // from this disposable test, then emits official DSH StreamChunk frames.
 import { appendFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 const { LlmAdapter } = await import(pathToFileURL(process.env.STUDIO_TEST_LLM_MODULE).href);
 export const name='studio-fixture-local-llm';
@@ -47,10 +48,16 @@ class LocalFixture extends LlmAdapter {
         yield {type:'finish',reason:{kind:'tool-calls'}};return;
       }
     }
-    const text='Local fixture completed the requested task. No external network was used.';
-    yield {type:'block-start',index:0,blockType:'text'};
-    yield {type:'text-delta',index:0,text};
-    yield {type:'block-end',index:0,block:{type:'text',text}};
+    const text='Local fixture delivered '+title+' / '+createHash('sha256').update(task?.text??'').digest('hex').slice(0,12)+'.';
+    // Ensure handoff extraction never copies hidden reasoning; result text is
+    // deliberately unique to the task's exact prompt, even on rework/retry.
+    const reasoningText='SYNTHETIC TEST REASONING MUST NOT APPEAR IN HANDOFF';
+    yield {type:'block-start',index:0,blockType:'reasoning'};
+    yield {type:'reasoning-delta',index:0,text:reasoningText};
+    yield {type:'block-end',index:0,block:{type:'reasoning',text:reasoningText}};
+    yield {type:'block-start',index:1,blockType:'text'};
+    yield {type:'text-delta',index:1,text};
+    yield {type:'block-end',index:1,block:{type:'text',text}};
     yield {type:'usage',usage:{inputTokens:1,outputTokens:1}};
     yield {type:'finish',reason:{kind:'stop'}};
   }

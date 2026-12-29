@@ -83,11 +83,76 @@ export function executionProof(events,execution){
   else if(finished){terminal='uncertain';error=publicError.interrupted;}
   return {accepted,turn,queued,active:turn!==null&&current===turn&&!finished,terminal,error,actual};
 }
+// Reconstruct the official queue and the exact owned turn from the live/cold
+// own-suffix log. Session cancel is not scoped by request ID, so we must prove
+// there is one currently open turn containing the card's own appended user
+// message and no unrelated claimed input. A claim can precede user/message;
+// inspecting only user/message would miss a batch waiting at pre-step.
+export function exclusiveTaskTurn(events,execution) {
+  const pending={'next-turn':[],'next-step':[]};
+  let queueKnown=true,current=null,finished=null;
+  const own=m=>m?.source?.kind==='user'&&msgRequest(m)===execution.id;
+  const valid=turn=>turn&&turn.turn===execution.turn&&turn.ownMessages===1&&
+    !turn.mixed&&!turn.ambiguous;
+  for(const event of events){
+    const d=event?.data??{};
+    if(event.type==='turn/start'){
+      current={turn:d.turn,ownMessages:0,mixed:false,ambiguous:!queueKnown,output:null};
+    }else if(event.type==='agent/inbox/spliced'){
+      const queue=pending[d.target],count=d.removedCount??0;
+      if(!queue||!Array.isArray(d.inserted)||!Number.isSafeInteger(d.start)||
+         !Number.isSafeInteger(count)||count<0||d.start<0||
+         d.start>queue.length||d.start+count>queue.length){
+        queueKnown=false;
+        if(current)current.ambiguous=true;
+        continue;
+      }
+      const removed=queue.splice(d.start,count,...d.inserted);
+      if(current&&d.outcome!=='canceled'&&removed.some(m=>!own(m)))current.mixed=true;
+    }else if(current&&event.type==='user/message'&&event.surfaceOp==='append'){
+      if(own(d))current.ownMessages++;
+      else if(['user','retry'].includes(d.source?.kind)||msgRequest(d)!==undefined)current.mixed=true;
+    }else if(current&&event.type==='assistant/message'&&d.turn===current.turn&&event.surfaceOp==='append'){
+      // Only the last genuine model-visible response of this exact turn. Never
+      // persist hidden reasoning, tool arguments, injected context, compaction
+      // replacements or interrupted partial streams as handoff text.
+      current.output=d.interrupted===true||d.message?.role!=='assistant'||!Array.isArray(d.message.content)?
+        null:d.message.content.filter(b=>b?.type==='text'&&typeof b.text==='string').map(b=>b.text).join('');
+    }else if(current&&event.type==='turn/end'&&d.turn===current.turn){
+      if(!finished&&valid(current)&&d.reason?.kind==='completed')finished=current;
+      current=null;
+    }
+  }
+  return {active:Boolean(valid(current)),finished};
+}
+function actualHandoff(events,execution,proof){
+  if(proof.terminal!=='finished'||proof.turn===null||!execution.actualModelSelection)return null;
+  const evidence=exclusiveTaskTurn(events,{...execution,turn:proof.turn}).finished;
+  const text=evidence?.output;
+  // Invalid provider-control characters cannot enter persisted annotations.
+  // Do not alter visible output or infer a completion claim merely from text.
+  if(typeof text!=='string'||!text.trim()||!text.isWellFormed()||/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(text))return null;
+  const truncated=text.length>12000;
+  let excerpt=truncated?text.slice(0,12000):text;
+  if(!excerpt.isWellFormed())excerpt=excerpt.slice(0,-1); // preserve Unicode boundary
+  return excerpt.trim()?{text:excerpt,truncated}:null;
+}
+function proofOf(events,execution){
+  const proof=executionProof(events,execution);
+  return {...proof,handoff:actualHandoff(events,execution,proof)};
+}
+function assertCancelRequest(input){
+  if(!input||typeof input!=='object'||Array.isArray(input)||
+     Object.keys(input).length!==1||!Object.hasOwn(input,'version')||
+     !Number.isSafeInteger(input.version)||input.version<1)
+    throw fail(400,'取消请求无效。');
+}
+
 export class BoardExecution {
   constructor(ctx,store){
     this.ctx=ctx;this.store=store;
     this.running=new Map();this.pauses=new Map();this.lifetime=new AbortController();
-    this.lastSync=new Map();this.inflightSync=new Map();
+    this.lastSync=new Map();this.inflightSync=new Map();this.cancelRequested=new Set();
   }
   close(){this.lifetime.abort();}
   key(w,id){return JSON.stringify([w,id]);}
@@ -106,14 +171,22 @@ export class BoardExecution {
     }
     if(proof.terminal){
       if(proof.terminal==='finished'&&c.execution.turn==null)return c;
-      return this.phase(c,proof.terminal,proof.error);
+      const updated=this.phase(c,proof.terminal,proof.error);
+      this.cancelRequested.delete(c.execution.id);
+      if(proof.terminal==='finished'&&proof.handoff&&updated.execution?.id===c.execution.id&&updated.execution.phase==='finished'){
+        try{return this.store.recordExecutionSummary(c.workspaceId,c.id,c.execution.id,proof.handoff.text,proof.handoff.truncated);}
+        catch{/* stale attempts/invalid text never affect proven execution state */}
+      }
+      return updated;
     }
     if(proof.active&&c.execution.phase!=='running'&&c.execution.phase!=='waiting')return this.phase(c,'running');
     return c;
   }
+  liveEvents(session){
+    return session.snapshotEvents().filter(e=>Number(e.seq)>=Number(session.inheritedEventCount??0));
+  }
   liveProof(c,session){
-    const events=session.snapshotEvents().filter(e=>Number(e.seq)>=Number(session.inheritedEventCount??0));
-    return executionProof(events,c.execution);
+    return proofOf(this.liveEvents(session),c.execution);
   }
   onSessionEvent(session,event){
     if(!['user/message','request/header','agent/inbox/spliced','turn/end'].includes(event?.type))return;
@@ -156,7 +229,7 @@ export class BoardExecution {
     if(live)return this.liveProof(c,live);
     // Cold log query is read-only; unlike resolveAgent, it does not wake a model.
     const cold=await this.ctx.sessionQuery.readSession(c.sessionId);
-    return executionProof(cold.events.filter(e=>Number(e.seq)>=Number(cold.inheritedEventCount??0)),c.execution);
+    return proofOf(cold.events.filter(e=>Number(e.seq)>=Number(cold.inheritedEventCount??0)),c.execution);
   }
   async syncCard(c){
     const key=this.key(c.workspaceId,c.id);
@@ -186,6 +259,73 @@ export class BoardExecution {
     const rows=this.store.listAll().filter(c=>(!workspaceId||c.workspaceId===workspaceId)&&PENDING.has(c.execution?.phase));
     // Keep the aggregate read bounded and avoid unbounded concurrent cold log reads.
     for(let i=0;i<rows.length;i+=4)await Promise.all(rows.slice(i,i+4).map(c=>this.syncCard(c)));
+  }
+  async detail(workspaceId,id){
+    const fresh=()=>({...this.card(workspaceId,id),workspaceId});
+    const before=fresh(),exec=before.execution;
+    // Legacy finished cards may not have saved a handoff. Read only this
+    // explicitly opened, still-authorized session; never activate it.
+    if(exec?.phase==='finished'&&exec.turn!=null&&before.sessionId&&
+       !before.handoffs?.some(item=>item.attemptId===exec.id)&&
+       sessionInWorkspace(this.ctx,workspaceId,before.sessionId)){
+      try{
+        const proof=await this.proofFor(before);
+        const now=fresh();
+        if(now.execution?.id===exec.id&&now.execution.phase==='finished'&&
+           proof.terminal==='finished'&&proof.turn===exec.turn&&proof.handoff&&
+           sessionInWorkspace(this.ctx,workspaceId,now.sessionId)){
+          this.store.recordExecutionSummary(workspaceId,id,exec.id,proof.handoff.text,proof.handoff.truncated);
+        }
+      }catch{/* no safe source or stale attempt: leave the official session as the source */}
+    }
+    return fresh();
+  }
+  async cancel(workspaceId,id,input){
+    assertCancelRequest(input);
+    const key=this.key(workspaceId,id);
+    if(this.running.has(key))throw fail(409,'此任务正在登记或核验，请稍候再取消。');
+    this.running.set(key,true);
+    const fresh=()=>({...this.card(workspaceId,id),workspaceId});
+    try{
+      const c=fresh(),exec=c.execution;
+      if(c.version!==input.version)throw fail(409,'任务已更新，请刷新后再试。');
+      if(!exec||!PENDING.has(exec.phase)||!exec.submittedAt||!c.sessionId||exec.sessionId!==c.sessionId||
+         !sessionInWorkspace(this.ctx,workspaceId,c.sessionId))
+        throw fail(409,'当前没有可安全取消的已提交任务执行。');
+      if(this.cancelRequested.has(exec.id))return c;
+      const agent=this.ctx.agents.get(c.sessionId),session=this.ctx.sessions.get(c.sessionId);
+      // Never resolve a cold agent to cancel: that can wake a different pending
+      // request. Before native cancellation, all checks are synchronous, and
+      // no other turn can begin in the interval between check and call.
+      if(!agent||!session)throw fail(409,'关联会话未处于实时状态，请打开 DSH 会话核对。');
+      const events=this.liveEvents(session),proof=proofOf(events,exec);
+      if(proof.terminal){
+        this.applyProof(c,proof);
+        throw fail(409,'该次执行已结束，未取消其他会话工作。');
+      }
+      const ownQueued=queueOf(agent).filter(m=>m?.source?.kind==='user'&&msgRequest(m)===exec.id);
+      let ack;
+      try{
+        if(!proof.active&&proof.queued&&ownQueued.length===1&&typeof ownQueued[0].id==='string'){
+          // Stable exact pending message ID is revalidated by official API.
+          // If it has since been claimed, fail instead of cancelling a turn.
+          ack=await this.ctx.sessionController.updateQueue({sessionId:c.sessionId,itemId:ownQueued[0].id,action:{kind:'remove'}});
+        }else if(proof.active&&proof.turn===exec.turn&&ownQueued.length===0&&agent.status==='running'&&
+                 exclusiveTaskTurn(events,exec).active){
+          ack=this.ctx.sessionController.cancel({sessionId:c.sessionId});
+        }else throw fail(409,'无法证明当前执行只属于这张任务卡。为避免误停其他消息，请打开 DSH 会话操作。');
+      }catch(e){
+        if(e?.status===409)throw e;
+        throw fail(409,'DSH 未确认取消请求；请刷新状态或在关联会话核对。');
+      }
+      if(ack?.accepted!==true)throw fail(409,'DSH 未确认取消请求。');
+      const after=fresh();
+      // An official aborted turn or exact inbox-discard event alone changes
+      // the phase to canceled. Admission acknowledgement is NOT completion.
+      if(after.execution?.id===exec.id&&PENDING.has(after.execution.phase))
+        this.cancelRequested.add(exec.id);
+      return after;
+    }finally{this.running.delete(key);}
   }
   async selectAndVerify(agent,execution){
     if(agent.status!=='idle'||queueOf(agent).length)throw expectedError('关联会话已有运行或待处理消息，请打开会话确认队列清空后再启动，避免重复派发。');

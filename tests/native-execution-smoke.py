@@ -2,9 +2,9 @@
 No real provider/model calls; the one-off test profile disables built-in network
 adapters and enables only a local test adapter. Install real DSH 0.4.0-rc.1,
 playwright/Chromium; set DSH_TEST_CLI and CHROMIUM_PATH, then run:
-  python tests/native-execution-smoke.py /path/to/dsh-taskboard-studio-1.0.4.tgz
+  python tests/native-execution-smoke.py /path/to/dsh-taskboard-studio-1.0.5.tgz
 """
-import os, sys, re, socket, time, json, signal, subprocess, tempfile, uuid, shutil
+import os, sys, re, socket, time, json, signal, subprocess, tempfile, uuid, shutil, hashlib
 from pathlib import Path
 from contextlib import contextmanager
 from importlib.util import spec_from_file_location,module_from_spec
@@ -71,9 +71,10 @@ def verify_message(attestations,record,call,expected):
     assert call['userText']==expected and call['textBlocks']==[expected] and call['blockCount']==1,(call,expected)
     assert call['sessionId']==record['sessionId']
     if call['rpcId'] is not None: assert call['rpcId']==record['execution']['id']
-    attestations[record['execution']['id']]={'sessionId':record['sessionId'],'text':expected}
+    attestations[record['execution']['id']]={'sessionId':record['sessionId'],'text':expected,'summary':expected_summary(record['title'],expected) if record['execution']['phase']=='finished' else None}
 
 def create(board,page,title,model,effort='fixture-deep',session=None,description=DEFAULT_DESC,prompt='',checklist=False):
+    close_detail(board)
     board.locator('#new').click()
     board.locator('#title').fill(title)
     board.locator('#description').fill(description)
@@ -94,10 +95,58 @@ def create(board,page,title,model,effort='fixture-deep',session=None,description
     assert record['description']==description and record.get('executionPrompt','')==prompt
     return record
 
+def expected_summary(title,prompt):
+    return 'Local fixture delivered '+title+' / '+hashlib.sha256(prompt.encode()).hexdigest()[:12]+'.'
+
+def close_detail(board):
+    if board.locator('#detail').is_visible():board.locator('#detail-close').click()
+
+def detail(board,title,body_click=False):
+    close_detail(board)
+    if body_click:
+        tile=board.locator('article.card').filter(has=board.get_by_role('button',name=title,exact=True))
+        tile.locator('.card-desc').click()
+    else:board.get_by_role('button',name=title,exact=True).click()
+    expect(board.locator('#detail')).to_be_visible()
+    expect(board.locator('#detail-title')).to_have_text(title)
+    expect(board.locator('#editor')).not_to_be_visible()
+    return board.locator('#detail')
+
+def edit(board,title):
+    detail(board,title)
+    board.locator('#detail-edit').click()
+    expect(board.locator('#editor')).to_be_visible()
+
 def start(board,title):
-    board.get_by_role('button',name=title,exact=True).click()
-    expect(board.locator('#compose')).to_be_visible()
-    board.locator('#compose').click()
+    detail(board,title)
+    expect(board.locator('#detail-execute')).to_be_visible()
+    board.locator('#detail-execute').click()
+    close_detail(board)
+
+def card_of(page,title):
+    return next(c for c in state(page)['cards'] if c['title']==title)
+
+def await_field(page,title,predicate,timeout=15000):
+    until=time.monotonic()+timeout/1000
+    while time.monotonic()<until:
+        c=card_of(page,title)
+        if predicate(c):return c
+        page.wait_for_timeout(150)
+    raise AssertionError(f'Expected field update for {title}: {card_of(page,title)}')
+
+def assert_handoff(board,page,record,expected):
+    title=record['title'];attempt=record['execution']['id']
+    detail(board,title)
+    want=expected_summary(title,expected)
+    c=await_field(page,title,lambda c:any(x.get('attemptId')==attempt for x in c.get('handoffs',[])))
+    actual=next(x for x in c['handoffs'] if x['attemptId']==attempt)
+    assert actual['text']==want,(actual,want)
+    assert actual['sessionId']==record['sessionId'] and actual['turn']==record['execution']['turn']
+    expect(board.locator('#detail-output')).to_contain_text(want,timeout=15000)
+    assert 'SYNTHETIC TEST REASONING' not in board.locator('#detail-output').inner_text()
+    close_detail(board)
+    return c
+
 
 def acceptance(browser,origin,login,log):
     context=util.context_for(browser,origin)
@@ -118,6 +167,25 @@ def acceptance(browser,origin,login,log):
         before=read_calls(log)
         card=create(board,page,first,'fixture-success',checklist=True)
         assert read_calls(log)==before,'Creating a task issued a model request'
+        # Click the description area (not title/actions) to open card body detail.
+        detail(board,first,body_click=True)
+        expect(board.locator('#detail-description')).to_contain_text('Second line of task description.')
+        comment='Owner fixture comment.\nMust never be injected into model input.'
+        board.locator('#detail-comment').fill(comment)
+        board.locator('#comment-add').click()
+        card=await_field(page,first,lambda c:any(x['text']==comment for x in c['comments']))
+        expect(board.locator('#detail-comments')).to_contain_text('Owner fixture comment.')
+        board.locator('#intervention-note').fill('Human fixture note, not model input.')
+        board.locator('#intervention-required').click()
+        card=await_field(page,first,lambda c:c['intervention']['mode']=='required')
+        assert card['status']=='todo' and card.get('execution') is None
+        board.locator('#intervention-clear').click()
+        card=await_field(page,first,lambda c:c['intervention']['mode']=='clear')
+        board.locator('#intervention-auto').click()
+        card=await_field(page,first,lambda c:c['intervention']['mode']=='auto')
+        assert card['status']=='todo' and card.get('execution') is None and read_calls(log)==before
+        close_detail(board)
+        print('PASS: card body opens read-only detail, comment and manual intervention controls persist independently, no dispatch.',flush=True)
         # Artificial same-origin parent source is not the iframe and is ignored.
         page.evaluate("(msg)=>window.postMessage(msg,location.origin)",{'type':'board-execute','workspaceId':card['workspaceId'],'cardId':card['id'],'version':card['version']})
         page.wait_for_timeout(250)
@@ -129,6 +197,9 @@ def acceptance(browser,origin,login,log):
         assert len(calls)==1,calls
         assert calls[0]['provider']==provider and calls[0]['model']=='fixture-success' and calls[0]['effort']=='fixture-deep'
         verify_message(attestations,done,calls[0],exact_prompt(first,DEFAULT_DESC))
+        done=assert_handoff(board,page,done,exact_prompt(first,DEFAULT_DESC))
+        terminal_cancel=page.evaluate('async arg=>await fetch("/studio-taskboard-api/cards/"+arg.id+"/cancel?workspace="+encodeURIComponent(arg.ws),{method:"POST",headers:{"Content-Type":"application/json","X-Board-Request":"local"},body:JSON.stringify({version:arg.version})}).then(r=>r.status)',{'id':done['id'],'ws':done['workspaceId'],'version':done['version']})
+        assert terminal_cancel==409,terminal_cancel
         expect(panel).to_be_visible() # explicit execute does not change native panel
         print('PASS: native catalog, actual selected reasoning, no call on create, exactly one ordinary local-adapter request and finished→review.',flush=True)
         # Repeating the stale start cannot enqueue another request.
@@ -150,38 +221,46 @@ def acceptance(browser,origin,login,log):
         dragcalls=calls_for(log,dragtitle)
         assert len(dragcalls)==1 and dragcalls[0]['effort']=='fixture-quick'
         verify_message(attestations,dragged_done,dragcalls[0],exact_prompt(dragtitle,'',dragprompt))
+        dragged_done=assert_handoff(board,page,dragged_done,exact_prompt(dragtitle,'',dragprompt))
         print('PASS: actual drag dispatches once, explicitly linked existing session reused, exact changed reasoning used.',flush=True)
         # Detail status change uses the same dispatch pathway.
         detailtitle='Fixture detail '+uuid.uuid4().hex[:5]
         board.locator('#refresh').click()
         detailed=create(board,page,detailtitle,'fixture-success',description=' \n ',prompt='  ')
-        board.get_by_role('button',name=detailtitle,exact=True).click()
+        edit(board,detailtitle)
         board.locator('#status').select_option('doing')
         board.locator('#save').click()
+        expect(board.locator('#editor')).not_to_be_visible()
+        close_detail(board)
         detaildone=await_card(page,detailtitle,'finished')
         detailcalls=calls_for(log,detailtitle)
         assert detaildone['status']=='review' and len(detailcalls)==1
         verify_message(attestations,detaildone,detailcalls[0],detailtitle)
+        detaildone=assert_handoff(board,page,detaildone,detailtitle)
         print('PASS: detail status change todo→doing dispatches once.',flush=True)
         # Complete one card only through the human review confirmation.
         board.locator('#refresh').click()
-        board.get_by_role('button',name=first,exact=True).click()
+        edit(board,first)
         board.locator('#status').select_option('done')
         board.locator('#save').click()
         board.locator('#confirm-yes').click()
+        expect(board.locator('#editor')).not_to_be_visible()
+        close_detail(board)
         board.get_by_role('button',name=first,exact=True).wait_for()
         page.wait_for_timeout(180)
         accepted=next(c for c in state(page)['cards'] if c['title']==first)
         assert accepted['status']=='done' and accepted['execution']['id']==done['execution']['id']
         assert len(calls_for(log,first))==1
         # Reject a second result back to doing: no model until explicit rework.
-        board.get_by_role('button',name=detailtitle,exact=True).click()
+        edit(board,detailtitle)
         board.locator('#status').select_option('doing')
         reworkdesc='Updated detail description only.'
         reworkprompt='Use this revised execution prompt.\nSecond instruction.'
         board.locator('#description').fill(reworkdesc)
         board.locator('#execution-prompt').fill(reworkprompt)
         board.locator('#save').click()
+        expect(board.locator('#editor')).not_to_be_visible()
+        close_detail(board)
         expect(board.get_by_role('button',name=detailtitle,exact=True)).to_be_visible()
         reopened=next(c for c in state(page)['cards'] if c['title']==detailtitle)
         assert reopened['status']=='doing' and reopened['execution']['id']==detaildone['execution']['id']
@@ -196,6 +275,10 @@ def acceptance(browser,origin,login,log):
         assert reworked['sessionId']==detaildone['sessionId']
         assert len(calls_for(log,detailtitle))==2
         verify_message(attestations,reworked,calls_for(log,detailtitle)[-1],exact_prompt(detailtitle,reworkdesc,reworkprompt))
+        reworked=assert_handoff(board,page,reworked,exact_prompt(detailtitle,reworkdesc,reworkprompt))
+        assert [h['attemptId'] for h in reworked['handoffs']]==[detaildone['execution']['id'],reworked['execution']['id']]
+        assert [h['text'] for h in reworked['handoffs']]==[expected_summary(detailtitle,detailtitle),expected_summary(detailtitle,exact_prompt(detailtitle,reworkdesc,reworkprompt))]
+        print('PASS: handoff text proven from exact official assistant turn; prior handoff retained across rework.',flush=True)
         print('PASS: human confirmation moves only approved card to done; rejection alone does not execute; explicit rework creates new attempt in same session.',flush=True)
         failed='Fixture failure '+uuid.uuid4().hex[:5]
         board.locator('#refresh').click()
@@ -212,7 +295,7 @@ def acceptance(browser,origin,login,log):
         # durable attempt, retain the same linked session, and never replay
         # merely because the old card appeared in a refresh.
         board.locator('#refresh').click()
-        board.get_by_role('button',name=failed,exact=True).click()
+        edit(board,failed)
         board.locator('#model').select_option(json.dumps([provider,'fixture-success'],separators=(',',':')))
         board.locator('#reasoning').select_option('fixture-quick')
         retrydesc='Edited failure description.'
@@ -220,6 +303,8 @@ def acceptance(browser,origin,login,log):
         board.locator('#description').fill(retrydesc)
         board.locator('#execution-prompt').fill(retryprompt)
         board.locator('#save').click()
+        expect(board.locator('#editor')).not_to_be_visible()
+        close_detail(board)
         expect(board.get_by_role('button',name=failed,exact=True)).to_be_visible()
         assert len(calls_for(log,failed))==1
         start(board,failed)
@@ -228,6 +313,7 @@ def acceptance(browser,origin,login,log):
         assert retried['sessionId']==unsuccessful['sessionId'] and retried['execution']['id']!=unsuccessful['execution']['id']
         assert len(retrycalls)==2 and retrycalls[-1]['model']=='fixture-success' and retrycalls[-1]['effort']=='fixture-quick'
         verify_message(attestations,retried,retrycalls[-1],exact_prompt(failed,retrydesc,retryprompt))
+        retried=assert_handoff(board,page,retried,exact_prompt(failed,retrydesc,retryprompt))
         print('PASS: explicit retry is a new attempt in same linked session and uses newly selected exact model.',flush=True)
         waiting='Fixture waits '+uuid.uuid4().hex[:5]
         board.locator('#refresh').click()
@@ -238,8 +324,25 @@ def acceptance(browser,origin,login,log):
         waitcalls=calls_for(log,waiting)
         assert len(waitcalls)==1 and waitcalls[0]['effort']=='fixture-deep'
         verify_message(attestations,pending,waitcalls[0],exact_prompt(waiting,DEFAULT_DESC))
-        print('PASS: official ask-user waiting state; task not automatically accepted.',flush=True)
-        return {c['id']:(c['status'],c.get('sessionId'),(c.get('execution') or {}).get('id')) for c in state(page)['cards'] if c['status'] in ('done','review')},attestations
+        detail(board,waiting)
+        expect(board.locator('#detail-phase')).to_contain_text('等待',timeout=15000)
+        board.locator('#intervention-note').fill('Manual annotation while authentic user question is pending.')
+        board.locator('#intervention-required').click()
+        pending=await_field(page,waiting,lambda c:c['intervention']['mode']=='required')
+        assert pending['execution']['phase']=='waiting'
+        board.locator('#intervention-clear').click()
+        pending=await_field(page,waiting,lambda c:c['intervention']['mode']=='clear')
+        assert pending['execution']['phase']=='waiting' and pending['status']=='doing'
+        expect(board.locator('#detail-phase')).to_contain_text('等待')
+        expect(board.locator('#detail-cancel-execution')).to_be_visible(timeout=10000)
+        board.locator('#detail-cancel-execution').click()
+        if board.locator('#confirm').is_visible():board.locator('#confirm-yes').click()
+        canceled=await_card(page,waiting,'canceled')
+        assert canceled['status']=='doing' and canceled['execution']['id']==pending['execution']['id']
+        assert not canceled.get('handoffs') and len(calls_for(log,waiting))==1
+        print('PASS: authentic ask-user waiting survives manual flag removal; actual own-turn cancellation ends as canceled/doing, not review.',flush=True)
+        close_detail(board)
+        return {c['id']:(c['status'],c.get('sessionId'),(c.get('execution') or {}).get('id'),c.get('handoffs',[]),c.get('intervention'),c.get('comments',[])) for c in state(page)['cards']},attestations
     except Exception:
         print('Frames:', [(f.name,util.scrub(f.url),f.locator('body').inner_text(timeout=1500)[:500]) for f in page.frames])
         print('Native execution diagnostics:',page.locator('body').inner_text()[:1200],faults[-8:])
@@ -257,7 +360,7 @@ def verify_official_user_messages(base,attestations):
         version=int(match.group(1) or 0)
         if path.parent not in groups or version>groups[path.parent][0]:
             groups[path.parent]=(version,path)
-    received={}
+    received={}; assistant={}; cancel_proof=set()
     for _,path in groups.values():
         if path.suffix=='.zstd':
             import zstandard
@@ -266,17 +369,32 @@ def verify_official_user_messages(base,attestations):
         else:raw=path.read_bytes()
         rows=[json.loads(line) for line in raw.splitlines() if line.strip()]
         session=rows[0]['id']
+        open_turn=None; task_request=None
         for row in rows[1:]:
-            if row.get('type')!='user/message':continue
-            msg=row.get('data',{})
+            kind=row.get('type');data=row.get('data',{})
+            if kind=='turn/start':
+                open_turn=data.get('turn');task_request=None
+            elif kind=='assistant/message' and task_request and data.get('turn')==open_turn and row.get('surfaceOp')=='append' and not data.get('interrupted'):
+                parts=[p.get('text') for p in data.get('message',{}).get('content',[]) if p.get('type')=='text']
+                if parts:assistant[task_request]=''.join(parts)
+            elif kind=='turn/end' and data.get('turn')==open_turn:
+                if task_request and data.get('reason',{}).get('kind')=='aborted' and data.get('reason',{}).get('reason',{}).get('kind')=='user':cancel_proof.add(task_request)
+                open_turn=None;task_request=None
+            if kind!='user/message':continue
+            msg=data
             request_id=msg.get('source',{}).get('rpcId')
             if request_id not in attestations:continue
+            task_request=request_id
             expected=attestations[request_id]
             assert session==expected['sessionId']
             assert msg.get('content')==[{'type':'text','text':expected['text']}],(msg.get('content'),expected)
             received[request_id]=received.get(request_id,0)+1
     assert set(received)==set(attestations),(set(attestations)-set(received),received)
     assert all(n==1 for n in received.values()),received
+    for request_id,row in attestations.items():
+        if row.get('summary') is not None:assert assistant.get(request_id)==row['summary'],(request_id,assistant.get(request_id),row)
+    assert any(row['text'].startswith('Fixture waits ') and request_id in cancel_proof for request_id,row in attestations.items()),'Actual official turn/end user cancellation missing'
+    print('PASS: official durable assistant text exactly matches each completed handoff; canceled wait has official user-aborted turn evidence.',flush=True)
     print(f'PASS: {len(received)} official DSH durable user messages match exact title/description/custom Prompt, one per execution UUID, no labels, checklist, card IDs or invented rework instructions.',flush=True)
 
 def run(tgz):
@@ -312,7 +430,7 @@ def run(tgz):
                         board=page.frame_locator('iframe[title="任务看板内容"]')
                         expect(board.locator('#new')).to_be_enabled()
                         for c in state(page)['cards']:
-                            if c['id'] in expected:assert expected[c['id']]==(c['status'],c.get('sessionId'),(c.get('execution') or {}).get('id'))
+                            if c['id'] in expected:assert expected[c['id']]==(c['status'],c.get('sessionId'),(c.get('execution') or {}).get('id'),c.get('handoffs',[]),c.get('intervention'),c.get('comments',[]))
                         assert set(expected).issubset({c['id'] for c in state(page)['cards']})
                         page.wait_for_timeout(1500)
                         assert read_calls(log)==observed_before,'Restart/poll invoked a model again'
@@ -321,4 +439,4 @@ def run(tgz):
                 verify_official_user_messages(base,attestations)
             finally:browser.close()
 
-if __name__=='__main__':run(Path(sys.argv[1] if len(sys.argv)>1 else ROOT/'dsh-taskboard-studio-1.0.4.tgz').resolve())
+if __name__=='__main__':run(Path(sys.argv[1] if len(sys.argv)>1 else ROOT/'dsh-taskboard-studio-1.0.5.tgz').resolve())

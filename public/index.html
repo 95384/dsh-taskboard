@@ -38,6 +38,74 @@
     <footer class="foot"><span class="status-text" id="sync-indicator"></span></footer>
   </main>
   <div id="announce" class="sr-only" role="status" aria-live="polite"></div>
+  <dialog id="detail" aria-labelledby="detail-title">
+    <header class="detail-head">
+      <div class="detail-heading">
+        <p class="eyebrow">任务详情 / CARD</p><h2 id="detail-title"></h2>
+        <div id="detail-meta" class="detail-meta"></div>
+      </div>
+      <div class="detail-actions">
+        <button id="detail-execute" class="primary small" type="button" hidden></button>
+        <button id="detail-open-session" class="secondary small" type="button" hidden><svg class="icon" aria-hidden="true"><use href="#i-open"/></svg>打开会话</button>
+        <button id="detail-edit" class="secondary small" type="button">编辑任务</button>
+        <button id="detail-close" class="icon-btn" type="button" title="关闭详情" aria-label="关闭任务详情"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+      </div>
+    </header>
+    <div class="detail-body">
+      <div id="detail-error" class="notice" role="alert" hidden></div>
+      <p id="detail-action-status" class="detail-secondary" role="status" hidden></p>
+      <p id="detail-missing" class="notice" hidden>该任务已删除或暂时不可用。</p>
+      <div id="detail-sections">
+        <section class="detail-section intervention-panel" aria-labelledby="manual-title">
+          <div class="manual-state">
+            <p class="detail-kicker">01 / 人工等待</p><h3 id="manual-title">人工介入</h3>
+            <div id="manual-badges" class="manual-badges"></div>
+            <p id="manual-truth" class="detail-secondary"></p><p id="manual-saved" class="manual-saved"></p>
+          </div>
+          <div class="manual-form">
+            <label class="field" for="intervention-note">人工介入备注（可选）</label>
+            <textarea id="intervention-note" rows="2" maxlength="2000" placeholder="需要人工确认、补充或处理的事项" aria-describedby="intervention-help"></textarea>
+            <div class="inline-actions">
+              <button type="button" id="intervention-required" class="secondary small">标为需人介入</button>
+              <button type="button" id="intervention-clear" class="secondary small">解除需人介入</button>
+              <button type="button" id="intervention-auto" class="plain">恢复自动识别</button>
+            </div>
+            <p class="empty-hint" id="intervention-help">人工标记仅作记录，不改变真实执行状态，也不会代替会话中的人工处理。</p>
+          </div>
+        </section>
+        <section class="detail-section" aria-labelledby="content-title">
+          <div class="detail-section-head"><div><p class="detail-kicker">02 / 任务内容</p><h3 id="content-title">描述与执行 Prompt</h3></div></div>
+          <div class="detail-pair">
+            <div class="read-panel"><h4>描述</h4><div id="detail-description" class="read-content"></div></div>
+            <div class="read-panel"><h4>执行 Prompt</h4><div id="detail-prompt" class="read-content"></div></div>
+          </div>
+          <div id="detail-check-wrap" class="detail-check-wrap" hidden><h4>验收清单</h4><ul id="detail-checklist"></ul></div>
+        </section>
+        <section class="detail-section" aria-labelledby="status-title">
+          <div class="detail-section-head"><div><p class="detail-kicker">03 / 状态</p><h3 id="status-title">任务流转</h3></div><span id="detail-phase" class="execution-badge" hidden></span></div>
+          <div id="detail-stages" class="stage-track"></div>
+          <div id="detail-transition-actions" class="inline-actions"></div>
+          <p id="detail-state-evidence" class="detail-secondary"></p>
+          <p id="detail-execution-error" class="execution-error" hidden></p>
+          <button type="button" id="detail-cancel-execution" class="secondary small danger" hidden>取消执行</button>
+        </section>
+        <section class="detail-section" aria-labelledby="records-title">
+          <div class="detail-section-head"><div><p class="detail-kicker">04 / 协作记录</p><h3 id="records-title">评论与交接记录</h3></div></div>
+          <div class="detail-pair">
+            <div class="read-panel">
+              <h4>评论</h4>
+              <form id="detail-comment-form">
+                <label class="sr-only" for="detail-comment">新增评论</label><textarea id="detail-comment" rows="2" maxlength="4000" placeholder="添加评论或人工交接说明"></textarea>
+                <div class="inline-actions"><button type="submit" id="comment-add" class="secondary small">添加评论</button></div>
+              </form>
+              <ol id="detail-comments" class="record-list"></ol>
+            </div>
+            <div class="read-panel"><h4>交接 / 执行证据</h4><div id="detail-output"></div><ol id="detail-history" class="record-list"></ol></div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </dialog>
   <dialog id="editor" aria-labelledby="editor-heading">
     <form id="card-form">
       <header class="dialog-head"><div><p class="eyebrow">任务 / CARD</p><h2 id="editor-heading">新建任务</h2></div><button type="button" class="icon-btn" id="close-editor" aria-label="关闭详情"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></header>
