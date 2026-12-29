@@ -1,55 +1,65 @@
-# v1.0.1 修订与验证
+# v1.0.2 DSH Desktop 写入兼容修复：验证结果
 
-修订目的：
-1. 参考 cloader/dsh-taskboard 的官方面板注册行为，使用 DSH 的 `sidebar.panellist` + `main` 键控槽位，原生主工作区显示，不使用原先看板独立弹层。不复制参考实现。
-2. 默认全部工作区的四列总览；新卡确定归属，已有卡归属不可修改。所有涉及项目的创建、更新、删除、会话绑定仍以实际数据库工作区为准。未知/已移除项目的历史卡片保留在只读总览。
-3. 保持 v1.0.0 的数据库 schema、原包名和 profile 数据路径。
+## 确定原因
 
-## 本次环境
+用户在 Windows DSH Desktop v1.0.1 的全项目看板中新建任务，出现「写入仅允许来自本实例的页面」。Dsh Desktop 的正式界面使用应用专属协议，Electron 壳转发本机 HTTP 请求前审核来源并移除 Origin、Sec-Fetch-Site 等头，然后附上专属 Desktop 凭据。v1.0.1 把此处合法的 Origin 缺失误认为非法来源，因而拒绝写入；项目选择、标题、描述或 SQLite 均不是根因。
 
-Linux x64 云端测试机；Node.js 24.24.0，npm 11.21.3，pnpm 11.25.0；官方 DSH 0.4.0-rc.1；Chromium 158。独立新临时宿主 home、安全隔离的应用目录及两个测试工作区。未触及用户本机的 DSH 配置、项目或会话。
+v1.0.2 保留本机回环地址、已经认证的 owner、写入专用自定义请求标记、JSON 类型、严格 Web 同源和工作区范围。显式错误或不透明 Origin、跨站或非同源 Fetch Metadata 不允许。只有官方 desktop profile 且 Origin 确实缺失时，才提取一个格式合法、无重复的当前请求 Desktop 凭据，单独交给官方 ConnectionAuthentication 重新验证，要求返回 HTTP 已认证的同一 owner Peer。不会读取 DSH 宿主的凭据文件、复制或输出凭据，不进行公共 CORS 放行。
 
-## Node 回归（实际通过）
+数据库 schema 仍为 v1；任务、会话、全项目查看及原生主区页面代码保持不变。
 
-15/15 项：13 项持久化测试与 2 项宿主逻辑测试。包含旧 v1 数据库不重写 schema 的兼容验证、原卡与历史记录不变、跨项目全局列表读取及孤立项目保留、SQL 工作区归属优先、并发/乐观锁、严格数据和跨项目写入限制、owner/本机/同源请求限制、人工验收状态机和代理权限。涉及模型完成事件使用确定性模拟事件，未发起实际模型推理。
+## 本次实际验证
 
-## Chromium 前端独立回归：通过
+运行环境：Linux x64 独立云端工作目录，Node.js 24.24.0，官方 DSH 0.4.0-rc.1，Chromium 158。未连接用户真实 DSH 或 Windows 机器、未调用付费模型。
 
-模拟 API 进行真实 DOM 交互，9 次变更尝试；测试了两个项目加已失效项目的任务同时显示、忽略 URL 所在项目、必选新卡归属/单项目自动选中、切换新卡项目时清空不属于该项目的会话、按实际归属拖放/变更/验收、旧项目只读、冲突保护及移动端布局。此项为前端 fixture，不代替下述真实宿主验收。
+### 3/3 官方认证 + 真实本机 HTTP 集成
 
-## 真实 DSH 安装、升级、界面与卸载：全部通过（退出码 0）
+使用 npm 发布的官方 `@deepseek-ai/dsh-host-authentication-desktop@0.4.0-rc.1` 原样认证 provider、真实官方 Cordis ConnectionAuthentication 与 WebServer 本机 HTTP，独立模拟官方 Electron 壳的源 Origin 检查、移除标头和注入专属凭据。只使用临时随机测试凭据，不使用用户的 Cookie、设置或真实模型密钥。
 
-在临时官方 Web profile 上执行，不改用户现有 DSH。官方 CLI 安装原 v1.0.0 包，在真实页面新建并起草绑定两张任务卡。停止服务后，用官方 CLI **在同一 profile** 添加 v1.0.1 TGZ，核对已安装 bundle 版本，确认旧两张任务的 SQLite 正文逐字节未被更新。
+1. 原版 v1.0.1 在同一请求形态下确切复现 403 与用户看到的相同错误。
+2. v1.0.2 合法 Desktop GET、POST 新建、PATCH 编辑、DELETE 删除通过。同一实现拒绝缺写入标记、无/伪造/重复 Desktop 凭据、不同 owner Peer、恶意或 opaque/null Origin、跨站或同站非同源标记、普通 Web 登录加伪 Desktop Cookie、普通 Web 登录加有效但不同 Peer 的 Desktop Cookie。
+3. 普通 Web profile 即使携有形式合法/真实模拟验证的 Desktop 凭据，只要没有预期同源 Origin，仍应拒绝写入；已认证普通 Web 的精确同源请求正常。被拒绝的请求没有更改任务数据库。
 
-重新启动真实官方 DSH，用原生工作区添加功能建立第二个测试工作区：
-- 点击左侧原生「任务看板」，确认面板出现在 DSH 主工作区内，侧栏仍显示，无独立弹窗、模态对话框、浏览器新标签页。
-- 默认显示原有卡片和所有项目任务。分别选择项目 A 与 B 各建一张任务卡、编辑说明并起草为真实独立 DSH 会话。核对项目标识、会话 ID、进行中状态和两个项目各自的 scoped API 结果。
-- 返回当前会话时原生输入框草稿保留。在 B 中打开看板后点击 A 的任务，只进入 A 已关联会话。再次起草不重复建会话。
-- 完全关闭并重启宿主；重新打开看板，两个项目共四张历史及新任务都在，原有绑定不变；打开旧卡进入相同真实会话。
-- 官方 CLI 卸载 v1.0.1 后重启：原生入口、客户端模块图和看板 API 均消失，原官方 profile 的依赖与 bundle 集合恢复至测试安装前，看板 SQLite 仍保留四张卡（两张旧卡、两张新卡）。
-- 独立读取官方测试 DSH 会话 JSONL，全部原有普通会话及四张卡对应的实际会话都保留；卸载前后均为 `turn/start=0`、模型请求头数为 0。本次未配置实际模型密钥、未向模型发送消息。
+官方 Windows Electron 桌面产品本身没有在 Windows 实机运行。此验证使用真实官方认证模块、真实认证 HTTP Host，以及依据固定官方 Desktop 转发源码实现的独立转发模拟，不能称 Windows 实机测试。
 
-## 复现
+### 16/16 Node 自动化测试
 
-在源码目录（Node.js 24.24.0 或插件规定的版本）：
+全局工作区列表、旧版数据库、任务历史、版本并发、输入约束、工作区范围、验收与代理事件测试全通过；另有新版 Desktop 缺失 Origin 条件、再认证同一 Peer、错误标头、伪造凭据、非 owner 和错误内容类型专项回归。
+
+### 真实官方 DSH Web 浏览器升级验收：通过（退出码 0）
+
+- 独立官方 CLI 安装 v1.0.0 并创建两张任务及关联会话，使用实际同 profile 安装 v1.0.2 测试包；旧 SQLite 卡片数据不变。
+- 新版原生主区打开，不弹窗/新标签；两个项目的任务同时显示，各新建/编辑及起草关联真实独立会话，精确跨项目导航和返回当前草稿。
+- 真实官方 Web 负向安全测试：已认证请求缺写入标记或 Origin、opaque/null 或 foreign Origin、跨站 metadata、未认证访客均拒绝，原看板状态未变。
+- 完全重启保留全部卡片关联与会话，重复起草不新建会话；卸载重启后原生入口、模块和 API 移除，四张任务仍在，原官方会话和 bundle/依赖关系保留。
+- 官方测试会话日志验证实际模型请求头和 turn/start 为零。
+- Chromium 独立前端 fixture 再次通过：9 次变更尝试、两项目总览、清单、验收、冲突、拖放、归档项目只读。无真实模型调用。
+
+## 复验（仅开发测试，不是生产插件依赖）
+
+Node 24.22.3+，官方 DSH 固定 0.4.0-rc.1。把环境变量 `DSH_TEST_CLI` 设置为独立官方 npm 安装中 `@deepseek-ai/dsh/lib/bin.js` 的绝对路径（不是 Windows cmd 包装器）。
 
 ```shell
-node --test tests/store.test.mjs
+node --test tests/store.test.mjs tests/host-policy.test.mjs
 ```
 
-设置环境变量 `DSH_TEST_CLI` 指向相同官方版本的 JS CLI `lib/bin.js` 绝对路径（不是 Windows cmd 包装器），再执行：
+使用临时目录下载官方 Desktop 认证模块并仅解压测试需要的包（不安装进现用 DSH）：
 
 ```shell
-node --test tests/host-policy.test.mjs
+npm pack --pack-destination /tmp @deepseek-ai/dsh-host-authentication-desktop@0.4.0-rc.1
+mkdir -p /tmp/dsh-test-desktop
+tar -xzf /tmp/deepseek-ai-dsh-host-authentication-desktop-0.4.0-rc.1.tgz -C /tmp/dsh-test-desktop
+DSH_TEST_DESKTOP_AUTH=/tmp/dsh-test-desktop/package/lib/index.js node --test tests/desktop-forward.integration.test.mjs
 ```
 
-可选浏览器验收使用 Python Playwright + zstandard，测试机另行准备 Chromium。可以指定 `DSH_TEST_CHROMIUM`（前端单独 fixture）或者 `CHROMIUM_PATH`（真实 DSH 测试）为已有的浏览器可执行文件路径。在源码目录执行：
+上述 Desktop HTTP 测试默认从 `tests/fixtures/v1.0.1` 的本项目旧版源码复现原始错误，亦可使用 `DSH_TEST_OLD_HOST` 指定旧源码入口。
+
+可选浏览器测试需要另行准备 Python Playwright、zstandard、Chromium；不属于插件生产依赖。Linux 测试命令（按需为 Chromium 可执行路径设置 DSH_TEST_CHROMIUM / CHROMIUM_PATH）：
 
 ```shell
 python tests/frontend-ui-smoke.py
-python tests/native-browser-smoke.py /absolute/path/to/dsh-taskboard-studio-1.0.1.tgz tests/fixtures/v1.0.0-for-upgrade-test.tgz
+npm pack --ignore-scripts
+python tests/native-browser-smoke.py /absolute/path/to/dsh-taskboard-studio-1.0.2.tgz tests/fixtures/v1.0.0-for-upgrade-test.tgz 1.0.2
 ```
 
-第二项面向 Linux/macOS 的测试脚本实际使用官方 CLI 将旧安装包升级为新版本。源码中的旧版 tgz 仅为回归测试输入，不是需要用户安装的正式交付物。测试不需要真实密钥，不自动下载浏览器。
-
-Windows/Desktop 尚未实机验证；适配版本只保证已测试的 DSH 0.4.0-rc.1。正式使用前建议备份数据目录。
+升级测试的旧包只用于回归，不是正式安装件。这里未记录任何真实用户的 API key、Cookie、聊天或任务数据。Windows/Desktop UI 实机测试仍待使用者在正常界面确认。

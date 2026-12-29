@@ -90,3 +90,62 @@ test('host route policy: owner, local binding, exact origin, workspace membershi
   assert.equal((await invoke(cards+'/'+gone.id+'?workspace=gone','PATCH',{version:1,title:'Write orphan'})).status,404);
   assert.equal(store.list('wb')[0].sessionId,'sb');
 });
+
+test('Desktop forwarding: strict same-origin fallback requires reauthentication of official private credential to same owner Peer',async t=>{
+  const store=setup(t);
+  const owner={id:'desktop-owner-fixture',principal:{kind:'owner'},signal:new AbortController().signal};
+  const ordinaryOwner={id:'browser-owner-fixture',principal:{kind:'owner'},signal:new AbortController().signal};
+  const guest={id:'guest-fixture',principal:{kind:'guest'},signal:new AbortController().signal};
+  const fixtureCredential='A'.repeat(43), wrongCredential='B'.repeat(43);
+  const desktopCookie='dsh-desktop-session='+fixtureCredential;
+  const w={id:'wa',title:'A',getSessionHeaders:()=>[]};
+  const presented=[];
+  // The real desktop provider validates the random credential and selects one stable
+  // owner Peer. Isolated fixture substitutes deterministic dummy bytes only.
+  const ctx={profileContext:{name:'desktop'},webServer:{getOrigin:()=> 'http://127.0.0.1:4317'},
+    connection:{authentication:{authenticate(request){
+      presented.push(request.headers);
+      return request.headers.cookie===desktopCookie?{peer:owner}:{rejection:401};
+    }}},
+    logger:{warn(){}},workspaceRegistry:{list:()=>[w],get:id=>id===w.id?w:undefined,archivedSessionIds:[]}};
+  const run=boardHandler(ctx,store),root='/studio-taskboard-api/cards';
+  const forwarded={'host':'127.0.0.1:4317','content-type':'application/json','x-board-request':'local',cookie:desktopCookie};
+  // Desktop's real Electron forwarder has already removed Origin and Sec-Fetch-Site.
+  async function invoke(p,method,body,headers=forwarded,peer=owner){
+    const req={url:p+'?workspace=wa',method,headers,async *[Symbol.asyncIterator](){yield Buffer.from(JSON.stringify(body));}};
+    let ans;await run(req,{writeHead(status){ans={status};},end(data){ans.data=JSON.parse(data);}},peer);
+    return ans;
+  }
+  const create=async(headers,peer=owner)=>invoke(root,'POST',{title:'Should not create'},headers,peer);
+  // Regression: absent Origin is not a blanket exemption or a browser-login fallback.
+  let a=await create(forwarded);assert.equal(a.status,201);
+  assert.deepEqual(presented.at(-1),{cookie:desktopCookie});
+  const id=a.data.id;
+  assert.equal((await invoke(root+'/'+id,'PATCH',{version:1,title:'Updated desktop card'})).status,200);
+  assert.equal((await invoke(root+'/'+id,'DELETE',{version:2})).status,200);
+  assert.equal(store.listAll().length,0);
+  const candidates=[
+    {...forwarded,'x-board-request':undefined}, {...forwarded,'x-board-request':'forged'},
+    {...forwarded,origin:'https://foreign.invalid'}, {...forwarded,origin:'null'},
+    {...forwarded,origin:'dsh-app://app'}, // must be removed by the trusted forwarder, not whitelisted on HTTP.
+    {...forwarded,'sec-fetch-site':'cross-site'}, {...forwarded,'sec-fetch-site':'same-site'},
+    {...forwarded,'sec-fetch-site':'cross-site',origin:'http://127.0.0.1:4317'},
+    {...forwarded,cookie:undefined}, {...forwarded,cookie:'dsh-desktop-session='+wrongCredential},
+    {...forwarded,cookie:'dsh-auth-fixture=otherwise-valid-web-cookie; dsh-desktop-session='+wrongCredential},
+    {...forwarded,cookie:desktopCookie+'; '+desktopCookie}, {...forwarded,cookie:'dsh-desktop-session=not-canonical'},
+    {...forwarded,host:'foreign.invalid:4317'}, {...forwarded,host:'127.0.0.1:4318'},
+  ];
+  for(const [index,headers] of candidates.entries())assert.equal((await create(headers)).status,403,'must refuse fixture #'+index);
+  assert.equal((await create(forwarded,null)).status,403);
+  assert.equal((await create(forwarded,guest)).status,403);
+  assert.equal((await create(forwarded,ordinaryOwner)).status,403,'desktop credential may not confer a different admitted peer');
+  assert.equal((await invoke(root,'POST',{title:'Wrong content type'},{...forwarded,'content-type':'text/plain'})).status,415);
+  assert.equal(store.listAll().length,0);
+  ctx.profileContext.name='web';
+  assert.equal((await create(forwarded,owner)).status,403,'missing Origin still refused in Web, even with Desktop-shaped credential');
+  // Ordinary authenticated Web browser remains compatible with the same-origin path.
+  assert.equal((await create({...forwarded,cookie:undefined,origin:'http://127.0.0.1:4317','sec-fetch-site':'same-origin'},ordinaryOwner)).status,201);
+  assert.equal(store.listAll().length,1);
+  // Reauthentication never includes a second credential, host cookie or request origin.
+  assert.ok(presented.every(headers=>Object.keys(headers).length===1&&Object.hasOwn(headers,'cookie')));
+});

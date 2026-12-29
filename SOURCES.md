@@ -10,3 +10,9 @@
 - [Alma Board 设计说明 @ 848e56a](https://github.com/yetone/alma/blob/848e56a778db674511ba21becc330d961e0902a3/docs/board.md)：参考“任务卡 ↔ 会话”和正常结束后待人验收的工作流。未引入 Alma 包或实现，未移植自动派单器。
 
 看板数据模型、交互界面、集成代码与测试在本项目内独立实现。
+
+
+## v1.0.2 Desktop 兼容修复的官方依据
+- [Desktop HTTP 转发](https://github.com/deepseek-ai/deepseek-harness/blob/a27af8b2726eccfcbdbffc1c79b5100248bb81bc/apps/desktop/src/web-document.ts)：桌面页面通过受信任应用协议转发，Host 请求的 Origin、Sec-Fetch-Site 等头由官方壳处理。
+- [Desktop 启动器](https://github.com/deepseek-ai/deepseek-harness/blob/a27af8b2726eccfcbdbffc1c79b5100248bb81bc/apps/desktop-host/src/index.ts)：Desktop 使用专属 profile，并安装私有凭据验证。
+- [官方 Desktop 认证](https://github.com/deepseek-ai/deepseek-harness/blob/a27af8b2726eccfcbdbffc1c79b5100248bb81bc/packages/host/authentication-desktop/src/index.ts) 与 [ConnectionAuthentication](https://github.com/deepseek-ai/deepseek-harness/blob/a27af8b2726eccfcbdbffc1c79b5100248bb81bc/packages/client/connection/src/authentication.ts)：校验私有桌面凭据并返回已验证的 Peer。插件不读取宿主密钥、不修改 DSH 官方代码，仅在缺失 Origin 的桌面转发路径重新调用官方验证服务，必须返回同一已认证 owner Peer。

@@ -1,6 +1,6 @@
 """Official CLI installation, native Web UI and uninstall acceptance test (Linux/macOS).
 Install playwright, zstandard and Chromium, then set DSH_TEST_CLI and CHROMIUM_PATH if needed.
-Run python tests/native-browser-smoke.py /absolute/path/to/v1.0.1.tgz /absolute/path/to/v1.0.0.tgz.
+Run python tests/native-browser-smoke.py /absolute/path/to/v1.0.2.tgz /absolute/path/to/v1.0.0.tgz [expected-version].
 Uses a disposable DSH profile, workspace, OS home and browser; never submits a model turn.
 """
 import os
@@ -275,6 +275,25 @@ def upgrade_accept(browser,origin,login,old_records,seen,baseline,directory_b):
         ws_b=new_workspace(page,directory_b)
         assert ws_a!=ws_b
         snapshot=state_of(page)
+        # Recheck guards against the *new installed tarball*, not just the legacy fixture.
+        from urllib.parse import quote
+        endpoint=origin+'/studio-taskboard-api/cards?workspace='+quote(ws_b,safe='')
+        for name,headers in (
+            ('missing-header',{'Origin':origin,'Sec-Fetch-Site':'same-origin'}),
+            ('missing-origin',{'X-Board-Request':'local'}),
+            ('null-origin',{'X-Board-Request':'local','Origin':'null'}),
+            ('foreign-origin',{'X-Board-Request':'local','Origin':'https://unrelated.invalid'}),
+            ('cross-site',{'X-Board-Request':'local','Origin':origin,'Sec-Fetch-Site':'cross-site'}),
+        ):
+            reply=context.request.post(endpoint,data={'title':'Rejected smoke '+name},headers=headers)
+            assert reply.status==403, f'Upgraded plugin accepted {name} ({reply.status})'
+        guest=context_for(browser,origin)
+        try:
+            reply=guest.request.get(origin+'/studio-taskboard-api/state',max_redirects=0)
+            assert reply.status!=200,'Unauthenticated guest got board data after upgrade'
+        finally: guest.close()
+        assert state_of(page)['cards']==snapshot['cards'],'Rejected requests modified cards'
+        print('PASS: upgraded package still rejects missing/opaque/foreign origins, missing header, cross-site and guest.',flush=True)
         original_sessions={s['id'] for s in snapshot['sessions']}
         panel,board=open_new_panel(page)
         # Main column must include the old v1 cards without selecting any project.
@@ -410,7 +429,7 @@ def removed(browser,origin,login):
         context.close()
 
 
-def run(tgz, old_tgz):
+def run(tgz, old_tgz, expected_version="1.0.2"):
     cli=executable();assert old_tgz.is_file(), "Supply v1.0.0 .tgz for upgrade test";assert tgz.is_file(),'Pack the plugin tarball first.'
     with tempfile.TemporaryDirectory(prefix='dsh-taskboard-acceptance-') as tmp:
         base=Path(tmp);ws=base/'workspace';ws.mkdir();env=isolated_env(base)
@@ -435,7 +454,7 @@ def run(tgz, old_tgz):
                 # Official plugin upgrade into the very same profile and data store.
                 cli_cmd(cli,ws,env,'plugin','--profile',PROFILE,'add',str(tgz))
                 installed=manifest.parent/'node_modules'/PACKAGE/'package.json'
-                assert json.loads(installed.read_text())['version']=='1.0.1'
+                assert json.loads(installed.read_text())['version']==expected_version
                 assert read_card_rows(db)==old_records,'Upgrade changed v1 card bodies'
                 second_workspace=base/'workspace-b';second_workspace.mkdir()
                 with boot(cli,ws,env,base,port) as login: seen,baseline=upgrade_accept(browser,origin,login,old_records,seen,baseline,second_workspace)
@@ -458,6 +477,6 @@ def run(tgz, old_tgz):
 
 
 if __name__=='__main__':
-    new_tgz=Path(sys.argv[1] if len(sys.argv)>1 else ROOT/'dsh-taskboard-studio-1.0.1.tgz').resolve()
+    new_tgz=Path(sys.argv[1] if len(sys.argv)>1 else ROOT/'dsh-taskboard-studio-1.0.2.tgz').resolve()
     old_tgz=Path(sys.argv[2] if len(sys.argv)>2 else ROOT/'tests'/'fixtures'/'v1.0.0-for-upgrade-test.tgz').resolve()
-    run(new_tgz,old_tgz)
+    run(new_tgz,old_tgz,sys.argv[3] if len(sys.argv)>3 else '1.0.2')

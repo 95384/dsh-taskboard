@@ -1,12 +1,20 @@
-# DSH 任务看板插件 · v1.0.1
+# DSH 任务看板插件 · v1.0.2
 
 `dsh-taskboard-studio` 是一个标准 DeepSeek Harness bundle。保留 DSH 自带聊天、模型、工作区和设置；在已有界面的左侧栏新增中文任务看板，点击后使用 DSH 原生中间主工作区，不再弹出独立窗口、弹层或浏览器标签页。默认汇总显示全部工作区的任务。不需要再安装另一套 Harness。
 
-## Windows 安装（推荐图形界面）
+## 从 GitHub 安装与更新（推荐）
+
+本项目的 GitHub 源码已包含插件运行时 JavaScript，不需要另行构建或下载产物。兼容范围仍是 DSH **0.4.0-rc.1**。
+
+- 直接安装：DSH「插件管理 → 添加插件」中填写 `github:95384/dsh-taskboard#main`（也可以用发布者提供的精确提交 SHA 替换 `main`），安装并启用。已经安装旧版时，先在插件管理卸载同名旧插件，再添加新提交并重启。卸载不会删除看板数据和 DSH 会话。
+- 若想以后只拉取 Git 代码、不重复安装插件，可首次在 Windows 本地 `git clone https://github.com/95384/dsh-taskboard.git "D:\DSH-Plugins\dsh-taskboard"`，将该 checkout 的绝对路径作为 DSH 插件安装源进行链接。以后关闭 DSH，再执行 `git -C "D:\DSH-Plugins\dsh-taskboard" pull --ff-only`，重启 DSH 即加载新代码。这是官方支持的本地链接模式。
+- 官方 DSH 对未加入插件索引的任意 Git 源没有通用自动更新按钮；远程直接安装应显式选择新提交，或者使用上述本地链接。
+
+## Windows 安装（也可使用本地 TGZ）
 
 1. 检查 DSH「关于」或 CLI `dsh --version`。本版插件明确锁定 **DSH 0.4.0-rc.1**（CLI 要求 Node.js 24.22.3+ 的 24.x 或 >=26.13.1；桌面版自带运行时），其他版本请先适配，不要强行豁免版本检查。
-2. 先解压本次下载的 ZIP 至新目录，例如 `D:\DSH-Plugins\Taskboard`。其中 `dsh-taskboard-studio-1.0.1.tgz` 是真实安装包，**不必再解压 TGZ**，安装包要保留在固定位置。
-3. 打开 DSH 中「设置 → 插件管理」→ 添加插件，在输入框粘贴 **TGZ 文件的完整本机路径**（例如 `D:\DSH-Plugins\Taskboard\dsh-taskboard-studio-1.0.1.tgz`），执行安装并启用。若没有立即显示，完全退出并重新开启 DSH。安装操作需你主动发起。
+2. 先解压本次下载的 ZIP 至新目录，例如 `D:\DSH-Plugins\Taskboard`。其中 `dsh-taskboard-studio-1.0.2.tgz` 是真实安装包，**不必再解压 TGZ**，安装包要保留在固定位置。
+3. 打开 DSH 中「设置 → 插件管理」→ 添加插件，在输入框粘贴 **TGZ 文件的完整本机路径**（例如 `D:\DSH-Plugins\Taskboard\dsh-taskboard-studio-1.0.2.tgz`），执行安装并启用。若没有立即显示，完全退出并重新开启 DSH。安装操作需你主动发起。
 4. 展开 DSH 左侧栏，在原生全局导航列表中找「任务看板」（图标与其它 DSH 面板一样，可由 DSH 自己管理显示）。若 DSH 还没有工作区，先用 DSH 本身的功能添加/选择一个文件夹。
 
 本插件提供预构建 JavaScript，不要求 npm/pnpm 安装脚本授权，不包含 install/prepare、自动下载私有执行文件或联网业务。**DSH 插件代码在宿主权限下运行，不受 Agent 沙箱约束**，应只安装你信任的源码。这里不使用版本豁免或额外授权。
@@ -17,19 +25,19 @@
 
 ```powershell
 dsh --version
-dsh plugin --profile web add "D:\DSH-Plugins\Taskboard\dsh-taskboard-studio-1.0.1.tgz"
+dsh plugin --profile web add "D:\DSH-Plugins\Taskboard\dsh-taskboard-studio-1.0.2.tgz"
 dsh --profile web --dump-config
 dsh web
 ```
 
 CLI 插件管理需要当前环境有 pnpm（DSH 桌面程序的图形界面自带其使用的包管理器）。如果使用独立命名 profile，请把上述 `web` 换成你当前使用的 profile。Desktop 客户端使用本身的「插件管理」，不要用普通 npm CLI 操作保留的 `desktop` profile。
 
-## 从 v1.0.0 升级
+## 从 v1.0.0 / v1.0.1 升级
 
-包名仍是 `dsh-taskboard-studio`，继续使用用户原有 profile。新版本仍读取原先的 `board.sqlite`，数据库 schema 保持 v1，不用导出、导入或重建任务。
+包名仍是 `dsh-taskboard-studio`，继续使用用户原有 profile。新版本仍读取原先的 `board.sqlite`，数据库 schema 保持 v1，不用导出、导入或重建任务。v1.0.2 修复 v1.0.1 在官方 DSH Desktop 中新建/编辑任务时误报「写入仅允许来自本实例的页面」的问题；不改变看板界面、工作区归属或数据。
 
 - 推荐桌面用户先备份当前 profile 中的 `taskboard-studio-data` 文件夹（停止 DSH 后复制最稳妥）。在插件管理界面卸载旧版（这一步保留看板数据），然后添加新 TGZ 并启用。若已有本地安装升级入口，也可选择新 TGZ；不要强制忽略兼容性检查。
-- CLI 用户在同一个 profile 停止服务后，执行 `dsh plugin --profile web add "D:\DSH-Plugins\Taskboard\dsh-taskboard-studio-1.0.1.tgz"`，然后重启 `dsh web`。这会更新同名软件包而非安装另一个看板。不要执行 profile reset。
+- CLI 用户在同一个 profile 停止服务后，执行 `dsh plugin --profile web add "D:\DSH-Plugins\Taskboard\dsh-taskboard-studio-1.0.2.tgz"`，然后重启 `dsh web`。这会更新同名软件包而非安装另一个看板。不要执行 profile reset。
 - 需要回退时，卸载新版本并用原 v1.0.0 TGZ 安装回同一 profile；不要删除数据目录。全局界面变化不会修改旧数据结构。
 
 ## 功能
@@ -45,7 +53,7 @@ CLI 插件管理需要当前环境有 pnpm（DSH 桌面程序的图形界面自�
 
 插件只在当前 profile 的 `taskboard-studio-data/board.sqlite` 保存卡片数据。普通 Web 默认目录是 `%USERPROFILE%\.dsh\profiles\web\taskboard-studio-data\`，自定义 `DSH_HOME` 或桌面托管 profile 的实际路径以 DSH 的 profile 位置为准。同一 profile 的人类所有者可汇总查看各工作区卡片；写入、会话关联和代理工具仍由每张卡实际的工作区归属隔离，不能跨项目修改。不同 profile 仍独立存储。启动插件**不会创建工作区/聊天、复制密钥或改写模型设置**。
 
-本版面向一台电脑上的本机 DSH。看板接口复用 DSH 已认证所有者，限制本机回环地址（127.0.0.1、其他 127/8 或 ::1、localhost）和同源写入；不支持共享来宾或公网部署。插件不会主动访问其他平台。
+本版面向一台电脑上的本机 DSH。看板接口复用 DSH 已认证所有者，限制本机回环地址（127.0.0.1、其他 127/8 或 ::1、localhost）和同源写入。v1.0.2 仅对官方 Desktop 已检查来源、剥离 Origin 并携带专属认证凭据的转发请求做兼容，并再次通过官方认证注册表确认同一 owner；普通 Web 的 Origin 校验不放宽，恶意来源、伪造凭据和缺少写入标记仍拒绝。不支持共享来宾或公网部署。插件不会主动访问其他平台。
 
 - 暂停：插件管理界面关闭插件开关，然后根据 DSH 提示重启。数据不清除。
 - 卸载：插件管理 → 找到 `dsh-taskboard-studio` → 卸载并按需重启。CLI 用户可停止原 Web 服务后运行：
@@ -78,7 +86,7 @@ $env:PNPM_HOME = "$lab\pnpm-home"
 Remove-Item Env:\DEEPSEEK_API_KEY,Env:\OPENAI_API_KEY,Env:\ANTHROPIC_API_KEY -ErrorAction SilentlyContinue
 Set-Location "$lab\work"
 dsh --profile board-acceptance --from-default-profile web --help
-dsh plugin --profile board-acceptance add "D:\DSH-Plugins\Taskboard\dsh-taskboard-studio-1.0.1.tgz"
+dsh plugin --profile board-acceptance add "D:\DSH-Plugins\Taskboard\dsh-taskboard-studio-1.0.2.tgz"
 dsh --profile board-acceptance --host 127.0.0.1 --port 4317 --no-open
 ```
 

@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { BoardStore } from './store.mjs';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 export const name='dsh-taskboard-studio';
-export const inject=['profileContext','webServer','workspaceRegistry','tools','sessions','sessionProjections'];
+export const inject=['profileContext','webServer','connection','connection:authentication','workspaceRegistry','tools','sessions','sessionProjections'];
 const here=path.dirname(fileURLToPath(import.meta.url));
 const files=new Map([['/studio-taskboard','index.html'],['/studio-taskboard/','index.html'],['/studio-taskboard/index.html','index.html'],['/studio-taskboard/board.css','board.css'],['/studio-taskboard/board.js','board.js']]);
 const mime={html:'text/html; charset=utf-8',js:'text/javascript; charset=utf-8',css:'text/css; charset=utf-8'};
@@ -27,6 +27,42 @@ function localOrigin(ctx,req){
     if (!local(bound.hostname)||!local(dest.hostname)||dest.port!==bound.port||dest.username||dest.password||dest.pathname!=='/'||dest.search||dest.hash) return null;
     return dest.origin;
   } catch { return null; }
+}
+// DSH 0.4.0-rc.1 Desktop serves dsh-app://app and forwards it through its private
+// Electron main-process channel. The official forwarder checks the app Origin,
+// strips Origin/Sec-Fetch-Site, and attaches a per-launch credential unavailable
+// to browser JavaScript. Never treat a missing Origin or a cookie name alone as trust.
+function isDesktopForward(ctx,req,peer){
+  if(ctx.profileContext?.name!=='desktop'||!owned(peer))return false;
+  const raw=req.headers.cookie;
+  if(typeof raw!=='string')return false;
+  let value;
+  for(const part of raw.split(';')){
+    const i=part.indexOf('=');
+    if(i<0||part.slice(0,i).trim()!=='dsh-desktop-session')continue;
+    if(value!==undefined)return false;
+    value=part.slice(i+1).trim();
+  }
+  if(typeof value!=='string'||!/^[A-Za-z0-9_-]{43}$/.test(value))return false;
+  // Ask the official authentication registry to verify ONLY this credential.
+  // This prevents an ordinary web owner with a real web cookie plus a forged
+  // desktop-named cookie from passing. The Desktop provider returns the exact
+  // same owner Peer that WebServer already authenticated above.
+  try{
+    const admitted=ctx.connection.authentication.authenticate({
+      headers:{cookie:'dsh-desktop-session='+value},
+      method:req.method,url:req.url,socket:req.socket,
+    });
+    return admitted?.peer===peer&&owned(admitted.peer);
+  }catch{return false;}
+}
+function mutationSourceAllowed(ctx,req,origin,peer){
+  if(req.headers['x-board-request']!=='local')return false;
+  const site=req.headers['sec-fetch-site'];
+  if(site!==undefined&&site!=='same-origin')return false;
+  // An explicit mismatched/opaque Origin is never optional, even on Desktop.
+  if(req.headers.origin!==undefined)return req.headers.origin===origin;
+  return isDesktopForward(ctx,req,peer);
 }
 function titleOf(ctx,h){
   try {
@@ -74,7 +110,7 @@ export function boardHandler(ctx,store){
         return json(res,200,{workspace:'',workspaces,sessions,cards:store.listAll().map(card=>decorate(card))});
       }
       if(!['POST','PATCH','DELETE'].includes(req.method))throw error(405,'不支持此操作');
-      if(req.headers['x-board-request']!=='local'||req.headers.origin!==origin)throw error(403,'写入仅允许来自本实例的页面');
+      if(!mutationSourceAllowed(ctx,req,origin,peer))throw error(403,'写入仅允许来自本实例的页面');
       if(!wid||!u.searchParams.has('workspace'))throw error(400,'请明确选择工作区。');
       const w=workspaceOf(ctx,wid), body=await bodyOf(req);
       if(body.sessionId!=null&&!sessionRows(ctx,w).some(s=>s.id===body.sessionId))throw error(400,'关联的会话不属于当前工作区，或已归档。');
