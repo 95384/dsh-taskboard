@@ -1,6 +1,7 @@
 // These tests use the runtime's real defineTool module; every session, request and event below is a fixture.
 // No server writes or external model calls are involved.
 import test from 'node:test';
+import {EventEmitter} from 'node:events';
 import assert from 'node:assert/strict';
 import { createRequire, registerHooks } from 'node:module';
 import { pathToFileURL } from 'node:url';
@@ -16,7 +17,7 @@ const hook=registerHooks({resolve(specifier, context, next) {
   if(specifier==='@deepseek-ai/dsh-tools')return {url:dshToolsUrl,shortCircuit:true};
   return next(specifier,context);
 }});
-const {linkedEvent, boardHandler,linkedTaskView}=await import('../host.mjs');
+const {linkedEvent, boardHandler,linkedTaskView,createBoardWatch}=await import('../host.mjs');
 hook.deregister();
 function setup(t){
  const dir=mkdtempSync(join(tmpdir(),'dsh-plugin-policy-')),store=new BoardStore(dir);
@@ -206,4 +207,62 @@ test('linked agent task tool exposes title and optional prompt, never hidden des
  assert.equal(store.list('w').find(c=>c.id===mine.id).description,'Historical hidden desc');
  assert.equal(store.list('w').find(c=>c.id===mine.id).priority,'high');
  assert.ok(!rows.some(c=>Object.hasOwn(c,'priority')));
+});
+
+
+test('owner watch sends fixed post-commit invalidations; conditional state checks task, workspace and session metadata without full unchanged history',async t=>{
+ const store=setup(t),watch=createBoardWatch(store);
+ t.after(()=>watch.close());
+ let title='Workspace A',sessionTitle='Session A';
+ const w={id:'w',get title(){return title;},getSessionHeaders:()=>[{id:'s',origin:'human'}]};
+ const owner={principal:{kind:'owner'},signal:new AbortController().signal};
+ const ctx={logger:{warn(){}},webServer:{getOrigin:()=> 'http://127.0.0.1:4317'},
+  workspaceRegistry:{list:()=>[w],get:id=>id==='w'?w:undefined,archivedSessionIds:[]},
+  sessions:{get:()=>undefined},sessionProjections:{getProjectionsFromCache:()=>({values:{title:sessionTitle}})}};
+ const run=boardHandler(ctx,store,{synchronize:async()=>{}},watch),base='/studio-taskboard-api/';
+ const headers={host:'127.0.0.1:4317','sec-fetch-site':'same-origin','x-board-watch':'local'};
+ async function get(path,head=headers,peer=owner){
+  const req={url:base+path,method:'GET',headers:head};
+  class Response extends EventEmitter{
+    constructor(){super();this.frames=[];this.writableEnded=false;this.destroyed=false;}
+    writeHead(status,h){this.status=status;this.headers=h;}
+    write(frame){this.frames.push(frame);return true;}
+    end(body){this.writableEnded=true;if(body)this.data=JSON.parse(body);this.emit('close');}
+  }
+  const res=new Response();
+  await run(req,res,peer);
+  return res;
+ }
+ assert.equal((await get('watch',headers,null)).status,403);
+ assert.equal((await get('watch',{...headers,'x-board-watch':undefined})).status,403);
+ assert.equal((await get('watch',{...headers,origin:'http://other.invalid'})).status,403);
+ assert.equal((await get('watch',{...headers,'sec-fetch-site':'cross-site'})).status,403);
+ const stream=await get('watch');
+ assert.equal(stream.status,200);assert.match(stream.headers['Content-Type'],/text\/event-stream/);
+ assert.deepEqual(stream.frames,['data: change\n\n']);
+ const first=(await get('state')).data;
+ assert.ok(/^[0-9a-f]{64}$/.test(first.revision));
+ const originalListAll=store.listAll.bind(store);
+ store.listAll=()=>{throw Error('unchanged request unexpectedly loaded histories');};
+ assert.deepEqual((await get('state?known='+first.revision)).data,{unchanged:true,revision:first.revision});
+ store.listAll=originalListAll;
+ const a=store.create('w',{title:'Private task',sessionId:'s'});
+ assert.deepEqual(stream.frames,['data: change\n\n','data: change\n\n']);
+ const next=(await get('state?known='+first.revision)).data;
+ assert.notEqual(next.revision,first.revision);assert.equal(next.cards[0].id,a.id);
+ store.update('w',a.id,{version:a.version,title:a.title});
+ assert.equal(stream.frames.length,2);
+ title='Renamed workspace';
+ const renamed=(await get('state?known='+next.revision)).data;
+ assert.notEqual(renamed.revision,next.revision);assert.equal(renamed.cards[0].workspaceTitle,title);
+ sessionTitle='Renamed conversation';
+ const session=(await get('state?known='+renamed.revision)).data;
+ assert.notEqual(session.revision,renamed.revision);assert.equal(session.sessions[0].title,sessionTitle);
+ const updated=store.update('w',a.id,{version:a.version,title:'New title'});
+ assert.equal(stream.frames.length,3);
+ store.remove('w',a.id,{version:updated.version});assert.equal(stream.frames.length,4);
+ const removed=(await get('state?known='+session.revision)).data;
+ assert.deepEqual(removed.cards,[]);
+ stream.emit('close');store.create('w',{title:'After disconnect'});
+ assert.equal(stream.frames.length,4);assert.ok(stream.frames.every(x=>x==='data: change\n\n'));
 });

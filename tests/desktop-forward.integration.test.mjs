@@ -46,7 +46,7 @@ const { Context } = await runtimeModule('@deepseek-ai/cordis');
 const connectionPlugin = await runtimeModule('@deepseek-ai/dsh-client-connection');
 const { default: WebServer } = await runtimeModule('@deepseek-ai/dsh-host-webserver');
 const desktopPlugin = await import(pathToFileURL(resolve(authEntry)).href);
-const { boardHandler } = await import('../host.mjs');
+const { boardHandler, createBoardWatch } = await import('../host.mjs');
 const oldHandler = existsSync(oldEntry) ? (await import(pathToFileURL(oldEntry).href)).boardHandler : undefined;
 hook.deregister();
 
@@ -206,4 +206,38 @@ test('v1.0.1 regression reproduction using authentic Desktop forwarding', {skip:
   assert.equal(old.status,403);
   assert.equal(old.data?.error,'写入仅允许来自本实例的页面');
   assert.equal(store.list('wa').length,0);
+});
+
+
+test('official Desktop credential admits a streamed invalidation after commit; missing marker or credential denied',async t=>{
+  let watch;
+  const {origin,privateCredential}=await setup(t,'desktop',(ctx,store)=>{
+    watch=createBoardWatch(store);
+    return boardHandler(ctx,store,undefined,watch);
+  });
+  const target=API+'/watch';
+  assert.ok(statuses.includes((await http(origin,target,'GET',undefined,{'x-board-watch':'local'})).status));
+  assert.equal((await http(origin,target,'GET',undefined,{cookie:privateCredential})).status,403);
+  const controller=new AbortController(),deadline=setTimeout(()=>controller.abort(),5000);
+  let reader;
+  try {
+    // The same forwarding behavior as above, including private credential
+    // and stripped Origin/Sec-Fetch-Site, with a genuinely streamed body.
+    const response=await fetch(origin+target,{headers:{cookie:privateCredential,'X-Board-Watch':'local'},signal:controller.signal});
+    assert.equal(response.status,200);assert.match(response.headers.get('content-type'),/text\/event-stream/);
+    reader=response.body.getReader();const decoder=new TextDecoder();let buffer='';
+    async function frame(){
+      while(!buffer.includes('\n\n')){
+        const chunk=await reader.read();assert.equal(chunk.done,false);
+        buffer+=decoder.decode(chunk.value,{stream:true});
+      }
+      const i=buffer.indexOf('\n\n'),result=buffer.slice(0,i);buffer=buffer.slice(i+2);return result;
+    }
+    assert.equal(await frame(),'data: change');
+    const created=await forward(origin,privateCredential,cardsPath,'POST',{title:'Private item'},APP_HEADERS);
+    assert.equal(created.status,201);
+    assert.equal(await frame(),'data: change');
+  }finally{
+    clearTimeout(deadline);controller.abort();try{await reader?.cancel();}catch{}watch?.close();
+  }
 });

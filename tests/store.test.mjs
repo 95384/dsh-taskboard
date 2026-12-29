@@ -1428,3 +1428,160 @@ test('existing checked rows and priority stay on disk unchanged; editor-style PA
     assert.deepEqual(persisted,review);
   } finally {raw.close();}
 });
+
+test('change subscribers see one committed invalidation per real mutation, no read/noop/stale/duplicate event; listeners may safely read revision',t=>{
+  const {db}=setup(t);
+  const seen=[];
+  const unsubscribe=db.subscribeChanges(()=>seen.push(db.revisionRows()));
+  const unthrow=db.subscribeChanges(()=>{throw new Error('subscriber failed');});
+  assert.throws(()=>db.subscribeChanges(1),TypeError);
+  const write=fn=>{
+    const before=seen.length;
+    const result=fn();
+    assert.equal(seen.length,before+1);
+    assert.deepEqual(seen.at(-1),db.revisionRows()); // callback observed committed row(s)
+    return result;
+  };
+  const quiet=fn=>{
+    const before=seen.length;
+    const result=fn();
+    assert.equal(seen.length,before);
+    return result;
+  };
+  assert.deepEqual(quiet(()=>db.revisionRows()),[]);
+  assert.deepEqual(quiet(()=>db.pendingExecutions()),[]);
+  let c=write(()=>db.create('w',{title:'Invalidation',sessionId:'s'}));
+  assert.deepEqual(seen[0],[['w',c.id,1]]);
+  quiet(()=>db.list('w'));
+  quiet(()=>db.listAll());
+  quiet(()=>db.update('w',c.id,{version:c.version,title:c.title}));
+  quiet(()=>blocked(409,()=>db.update('w',c.id,{version:c.version+1,title:'stale'})));
+  quiet(()=>blocked(400,()=>db.update('w',c.id,{version:c.version,unknown:true})));
+  c=write(()=>db.update('w',c.id,{version:c.version,title:'Changed'}));
+  c=write(()=>start(db,c));
+  c=write(()=>resolveModel(db,c));
+  quiet(()=>resolveModel(db,c)); // same resolved route
+  c=write(()=>claim(db,c));
+  quiet(()=>blocked(409,()=>claim(db,c)));
+  c=write(()=>recordTurn(db,c,48));
+  quiet(()=>recordTurn(db,c,48));
+  quiet(()=>phase(db,c,'running'));
+  c=write(()=>phase(db,c,'finished'));
+  quiet(()=>phase(db,c,'finished'));
+  c=write(()=>db.recordExecutionSummary('w',c.id,c.execution.id,'Official output'));
+  quiet(()=>db.recordExecutionSummary('w',c.id,c.execution.id,'Official output'));
+  c=write(()=>move(db,c,'done'));
+  write(()=>db.remove('w',c.id,{version:c.version}));
+  assert.deepEqual(seen.at(-1),[]);
+  quiet(()=>blocked(404,()=>db.remove('w',c.id,{version:c.version})));
+  unsubscribe();
+  unsubscribe(); // idempotent
+  quiet(()=>db.create('w',{title:'No listener after cleanup'}));
+  unthrow();
+  db.close();
+  assert.throws(()=>db.subscribeChanges(()=>{}),/已关闭/);
+  unsubscribe();
+});
+
+test('rolled-back audit insert or failed delete never publishes a change or alters revision',t=>{
+  const {db,dir}=setup(t);
+  const c=db.create('w',{title:'Rollback guard'});
+  const rows=db.revisionRows();
+  const snapshot=db.listAll();
+  const seen=[];
+  db.subscribeChanges(()=>seen.push(db.revisionRows()));
+  const raw=new DatabaseSync(join(dir,'board.sqlite'));
+  try {
+    raw.exec("CREATE TRIGGER rollback_audit BEFORE INSERT ON board_events BEGIN SELECT RAISE(ABORT,'test audit rollback'); END");
+    assert.throws(()=>db.update('w',c.id,{version:c.version,title:'Must roll back'}),/test audit rollback/);
+    assert.throws(()=>db.create('w',{title:'Must not insert'}),/test audit rollback/);
+    assert.deepEqual(seen,[]);
+    assert.deepEqual(db.revisionRows(),rows);
+    assert.deepEqual(db.listAll(),snapshot);
+    raw.exec('DROP TRIGGER rollback_audit');
+    raw.exec("CREATE TRIGGER rollback_delete BEFORE DELETE ON board_cards BEGIN SELECT RAISE(ABORT,'test delete rollback'); END");
+    assert.throws(()=>db.remove('w',c.id,{version:c.version}),/test delete rollback/);
+    assert.deepEqual(seen,[]);
+    assert.deepEqual(db.revisionRows(),rows);
+    assert.deepEqual(db.listAll(),snapshot);
+    raw.exec('DROP TRIGGER rollback_delete');
+    const updated=db.update('w',c.id,{version:c.version,title:'Committed'});
+    assert.deepEqual(seen,[[['w',updated.id,updated.version]]]);
+    db.remove('w',updated.id,{version:updated.version});
+    assert.deepEqual(seen,[[['w',updated.id,updated.version]],[]]);
+  } finally {raw.close();}
+});
+
+test('lightweight revision rows reflect committed independent SQLite changes and ordering without local listener notification',t=>{
+  const {db,dir,open}=setup(t);
+  const one=db.create('w',{title:'Old',sessionId:'s'});
+  const two=db.create('other',{title:'Other workspace'});
+  const three=db.create('w',{title:'Newest, not priority sorted'});
+  const initial=[['w',three.id,1],['other',two.id,1],['w',one.id,1]];
+  assert.deepEqual(db.revisionRows(),initial);
+  assert.deepEqual(db.revisionRows('w'),[initial[0],initial[2]]);
+  assert.deepEqual(db.revisionRows('missing'),[]);
+  blocked(400,()=>db.revisionRows(''));
+  let localNotifications=0;
+  const unsubscribe=db.subscribeChanges(()=>localNotifications++);
+  const external=open();
+  const edited=external.update('w',one.id,{version:one.version,title:'External committed edit'});
+  assert.equal(localNotifications,0);
+  assert.deepEqual(db.revisionRows(),[initial[0],initial[1],['w',edited.id,edited.version]]);
+  external.remove('other',two.id,{version:two.version});
+  assert.equal(localNotifications,0);
+  assert.deepEqual(db.revisionRows(),[initial[0],['w',edited.id,edited.version]]);
+  const raw=new DatabaseSync(join(dir,'board.sqlite'));
+  try {
+    const before=db.revisionRows();
+    raw.exec('BEGIN IMMEDIATE');
+    const body=JSON.parse(raw.prepare('SELECT body FROM board_cards WHERE id=?').get(three.id).body);
+    body.title='Externally committed later';
+    body.version++;
+    raw.prepare('UPDATE board_cards SET body=? WHERE id=?').run(JSON.stringify(body),three.id);
+    assert.deepEqual(db.revisionRows(),before); // WAL read cannot see uncommitted version
+    raw.exec('COMMIT');
+    assert.deepEqual(db.revisionRows(),[['w',three.id,body.version],['w',edited.id,edited.version]]);
+    assert.equal(localNotifications,0); // periodic revision detection compensates for external writers
+  } finally {raw.close();unsubscribe();}
+});
+
+test('pending execution scan excludes inactive/terminal/legacy rows and never loads audit histories',t=>{
+  const {db}=setup(t);
+  const terminalStatuses=['finished','failed','canceled'];
+  const finished=finishTask(db,db.create('w',{title:'Finished',sessionId:'finished-s'}));
+  assert.equal(finished.execution.phase,'finished');
+  for(const status of terminalStatuses.slice(1)){
+    let c=start(db,db.create('w',{title:'Terminal '+status,sessionId:status+'-s'}));
+    c=phase(db,c,status);
+    assert.equal(c.execution.phase,status);
+  }
+  move(db,db.create('w',{title:'Legacy in progress'}),'doing');
+  db.create('w',{title:'Ordinary todo'});
+  let preparing=start(db,db.create('w',{title:'preparing',sessionId:'prep-s'}));
+  let submitted=start(db,db.create('w',{title:'submitted',sessionId:'submit-s'}));
+  submitted=claim(db,resolveModel(db,submitted));
+  let running=start(db,db.create('w',{title:'running',sessionId:'run-s'}));
+  running=recordTurn(db,claim(db,resolveModel(db,running)),50);
+  let waiting=start(db,db.create('w',{title:'waiting',sessionId:'wait-s'}));
+  waiting=recordTurn(db,claim(db,resolveModel(db,waiting)),51);
+  waiting=phase(db,waiting,'waiting');
+  let uncertain=start(db,db.create('w',{title:'uncertain',sessionId:'uncertain-s'}));
+  uncertain=phase(db,uncertain,'uncertain');
+  const other=db.create('other',{title:'Other pending',sessionId:'other-s'});
+  const otherActive=db.beginExecution('other',other.id,{version:other.version});
+  const expected=[otherActive,uncertain,waiting,running,submitted,preparing];
+  const pending=db.pendingExecutions();
+  assert.deepEqual(pending.map(c=>c.id),expected.map(c=>c.id));
+  for(let i=0;i<expected.length;i++){
+    const {history,...body}=expected[i];
+    assert.deepEqual(pending[i],{...body,workspaceId:i===0?'other':'w'});
+    assert.equal(Object.hasOwn(pending[i],'history'),false);
+  }
+  assert.deepEqual(db.pendingExecutions('w'),pending.slice(1));
+  assert.deepEqual(db.pendingExecutions('other'),pending.slice(0,1));
+  assert.deepEqual(db.pendingExecutions('missing'),[]);
+  blocked(400,()=>db.pendingExecutions(''));
+  pending[0].execution.prompt='snapshot mutation';
+  assert.equal(db.pendingExecutions('other')[0].execution.prompt,otherActive.execution.prompt);
+});

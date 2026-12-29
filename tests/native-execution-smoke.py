@@ -2,10 +2,11 @@
 No real provider/model calls; the one-off test profile disables built-in network
 adapters and enables only a local test adapter. Install real DSH 0.4.0-rc.1,
 playwright/Chromium; set DSH_TEST_CLI and CHROMIUM_PATH, then run:
-  python tests/native-execution-smoke.py /path/to/dsh-taskboard-studio-1.0.14.tgz
+  python tests/native-execution-smoke.py /path/to/dsh-taskboard-studio-1.0.15.tgz
 """
 import os, sys, re, socket, time, json, signal, subprocess, tempfile, uuid, shutil, hashlib
 from pathlib import Path
+from urllib.parse import urlsplit
 from contextlib import contextmanager
 from importlib.util import spec_from_file_location,module_from_spec
 from playwright.sync_api import sync_playwright,expect
@@ -47,6 +48,28 @@ def state(page):
     value=page.evaluate("async()=>await (await fetch('/studio-taskboard-api/state')).json()")
     assert isinstance(value.get('cards'),list),value
     return value
+
+def is_board_state(request):
+    # Count automatic iframe requests, never the test's parent-page API
+    # queries, as evidence of synchronization.
+    try:
+        return request.method=='GET' and urlsplit(request.url).path==API+'/state' and urlsplit(request.frame.url).path.startswith('/studio-taskboard')
+    except Exception:return False
+
+def auto_sync(board,page,predicate=None,timeout=15000):
+    deadline=time.monotonic()+timeout/1000
+    while time.monotonic()<deadline:
+        with page.expect_response(lambda r:is_board_state(r.request) and r.status==200,timeout=max(1000,int((deadline-time.monotonic())*1000))) as event:
+            pass
+        snapshot=event.value.json()
+        if predicate is None or predicate(snapshot):
+            # Allow the browser's parsed-response reconciliation to finish.
+            page.wait_for_timeout(90)
+            return snapshot
+    raise AssertionError('Automatic iframe state sync did not converge')
+
+def auto_version(board,page,card):
+    return auto_sync(board,page,lambda s:any(c['id']==card['id'] and c['version']>=card['version'] for c in s.get('cards',[])))
 
 def await_card(page,title,phase,timeout=25000):
     deadline=time.monotonic()+timeout/1000
@@ -195,15 +218,29 @@ def create(board,page,title,model,effort='fixture-deep',session=None,prompt='',c
         history_seed={'version':record['version']}
         if legacy_description is not None:history_seed['description']=legacy_description
         if legacy_priority is not None:history_seed['priority']=legacy_priority
-        seeded=api_write(page,record,'',history_seed,'PATCH')
-        assert seeded['status']==200,seeded
-        record=card_of(page,title)
-        if legacy_description is not None:assert record['description']==legacy_description
-        if legacy_priority is not None:assert record['priority']==legacy_priority
-        assert record['status']=='todo' and record['execution'] is None
-        with page.expect_response(lambda r:'/studio-taskboard-api/state' in r.url and r.request.method=='GET') as refresh:
-            board.locator('#refresh').click()
-        assert refresh.value.status==200
+        snapshots=[]
+        def seed_sync(response):
+            if is_board_state(response.request) and response.status==200:snapshots.append(response)
+        page.on('response',seed_sync)
+        try:
+            seeded=api_write(page,record,'',history_seed,'PATCH')
+            assert seeded['status']==200,seeded
+            record=card_of(page,title)
+            if legacy_description is not None:assert record['description']==legacy_description
+            if legacy_priority is not None:assert record['priority']==legacy_priority
+            assert record['status']=='todo' and record['execution'] is None
+            deadline=time.monotonic()+15
+            confirmed=False
+            while time.monotonic()<deadline:
+                while snapshots:
+                    snapshot=snapshots.pop(0).json()
+                    if any(c['id']==record['id'] and c['version']>=record['version'] for c in snapshot.get('cards',[])):
+                        confirmed=True;break
+                if confirmed:break
+                page.wait_for_timeout(100)
+            assert confirmed,'Hidden legacy metadata did not automatically reconcile to the real owner update'
+            page.wait_for_timeout(90)
+        finally:page.remove_listener('response',seed_sync)
         expect(board.locator('#new')).to_be_enabled()
     return record
 
@@ -222,19 +259,38 @@ def task_card(board,title):
     return board.locator('article.card').filter(has=board.get_by_role('button',name=title,exact=True))
 
 def empty_geometry(board):
-    return board.locator('.lane-empty').evaluate_all('''els=>els.map(el=>{
+    return board.locator('.lane-empty:not([hidden])').evaluate_all('''els=>els.map(el=>{
       const rect=el.getBoundingClientRect(),cta=el.querySelector('button'),button=cta?.getBoundingClientRect();
       return {lane:el.closest('.lane').dataset.status,height:rect.height,dashed:getComputedStyle(el).borderTopStyle,
         cta:button?{height:button.height,inside:button.top>=rect.top&&button.bottom<=rect.bottom}:null};
     })''')
 
+def lane_fill(board):
+    metrics=board.locator('.lanes').evaluate('''el=>{
+      const doc=el.ownerDocument,win=doc.defaultView,r=e=>e.getBoundingClientRect().toJSON();
+      return {viewport:{width:win.innerWidth,height:win.innerHeight},board:r(el),
+        documentHeight:doc.documentElement.scrollHeight,docScrollY:win.scrollY,
+        lanes:[...el.querySelectorAll('.lane')].map(lane=>({box:r(lane),head:r(lane.querySelector('.lane-head'))}))};
+    }''')
+    h=metrics['viewport']['height']
+    assert len(metrics['lanes'])==4,metrics
+    assert metrics['board']['bottom']>=h-24 and metrics['board']['bottom']<=h+2,metrics
+    assert metrics['board']['height']>=h*0.72,metrics
+    for lane in metrics['lanes']:
+        assert lane['box']['bottom']>=metrics['board']['bottom']-24 and lane['box']['height']>=metrics['board']['height']-24,metrics
+    assert metrics['documentHeight']<=h+2 and metrics['docScrollY']==0,metrics
+    return metrics
+
 def empty_baselines(board,page):
     original=page.viewport_size
     result={}
     try:
-        for width in [original['width'],760]:
-            page.set_viewport_size({'width':width,'height':original['height']})
-            expect(board.locator('.lane-empty')).to_have_count(4)
+        for width,height in [(original['width'],original['height']),(760,700),(620,640)]:
+            page.set_viewport_size({'width':width,'height':height})
+            expect(board.locator('.lane-empty:not([hidden])')).to_have_count(4)
+            fill=lane_fill(board)
+            panel=fill['viewport']
+            print(f'PASS: actual {panel["width"]}x{panel["height"]} DSH viewport, all four lanes fill remaining height without page scroll.',flush=True)
             rows=empty_geometry(board)
             assert {r['lane'] for r in rows}=={'todo','doing','review','done'},rows
             assert all(abs(r['height']-42)<=1 and r['dashed']=='dashed' for r in rows),rows
@@ -245,6 +301,192 @@ def empty_baselines(board,page):
     finally:
         page.set_viewport_size(original)
     return result
+
+def is_watch_request(req):
+    try:return req.method=='GET' and urlsplit(req.url).path==API+'/watch' and urlsplit(req.frame.url).path.startswith('/studio-taskboard')
+    except Exception:return False
+
+def create_external_cards(page,workspace,titles):
+    rows=page.evaluate('''async ({workspace,titles})=>await Promise.all(titles.map(async title=>{
+      const r=await fetch('/studio-taskboard-api/cards?workspace='+encodeURIComponent(workspace),{
+        method:'POST',headers:{'Content-Type':'application/json','X-Board-Request':'local'},
+        body:JSON.stringify({title,executionPrompt:'External fixture only; never execute.'})});
+      return {status:r.status,body:await r.json()};
+    }))''',{'workspace':workspace,'titles':titles})
+    assert all(r['status']==201 for r in rows),rows
+    return [r['body'] for r in rows]
+
+def change_external_cards(page,cards,method='PATCH',changes=None):
+    rows=page.evaluate('''async ({cards,method,changes})=>await Promise.all(cards.map(async c=>{
+      const r=await fetch('/studio-taskboard-api/cards/'+c.id+'?workspace='+encodeURIComponent(c.workspaceId),{
+        method,headers:{'Content-Type':'application/json','X-Board-Request':'local'},body:JSON.stringify({version:c.version,...changes})});
+      return {status:r.status,body:await r.json()};
+    }))''',{'cards':cards,'method':method,'changes':changes or {}})
+    assert all(r['status']==200 for r in rows),rows
+    return [r['body'] for r in rows]
+
+def watch_read(page):
+    return page.evaluate(r'''async()=>{
+      const w=window.__nativeBoardWatchProbe;
+      for(;;){
+        const ix=w.buffer.indexOf('\n\n');
+        if(ix>=0){
+          const raw=w.buffer.slice(0,ix);w.buffer=w.buffer.slice(ix+2);
+          const line=raw.split('\n').find(x=>x.startsWith('data:'));
+          if(line){let data=line.slice(5).trim();try{data=JSON.parse(data);}catch{}return {raw,data};}
+          continue;
+        }
+        const value=await w.reader.read();if(value.done)throw Error('Watch ended before notification');
+        w.buffer+=w.decoder.decode(value.value,{stream:true}).replace(/\r\n/g,'\n');
+      }
+    }''')
+
+def scroll_geometry(board,positions=None):
+    return board.locator('.lanes').evaluate('''(el,positions)=>{
+      const get=id=>el.querySelector('.lane[data-status="'+id+'"]');
+      const rows=()=>['todo','doing'].map(id=>{
+        const lane=get(id),cards=lane.querySelector('.cards'),head=lane.querySelector('.lane-head');
+        return {id,scrollTop:cards.scrollTop,scrollHeight:cards.scrollHeight,clientHeight:cards.clientHeight,headTop:head.getBoundingClientRect().top,overflow:getComputedStyle(cards).overflowY};
+      });
+      const before=rows();
+      if(positions)positions.forEach((top,i)=>get(['todo','doing'][i]).querySelector('.cards').scrollTop=top);
+      return {before,after:rows(),docScroll:el.ownerDocument.defaultView.scrollY};
+    }''',positions)
+
+def external_live_acceptance(browser,board,page,origin,log,watch_responses):
+    initial_calls=read_calls(log)
+    assert not board.locator('#refresh,#sync-indicator').count()
+    assert watch_responses,'Official iframe never connected to the watch stream'
+    first_watch=watch_responses[0]
+    assert first_watch.status==200 and 'text/event-stream' in first_watch.headers.get('content-type',''),first_watch.status
+    assert first_watch.request.headers.get('x-board-watch')=='local'
+    # Missing watch marker and unauthenticated requests must not get a stream.
+    denied=page.request.get(origin+API+'/watch',timeout=3500)
+    assert denied.status in (400,401,403),denied.status
+    guest=browser.new_context()
+    try:
+        denied=guest.request.get(origin+API+'/watch',headers={'X-Board-Watch':'local'},timeout=3500)
+        assert denied.status in (400,401,403),denied.status
+    finally:guest.close()
+    ws=state(page)['workspaces'][0]['id']
+    nonce=uuid.uuid4().hex[:5]
+    first_title='Live external '+nonce
+    all_created=[]
+    # Read an actual authenticated same-origin stream directly as well as
+    # observing the iframe's real watch connection. A notification follows a
+    # real commit; a GET fallback alone cannot pass this proof.
+    probe=page.evaluate('''async()=>{
+      const ctl=new AbortController(), timer=setTimeout(()=>ctl.abort(),15000);
+      const response=await fetch('/studio-taskboard-api/watch',{headers:{'X-Board-Watch':'local'},signal:ctl.signal});
+      window.__nativeBoardWatchProbe={ctl,timer,reader:response.body.getReader(),buffer:'',decoder:new TextDecoder()};
+      return {status:response.status,type:response.headers.get('content-type')};
+    }''')
+    assert probe['status']==200 and 'text/event-stream' in probe['type'],probe
+    try:
+        initial_event=watch_read(page)
+        new=create_external_cards(page,ws,[first_title])[0];all_created.append(new)
+        changed_event=watch_read(page)
+        assert initial_event['data']=='change' and changed_event['data']=='change',(initial_event,changed_event)
+        expect(task_card(board,first_title)).to_be_visible(timeout=15000)
+        new=change_external_cards(page,[new],changes={'status':'doing'})[0]
+        expect(board.locator('.lane[data-status="doing"] article[data-id="'+new['id']+'"]')).to_be_visible(timeout=15000)
+    finally:
+        page.evaluate('()=>{const w=window.__nativeBoardWatchProbe;if(w){clearTimeout(w.timer);w.ctl.abort();delete window.__nativeBoardWatchProbe;}}')
+    print('PASS: actual authenticated iframe watch and independent SSE read deliver changed notification after real owner commit; unauthenticated/missing-marker watch rejected, external create + status move visible automatically.',flush=True)
+    # Simulate failure only of iframe state GETs, not the actual owner write.
+    # Leave stale cards visible and block new writes until automatic recovery.
+    def offline(route):
+        if is_board_state(route.request):route.abort('failed')
+        else:route.fallback()
+    page.route('**/studio-taskboard-api/state**',offline)
+    recovered_title=first_title+' recovered'
+    try:
+        with page.expect_request(is_board_state,timeout=12000) as failed:
+            new=change_external_cards(page,[new],changes={'title':recovered_title})[0]
+        expect(board.locator('#page-error')).to_be_visible(timeout=15000)
+        expect(task_card(board,first_title)).to_be_visible()
+        expect(board.locator('#new')).to_be_disabled()
+    finally:page.unroute('**/studio-taskboard-api/state**',offline)
+    expect(task_card(board,recovered_title)).to_be_visible(timeout=20000)
+    expect(board.locator('#new')).to_be_enabled(timeout=20000)
+    expect(board.locator('#page-error')).not_to_be_visible()
+    print('PASS: real state GET transport failure leaves last confirmed card, freezes writes, and automatically reconnects to actual changed server state.',flush=True)
+    # Actual server-backed overflow cards, no sessions/models: independent
+    # vertical column scrolling, fixed lane headers, and preserved positions
+    # and expansion under external automatic reconciliation.
+    original=page.viewport_size
+    try:
+        page.set_viewport_size({'width':original['width'],'height':640})
+        todo=create_external_cards(page,ws,[f'Auto scroll todo {nonce} {i}' for i in range(16)])
+        doing=create_external_cards(page,ws,[f'Auto scroll doing {nonce} {i}' for i in range(16)])
+        all_created.extend(todo+doing)
+        doing=change_external_cards(page,doing,changes={'status':'doing'})
+        expect(board.locator('.lane[data-status="todo"] article.card')).to_have_count(16,timeout=20000)
+        expect(board.locator('.lane[data-status="doing"] article.card')).to_have_count(17,timeout=20000)
+        lane_fill(board)
+        sample=doing[-1]
+        tile=expand(board,sample['title'])
+        metrics=scroll_geometry(board,[100,60])
+        for i,row in enumerate(metrics['after']):
+            assert row['scrollHeight']>row['clientHeight']+60 and row['overflow'] in ('auto','scroll'),metrics
+            assert abs(row['scrollTop']-[100,60][i])<=2,metrics
+            assert abs(row['headTop']-metrics['before'][i]['headTop'])<=1,metrics
+        assert metrics['docScroll']==0,metrics
+        sample=change_external_cards(page,[sample],changes={'executionPrompt':'Observed remote scroll edit.'})[0]
+        expect(tile.locator('.card-prompt')).to_contain_text('Observed remote scroll edit.',timeout=15000)
+        assert_expanded(board,tile)
+        updated=scroll_geometry(board)
+        for i,row in enumerate(updated['after']):
+            assert abs(row['scrollTop']-metrics['after'][i]['scrollTop'])<=2,updated
+            assert abs(row['headTop']-metrics['after'][i]['headTop'])<=1,updated
+        # Edit an existing card during an unrelated real owner mutation;
+        # automated updates must not lose the unsaved form value or its focus.
+        edit(board,sample['title'])
+        draft='Local unsaved editor text across live updates.'
+        board.locator('#execution-prompt').fill(draft)
+        remote=change_external_cards(page,[todo[-1]],changes={'title':todo[-1]['title']+' remote'})[0]
+        # Modal makes underlying board controls inert to accessibility queries;
+        # inspect the real underlying card node directly by its stable ID.
+        expect(board.locator('article[data-id="'+remote['id']+'"] .card-title-text')).to_have_text(remote['title'],timeout=15000)
+        expect(board.locator('#editor')).to_be_visible()
+        expect(board.locator('#execution-prompt')).to_have_value(draft)
+        save_edit(board,page)
+        saved=card_of(page,sample['title'])
+        assert saved['executionPrompt']==draft and saved['execution'] is None
+        close_detail(board)
+        print('PASS: real overflowing lanes scroll independently, fixed headers, auto remote reconciliation preserves scroll/expansion; unsaved editor survives unrelated push and saves exact draft.',flush=True)
+    finally:
+        page.set_viewport_size(original)
+        ids={c['id'] for c in all_created}
+        existing=[c for c in state(page)['cards'] if c['id'] in ids]
+        if existing:change_external_cards(page,existing,method='DELETE')
+        expect(board.locator('article.card')).to_have_count(0,timeout=20000)
+    # Separate real same-owner browser tab blocks only the watch transport.
+    # Ordinary authenticated GETs still reach the official host and must
+    # display external changes without a user refresh.
+    fallback=page.context.new_page()
+    try:
+        autos=[]
+        fallback.on('response',lambda r:autos.append(r.status) if is_board_state(r.request) else None)
+        fallback.route('**/studio-taskboard-api/watch**',lambda route:route.abort('failed'))
+        fallback.goto(origin,wait_until='domcontentloaded')
+        launcher=fallback.get_by_role('button',name='任务看板',exact=True)
+        expect(launcher).to_be_visible(timeout=25000)
+        util.dismiss_notices(fallback);launcher.click()
+        fallback_board=fallback.frame_locator('iframe[title="任务看板内容"]')
+        expect(fallback_board.locator('#new')).to_be_enabled(timeout=20000)
+        fallback_title='Polling fallback '+nonce
+        c=create_external_cards(page,ws,[fallback_title])[0]
+        try:
+            expect(task_card(fallback_board,fallback_title)).to_be_visible(timeout=20000)
+            assert 200 in autos,autos
+            assert not fallback_board.locator('#refresh,#sync-indicator').count()
+        finally:change_external_cards(page,[c],method='DELETE')
+        expect(task_card(fallback_board,fallback_title)).to_have_count(0,timeout=20000)
+    finally:fallback.close()
+    expect(board.locator('article.card')).to_have_count(0,timeout=20000)
+    assert read_calls(log)==initial_calls,'Automatic reads or external test card changes invoked a provider'
+    print('PASS: actual official second tab with watch transport blocked automatically falls back to authenticated GET and reflects external create/delete; no model requests.',flush=True)
 
 def compact_card_geometry(board,page,record,baselines):
     original=page.viewport_size
@@ -280,7 +522,7 @@ def compact_card_geometry(board,page,record,baselines):
         for width in [original['width'],760]:
             page.set_viewport_size({'width':width,'height':original['height']})
             assert_collapsed(board,tile)
-            expect(board.locator('.lane-empty')).to_have_count(3)
+            expect(board.locator('.lane-empty:not([hidden])')).to_have_count(3)
             metrics=tile.evaluate(probe)
             verify_box(metrics['standard']);verify_box(metrics['stressed'])
             for label in ['titleClip','projectClip']:
@@ -388,9 +630,6 @@ def expansion_acceptance(board,page,record,log):
         expect(tile.locator('.card-title')).to_be_focused()
         tile.locator('.card-title').click()
         assert_expanded(board,tile)
-        with page.expect_response(lambda r:'/studio-taskboard-api/state' in r.url and r.request.method=='GET') as sync:
-            board.locator('#refresh').click()
-        assert sync.value.status==200
         expect(board.locator('#new')).to_be_enabled()
         assert_expanded(board,tile)
         # Filtering out the card and back must not lose its retained expansion.
@@ -517,9 +756,6 @@ def review_checklist_acceptance(board,page,record,log):
     expect(board.locator('#feedback-approve')).to_be_disabled()
     # Refresh/reopen from the actual board, not just local checkbox state.
     close_detail(board)
-    with page.expect_response(lambda r:'/studio-taskboard-api/state' in r.url and r.request.method=='GET') as fresh:
-        board.locator('#refresh').click()
-    assert fresh.value.status==200
     expect(board.locator('#new')).to_be_enabled()
     detail(board,title)
     check_items(board,[True,False])
@@ -532,12 +768,29 @@ def review_checklist_acceptance(board,page,record,log):
     assert stale['priority']=='low'
     draft='Unsent test feedback survives stale checkbox conflict.'
     board.locator('#detail-feedback').fill(draft)
-    changed=api_write(page,stale,'',{'version':stale['version'],'priority':'high'},'PATCH')
-    assert changed['status']==200,changed
+    expect(board.locator('#new')).to_be_enabled()
+    expect(board.locator('#detail-feedback')).to_have_value(draft)
+    # A 1.5s automatic GET must not race this test's concurrency setup.
+    # Intercept the actual outbound checkbox PATCH, execute a second real
+    # authenticated owner PATCH at the same URL, then continue the original
+    # unchanged request to the real host (which now must return real 409).
+    concurrent=[]
+    pattern='**/studio-taskboard-api/cards/'+stale['id']+'?workspace=**'
+    def concurrent_owner(route):
+        if route.request.method!='PATCH':
+            route.fallback();return
+        version=route.request.post_data_json['version']
+        changed=route.fetch(post_data={'version':version,'priority':'high'})
+        concurrent.append((changed.status,version))
+        route.continue_()
+    page.route(pattern,concurrent_owner,times=1)
+    try:
+        checklist_patch(board,page,stale,1,409)
+    finally:page.unroute(pattern,concurrent_owner)
+    assert concurrent==[(200,stale['version'])],concurrent
     current=card_of(page,title)
     assert current['version']==stale['version']+1 and current['checklist']==partial_expected
     assert current['priority']=='high'
-    checklist_patch(board,page,stale,1,409)
     check_items(board,[True,False])
     expect(board.locator('#feedback-approve')).to_be_disabled()
     expect(board.locator('#detail-error')).to_be_visible()
@@ -652,6 +905,8 @@ def acceptance(browser,origin,login,log):
     page.on('pageerror',lambda x:faults.append(util.scrub(x)))
     fixture_network=[]
     page.on('request',lambda req:fixture_network.append(req.url) if 'example.invalid' in req.url else None)
+    watch_responses=[]
+    page.on('response',lambda r:watch_responses.append(r) if is_watch_request(r.request) else None)
     attestations={}
     try:
         page.goto(login,wait_until='domcontentloaded')
@@ -664,6 +919,10 @@ def acceptance(browser,origin,login,log):
         board=page.frame_locator('iframe[title="任务看板内容"]')
         expect(board.locator('#new')).to_be_enabled()
         empty_sizes=empty_baselines(board,page)
+        # The board can finish initial state before streaming headers arrive.
+        deadline=time.monotonic()+12
+        while not watch_responses and time.monotonic()<deadline:page.wait_for_timeout(100)
+        external_live_acceptance(browser,board,page,origin,log,watch_responses)
         first='Fixture success '+uuid.uuid4().hex[:5]
         before=read_calls(log)
         assert not board.locator('#priority,#priority-filter').count()
@@ -708,7 +967,7 @@ def acceptance(browser,origin,login,log):
         # Start by drag from todo to doing. Reuse the real existing session
         # explicitly selected for a new card, and apply its different effort.
         dragtitle='Fixture drag '+uuid.uuid4().hex[:5]
-        board.locator('#refresh').click()
+        expect(board.locator('#new')).to_be_enabled()
         dragprompt='  Use the supplied task facts only.\nPreserve line breaks.  '
         dragged=create(board,page,dragtitle,'fixture-success',effort='fixture-quick',session=done['sessionId'],prompt=dragprompt,legacy_description=LEGACY_DESC+' drag',legacy_priority='high')
         assert not calls_for(log,dragtitle)
@@ -743,7 +1002,7 @@ def acceptance(browser,origin,login,log):
         # Editing metadata in detail cannot change state or dispatch. The
         # explicit board action still runs the title-only ordinary prompt.
         detailtitle='Fixture detail '+uuid.uuid4().hex[:5]
-        board.locator('#refresh').click()
+        expect(board.locator('#new')).to_be_enabled()
         detailed=create(board,page,detailtitle,'fixture-success',prompt=' \n ',checklist=True,legacy_description=LEGACY_DESC+' detail',legacy_priority='normal')
         edit(board,detailtitle)
         board.locator('#execution-prompt').fill('  ')
@@ -763,7 +1022,6 @@ def acceptance(browser,origin,login,log):
         print('PASS: detail-only Start plus read-only status; no old task-flow controls, editor only changes metadata, explicit detail Start dispatches once.',flush=True)
         # Review cards expose no approval/rework shortcuts. Dragging to done
         # only opens the detail approval; it cannot mutate the status itself.
-        board.locator('#refresh').click()
         expect(board.locator('#new')).to_be_enabled()
         initial_order=assert_review_api_order(board,page,distinct=True)
         assert initial_order==[detaildone['id'],dragged_done['id'],done['id']],initial_order
@@ -809,7 +1067,7 @@ def acceptance(browser,origin,login,log):
         close_detail(board)
         # Dragging review→doing opens feedback; the underlying card, original
         # session, old attempt and status do not change before a send.
-        board.locator('#refresh').click()
+        expect(board.locator('#new')).to_be_enabled()
         expanded_drag=expand(board,detailtitle)
         expanded_drag.drag_to(board.locator('.lane[data-status="doing"]'))
         expect(board.locator('#detail')).to_be_visible()
@@ -978,7 +1236,7 @@ def acceptance(browser,origin,login,log):
         assert read_calls(log)==before_drag
         print('PASS: explicit feedback alone sends exact same-session new user request and returns to review; independent done→todo drag preserves logs and old attempt without a model call; remains pending for restart.',flush=True)
         failed='Fixture failure '+uuid.uuid4().hex[:5]
-        board.locator('#refresh').click()
+        expect(board.locator('#new')).to_be_enabled()
         initial_failure_prompt='Initial custom execution prompt.'
         create(board,page,failed,'fixture-failure',prompt=initial_failure_prompt,legacy_description=LEGACY_DESC+' retry')
         start(board,failed)
@@ -991,7 +1249,7 @@ def acceptance(browser,origin,login,log):
         # Explicit retry may select another model. It must create a new
         # durable attempt, retain the same linked session, and never replay
         # merely because the old card appeared in a refresh.
-        board.locator('#refresh').click()
+        expect(board.locator('#new')).to_be_enabled()
         edit(board,failed)
         board.locator('#model').select_option(json.dumps([provider,'fixture-success'],separators=(',',':')))
         board.locator('#reasoning').select_option('fixture-quick')
@@ -1012,7 +1270,7 @@ def acceptance(browser,origin,login,log):
         assert retried['description']==LEGACY_DESC+' retry'
         print('PASS: actual ordinary retry sends current title + raw Prompt but never old description, retains old storage and linked session, fresh UUID and selected model.',flush=True)
         waiting='Fixture waits '+uuid.uuid4().hex[:5]
-        board.locator('#refresh').click()
+        expect(board.locator('#new')).to_be_enabled()
         create(board,page,waiting,'fixture-waiting')
         start(board,waiting)
         pending=await_card(page,waiting,'waiting')
@@ -1170,4 +1428,4 @@ def run(tgz):
                 verify_official_user_messages(base,attestations)
             finally:browser.close()
 
-if __name__=='__main__':run(Path(sys.argv[1] if len(sys.argv)>1 else ROOT/'dsh-taskboard-studio-1.0.14.tgz').resolve())
+if __name__=='__main__':run(Path(sys.argv[1] if len(sys.argv)>1 else ROOT/'dsh-taskboard-studio-1.0.15.tgz').resolve())

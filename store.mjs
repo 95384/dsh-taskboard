@@ -156,6 +156,8 @@ function humanEvent(card, next, changed) {
 // second Studio process therefore cannot accept an already-used version.
 export class BoardStore {
   #db;
+  #changed = false;
+  #listeners = new Set();
   constructor(dataDir) {
     mkdirSync(dataDir, { recursive: true, mode: 0o700 });
     const file = join(dataDir, 'board.sqlite');
@@ -179,18 +181,45 @@ export class BoardStore {
     } catch (err) { this.close(); throw err; }
   }
 
-  close() { if (this.#db) { this.#db.close(); this.#db = null; } }
+  close() {
+    this.#listeners.clear();
+    if (this.#db) { this.#db.close(); this.#db = null; }
+  }
+
+  // Process-local invalidation only. The receiver should read a new snapshot;
+  // there is no card body, task content or user data in a notification.
+  // Independent SQLite connections are covered by periodic revisionRows reads.
+  subscribeChanges(listener) {
+    if (typeof listener !== 'function') throw new TypeError('Change listener must be a function.');
+    if (!this.#db) throw new Error('看板数据库已关闭。');
+    const subscription = () => listener();
+    this.#listeners.add(subscription);
+    return () => { this.#listeners.delete(subscription); };
+  }
+
+  #publishChanges() {
+    for (const listener of [...this.#listeners]) {
+      if (!this.#listeners.has(listener)) continue;
+      try { listener(); } catch { /* a committed mutation must remain successful */ }
+    }
+  }
 
   #tx(write, work) {
     let open = false;
     try {
       this.#db.exec(write ? 'BEGIN IMMEDIATE' : 'BEGIN');
       open = true;
+      this.#changed = false;
       const result = work();
+      const changed = write && this.#changed;
       this.#db.exec('COMMIT');
+      open = false;
+      this.#changed = false;
+      if (changed) this.#publishChanges(); // after COMMIT; callback may read SQLite
       return result;
     } catch (err) {
       if (open) try { this.#db.exec('ROLLBACK'); } catch { /* preserve the initial error */ }
+      this.#changed = false;
       if (err?.code === 'ERR_SQLITE_ERROR' && [5, 6].includes(err.errcode & 255))
         fail(503, '看板正在写入，请稍后重试。');
       throw err;
@@ -204,6 +233,7 @@ export class BoardStore {
 
   #event(id, at, text) {
     this.#db.prepare('INSERT INTO board_events(card_id, at, text) VALUES (?, ?, ?)').run(id, at, text);
+    this.#changed = true;
   }
 
   #find(workspace, id, version) {
@@ -244,6 +274,34 @@ export class BoardStore {
       }
       return cards;
     });
+  }
+
+  // Trusted host reads, not agent-facing capabilities. Global ordering is
+  // identical to listAll. Only three scalar values per card cross into JS,
+  // not its potentially large body or history. Every real mutation increments
+  // version, insertion/deletion changes the ordered set, and WAL reads reflect
+  // committed mutations by independent connections.
+  revisionRows(workspaceId) {
+    const scoped = workspaceId !== undefined;
+    const key = scoped ? workspaceKey(workspaceId) : undefined;
+    return this.#tx(false, () => this.#db.prepare(`
+      SELECT workspace, id, json_extract(body, '$.version') AS version
+      FROM board_cards ${scoped ? 'WHERE workspace = ?' : ''} ORDER BY rowid DESC
+    `).all(...(scoped ? [key] : [])).map(({ workspace, id, version }) => [workspace, id, version]));
+  }
+
+  // Reconciliation scans only pending attempts. These lightweight bodies are
+  // immutable snapshots for observation, and intentionally contain no history.
+  pendingExecutions(workspaceId) {
+    const scoped = workspaceId !== undefined;
+    const key = scoped ? workspaceKey(workspaceId) : undefined;
+    const phases = [...activePhases];
+    return this.#tx(false, () => this.#db.prepare(`
+      SELECT id, workspace, body FROM board_cards
+      WHERE ${scoped ? 'workspace = ? AND' : ''} json_extract(body, '$.execution.phase') IN (${phases.map(() => '?').join(',')})
+      ORDER BY rowid DESC
+    `).all(...(scoped ? [key, ...phases] : phases))
+      .map(({ id, workspace, body }) => ({ ...parseCard(body), id, workspaceId: workspace })));
   }
 
   create(workspace, fields) {
@@ -624,7 +682,8 @@ export class BoardStore {
     return this.#tx(true, () => {
       const card = this.#find(key, id, version);
       if (activeExecution(card)) fail(409, '尚未结束的执行不能删除。');
-      this.#db.prepare('DELETE FROM board_cards WHERE workspace = ? AND id = ?').run(key, id);
+      const deleted = this.#db.prepare('DELETE FROM board_cards WHERE workspace = ? AND id = ?').run(key, id);
+      if (deleted.changes > 0) this.#changed = true;
       return {};
     });
   }

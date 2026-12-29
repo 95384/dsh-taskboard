@@ -1,5 +1,6 @@
 // Host plugin for the local owner-only DSH taskboard plugin.
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { readFile, mkdir, realpath, lstat } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { BoardStore } from './store.mjs';
@@ -86,31 +87,88 @@ export function linkedEvent(store,workspaceId,sessionId,event){
   const c=matches[0];
   store.submitForReview(workspaceId,c.id,{version:c.version,note:'关联会话本轮正常结束，请人工核对结果。'});return true;
 }
-export function boardHandler(ctx,store,execution=new BoardExecution(ctx,store)){
+// The same authenticated route serves both Web and Desktop. The watch stream
+// contains only a fixed invalidation word, never task or session data. Actual
+// snapshots remain versioned owner reads; the client also reconciles regularly.
+function stateRevision(workspace,workspaces,sessions,rows){
+  return createHash('sha256').update(JSON.stringify([workspace,workspaces,sessions,rows])).digest('hex');
+}
+export function createBoardWatch(store){
+  const peers=new Set();
+  let closed=false;
+  const broadcast=()=>{for(const item of [...peers])item.send('data: change\n\n');};
+  const unsubscribe=store.subscribeChanges(broadcast);
+  return {
+    open(req,res,peer){
+      if(closed||peers.size>=16)throw error(503,'实时通知暂不可用。');
+      res.writeHead(200,{'Content-Type':'text/event-stream; charset=utf-8','Cache-Control':'no-store, no-transform',
+        'X-Content-Type-Options':'nosniff','X-Accel-Buffering':'no'});
+      let ended=false,timer;
+      const detach=()=>{
+        if(ended)return;
+        ended=true;peers.delete(item);clearInterval(timer);
+        res.off('close',detach);peer.signal?.removeEventListener('abort',detach);
+        if(!res.destroyed&&!res.writableEnded)res.end();
+      };
+      const item={send(text){
+        if(ended)return;
+        try{
+          // A stalled client never accumulates an unbounded event buffer.
+          if(res.destroyed||res.writableEnded||!res.write(text))detach();
+        }catch{detach();}
+      },close:detach};
+      peers.add(item);res.once('close',detach);peer.signal?.addEventListener('abort',detach,{once:true});
+      if(peer.signal?.aborted){detach();return;}
+      timer=setInterval(()=>item.send(': heartbeat\n\n'),12000);timer.unref?.();
+      item.send('data: change\n\n');
+    },
+    close(){if(closed)return;closed=true;unsubscribe();for(const item of [...peers])item.close();},
+  };
+}
+export function boardHandler(ctx,store,execution=new BoardExecution(ctx,store),watch=null){
   return async(req,res,peer)=>{
     try {
       const origin=localOrigin(ctx,req);
       if(!owned(peer)||!origin)throw error(403,'任务看板只允许通过本机回环地址访问');
       const u=new URL(req.url,'http://local.invalid'), p=u.pathname;
-      const projects=ctx.workspaceRegistry.list();
-      const workspaces=projects.map(w=>({id:w.id,title:w.title}));
-      const byWorkspace=new Map(workspaces.map(w=>[w.id,w]));
       const wid=u.searchParams.get('workspace')||'';
+      if(p==='/studio-taskboard-api/watch'&&req.method==='GET'){
+        // Custom header prevents simple cross-site requests from consuming
+        // stream slots. The private Desktop forwarder removes Origin, but
+        // same-origin browser fetches may also omit it for a GET.
+        if(req.headers['x-board-watch']!=='local'||
+          (req.headers.origin!==undefined&&req.headers.origin!==origin)||
+          (req.headers['sec-fetch-site']!==undefined&&req.headers['sec-fetch-site']!=='same-origin'))
+          throw error(403,'实时通知仅允许来自本实例页面。');
+        if(!watch)throw error(503,'实时通知暂不可用。');
+        return watch.open(req,res,peer);
+      }
+      if(p==='/studio-taskboard-api/state'&&req.method==='GET'){
+        await execution.synchronize(wid);
+        // The actual metadata is captured after passive proof reconciliation.
+        const projects=ctx.workspaceRegistry.list(), workspaces=projects.map(w=>({id:w.id,title:w.title}));
+        const byWorkspace=new Map(workspaces.map(w=>[w.id,w]));
+        const scoped=wid?[workspaceOf(ctx,wid)]:projects;
+        const sessions=scoped.flatMap(w=>sessionRows(ctx,w).map(session=>({...session,workspaceId:w.id})));
+        const known=u.searchParams.get('known');
+        if(known&&/^[0-9a-f]{64}$/.test(known)){
+          const compact=stateRevision(wid,workspaces,sessions,store.revisionRows(wid||undefined));
+          if(known===compact)return json(res,200,{unchanged:true,revision:compact});
+        }
+        const cards=(wid?store.list(wid):store.listAll()).map(card=>{
+          const workspaceId=wid||card.workspaceId,w=byWorkspace.get(workspaceId);
+          return {...card,workspaceId,workspaceTitle:w?.title??('已移除的工作区 · '+String(workspaceId).slice(0,12)),workspaceAvailable:Boolean(w)};
+        });
+        // Recompute from the actual returned snapshot: an external SQLite
+        // writer may have committed between the compact read and list().
+        const revision=stateRevision(wid,workspaces,sessions,cards.map(c=>[c.workspaceId,c.id,c.version]));
+        return json(res,200,{workspace:wid,workspaces,sessions,cards,revision});
+      }
+      const projects=ctx.workspaceRegistry.list(), byWorkspace=new Map(projects.map(w=>[w.id,w]));
       const decorate=(card,workspaceId=card.workspaceId)=>{
         const w=byWorkspace.get(workspaceId);
         return {...card,workspaceId,workspaceTitle:w?.title??('已移除的工作区 · '+String(workspaceId).slice(0,12)),workspaceAvailable:Boolean(w)};
       };
-      if(p==='/studio-taskboard-api/state'&&req.method==='GET'){
-        await execution.synchronize(wid);
-        // Owner-visible tasks across all workspaces by default. The actual SQLite workspace key is
-        // authoritative. Explicit scope is retained for native draft validation and old callers.
-        if(wid){
-          const w=workspaceOf(ctx,wid);
-          return json(res,200,{workspace:w.id,workspaces,sessions:sessionRows(ctx,w).map(session=>({...session,workspaceId:w.id})),cards:store.list(w.id).map(card=>decorate(card,w.id))});
-        }
-        const sessions=projects.flatMap(w=>sessionRows(ctx,w).map(session=>({...session,workspaceId:w.id})));
-        return json(res,200,{workspace:'',workspaces,sessions,cards:store.listAll().map(card=>decorate(card))});
-      }
       const detail=/^\/studio-taskboard-api\/cards\/([\w-]+)\/detail$/.exec(p);
       if(detail&&req.method==='GET'){
         if(!wid)throw error(400,'请明确选择工作区。');
@@ -162,9 +220,9 @@ export async function apply(ctx){
   if((await lstat(dir)).isSymbolicLink()||await realpath(dir)!==dir)throw Error('看板数据路径不能是符号链接。');
   // A package reinstall must retain the existing database.
   const store=new BoardStore(dir);
-  const execution=new BoardExecution(ctx,store);
-  ctx.effect(()=>()=>{execution.close();store.close();},'studio: execution and database');
-  ctx.effect(()=>ctx.webServer.register({kind:'prefix',path:'/studio-taskboard-api',auth:'required',handler:boardHandler(ctx,store,execution)}),'studio: owner API');
+  const execution=new BoardExecution(ctx,store),watch=createBoardWatch(store);
+  ctx.effect(()=>()=>{watch.close();execution.close();store.close();},'studio: execution and database');
+  ctx.effect(()=>ctx.webServer.register({kind:'prefix',path:'/studio-taskboard-api',auth:'required',handler:boardHandler(ctx,store,execution,watch)}),'studio: owner API');
   ctx.effect(()=>ctx.webServer.register({kind:'prefix',path:'/studio-taskboard',auth:'required',handler:async(req,res,peer)=>{
     if(!owned(peer)||!localOrigin(ctx,req))return json(res,403,{error:'任务看板只允许通过本机回环地址访问'});
     if(!['GET','HEAD'].includes(req.method))return json(res,405,{error:'仅支持读取'});

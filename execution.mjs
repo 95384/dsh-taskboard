@@ -165,7 +165,7 @@ export class BoardExecution {
   close(){this.lifetime.abort();}
   key(w,id){return JSON.stringify([w,id]);}
   card(w,id){const c=this.store.list(w).find(c=>c.id===id);if(!c)throw fail(404,'任务不存在。');return c;}
-  attemptCards(sessionId){return this.store.listAll().filter(c=>c.sessionId===sessionId&&c.execution&&PENDING.has(c.execution.phase));}
+  attemptCards(sessionId){return this.store.pendingExecutions().filter(c=>c.sessionId===sessionId);}
   phase(c,phase,error){
     if(!c.execution||!PENDING.has(c.execution.phase))return c;
     try{return this.store.setExecutionPhase(c.workspaceId,c.id,c.execution.id,phase,error);}
@@ -264,7 +264,7 @@ export class BoardExecution {
     return run;
   }
   async synchronize(workspaceId){
-    const rows=this.store.listAll().filter(c=>(!workspaceId||c.workspaceId===workspaceId)&&PENDING.has(c.execution?.phase));
+    const rows=this.store.pendingExecutions(workspaceId||undefined);
     // Keep the aggregate read bounded and avoid unbounded concurrent cold log reads.
     for(let i=0;i<rows.length;i+=4)await Promise.all(rows.slice(i,i+4).map(c=>this.syncCard(c)));
   }

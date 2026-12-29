@@ -1,3 +1,76 @@
+# v1.0.15 实时同步与满高度看板
+
+开发前读取 GitHub 固定提交 `f0e9458f5092f659c3f5cddcc676ca0ac002a2b1`（v1.0.14），
+与上一交付 31/31 文件逐字节一致。主刷新按钮与常态同步时间移除，
+仅网络失败/执行错误仍有提示；模型目录和详情清单的异常恢复入口保留。
+四列自适应剩余视口高度，各列内容独立竖向滚动，窄窗横向滚动，空状态与折叠卡保持42px。
+
+## 实时同步技术依据
+
+官方固定源码 [Web Server 子系统](https://github.com/deepseek-ai/deepseek-harness/blob/a27af8b2726eccfcbdbffc1c79b5100248bb81bc/docs/subsystems/web-server.md)
+明确 route 可保持 HTTP SSE 输出并绕过 SSE 压缩；[Desktop scheme](https://github.com/deepseek-ai/deepseek-harness/blob/a27af8b2726eccfcbdbffc1c79b5100248bb81bc/apps/desktop/src/main.ts)
+支持 streaming，[HTTP forwarder](https://github.com/deepseek-ai/deepseek-harness/blob/a27af8b2726eccfcbdbffc1c79b5100248bb81bc/apps/desktop/src/web-document.ts)
+转发认证请求和 response.body。实际新增 owner-only SSE watch，固定 change 标记不包含卡片内容，心跳/断线重连、
+关闭/隐藏停止订阅，最多16个连接、缓冲压力下关闭；提交后通知（读、无变化、未提交/回滚不通知）。
+认证同源自定义读标头；真实快照仍走既有版本与权限检查。浏览器可见时每约1.5秒补偿条件 GET
+（合成任务状态证明、外部 SQLite 进程、工作区/会话元信息变化也可同步），未变化仅返回 revision。
+串行、超时与退避、无模型调用、不自动派发；用户操作期间不会应用并发旧读或重建正在拖动的卡片。
+按稳定键更新实际有变化的节点，保留展开、滚动、搜索、详情草稿和编辑冲突保护。
+SQLite schema 保持 v1；待执行查询不加载完整历史。未修改或安装上游 DSH。
+
+## 本版测试
+
+独立 Linux x64、Node.js 24.24.0、官方 DSH npm 0.4.0-rc.1、Chromium；
+临时 profile、工作区、本地确定性合成模型，无用户真实数据或外部模型调用。
+
+- Node **69/69**（store 46/46）：post-commit 通知、回滚/空操作不发通知，另 SQLite 连接版本变化可见；
+  轻量 pending 查询不加载历史；认证 watch 仅固定失效事件，未认证或非同源标记拒绝。
+  条件快照未变化不调用完整 listAll，创建/修改/删除及 workspace/session 标题变化更新版本。
+  原任务状态机、去重、权限及纯模型消息回归。
+- 官方 Desktop 实际 credential-provider + loopback HTTP **4/4**；模拟正式 Desktop 源头转发，
+  真实流式读初始及提交后第二条 change 帧，不合规凭据/标记拒绝。此项不是用户真实 Electron 运行。
+- Markdown Chromium **PASS**：危险 HTML/链接/图片不执行，零外部请求。
+
+- 独立 Chromium 完整 fixture **PASS（退出码 0，27 次业务 HTTP 写入，5 次模拟派发，无真实模型）**。
+  /watch 不可用（模拟404）条件 GET 保底、外部新增/修改/移列自动显示，稳定 DOM 与滚动、展开、
+  详情反馈草稿、编辑数据不丢，旧版本和未确认清单写入仍保护，网络故障/断线自动恢复。
+  实测 1200×740、1200×520、820×600、760×420、360×740、360×440 六个窗口，
+  四列满高、窄窗横向独立浏览、无整页溢出、折叠卡/空态42px。长列滚动及真实拖放、原所有功能回归。
+  专门回归同一离屏聚焦卡被外部改变、标题节点真实重建，焦点/展开/scrollTop=0 保持、不跳入视图。
+  额外通过模拟 document.visibilityState 为 hidden + 真实 visibilitychange 事件覆盖暂停分支：
+  隐藏2.6秒零 GET、零写、焦点/online 也不恢复；恢复 visible 后1.2秒内 GET 并显示外部新增任务。
+  此可见性分支为 headless fixture 模拟，不声称真实 Windows 窗口隐藏测试。
+
+- 正式官方 DSH 0.4.0-rc.1 + Chromium，实际安装确切最终 v1.0.15 TGZ **完整 EXIT 0**。
+  原生 iframe 1080×820、760×612、620×552 三档全部四列从工具栏铺满剩余高度、空42px，无 body 竖滚。
+  已登录 iframe 的实际 SSE 200 event-stream 与自定义标头，经独立真实已授权流探针确认首帧及真实 owner
+  持久化提交后的下一 change 帧；无认证/标头拒绝。外部任务创建、状态/Prompt 更新自动显示。
+  对实际 GET 请求模拟传输失败：旧卡保留、禁写、恢复网络后自动显示服务器的变化。
+  另一真实同登录标签阻断 watch，认证条件 GET 仍自动显示外部新增和删除。
+  32 余临时任务实际制造独立纵滚；同一已聚焦并展开卡外部变化重建，最初发现焦点导致跳滚，
+  修正后严格验证两列滚动原位置100/60px保持±2px、列头/展开保持，对无关实时推送保留未保存
+  editor 内容且精确保存。真实并发 owner 写入后的 checkbox HTTP409 与草稿回滚、真实清单、纯消息、
+  反复重开、返工、失败重试、等待取消、安全 Markdown、完整 official Host 重启全部回归。
+  独立读取实际持久化10条 model fixture user/message，每UUID一次、逐字匹配，无额外模型派发或外部费用。
+  正式 Electron Windows 外壳未运行；Desktop认证的真实流式 HTTP 测试见上。
+
+包校验：最终 TGZ 的 17/17 运行文件与源码逐字一致，SHA1
+`dab30a9dfdad227e34b95ed7432d11efd3287f45`。
+
+## 复验本版
+
+```sh
+node --test tests/store.test.mjs tests/host-policy.test.mjs tests/client-execution.test.mjs tests/execution.test.mjs
+npm pack --ignore-scripts
+python tests/markdown-render-smoke.py
+python tests/frontend-ui-smoke.py
+python tests/native-execution-smoke.py ./dsh-taskboard-studio-1.0.15.tgz
+```
+
+正式 Desktop HTTP 专项及依赖准备见历史验证记录。
+
+---
+
 # v1.0.14 创建/编辑清单只录入文本，移除优先级界面
 
 开发前读取 GitHub 固定提交 `01bb9a6233b8fe2e8eefd89df39a8ffe9ca11f4f`（v1.0.13），

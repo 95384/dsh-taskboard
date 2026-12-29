@@ -33,7 +33,11 @@ const stages = {
 const insideHarness = window.parent !== window;
 let data = {cards:[],sessions:[],workspaces:[]};
 let loading = true, loaded = false, changing = false, current = null, initial = '', conflict = false;
-let drag = null, refreshTicket = 0;
+let drag = null, refreshTicket = 0, readFlight = null, revision = '', snapshotSignature = '';
+let syncError = '', syncFailures = 0, syncTimer = null, syncDue = Infinity;
+let watchController = null, watchTimer = null, watchFailures = 0, pointerHeld = false, pageSuspended = false;
+const laneNodes = new Map();
+const visiblePage = () => !pageSuspended && document.visibilityState === 'visible';
 const expandedCards = new Set();
 const cardKey = c => JSON.stringify([c.workspaceId,c.id]);
 let detailRef = null, detailSignature = '', suppressClickUntil = 0, suppressClickKey = '', checklistSaving = false;
@@ -130,10 +134,10 @@ const editable = c => Boolean(c?.workspaceAvailable && projectExists(c.workspace
 const workspaceTitle = c => c.workspaceTitle || data.workspaces.find(w => w.id === c.workspaceId)?.title || c.workspaceId || '未知项目';
 const editorWorkspace = () => current ? current.workspaceId : el('workspace').value;
 const scopedSessions = wid => data.sessions.filter(s => s.workspaceId === wid);
-const titleFocus = (id, wid) => [...document.querySelectorAll('.card-title')].find(b => {
+const titleFocus = (id, wid, preventScroll=false) => [...document.querySelectorAll('.card-title')].find(b => {
   const d = b.closest('.card').dataset;
   return d.id === id && d.workspace === wid;
-})?.focus();
+})?.focus({preventScroll});
 const selectOption = (value, label) => new Option(label, value);
 const notify = message => { el('announce').textContent = message; };
 function notice(where, message = '') {
@@ -142,7 +146,6 @@ function notice(where, message = '') {
   n.hidden = !message;
 }
 function controlState() {
-  el('refresh').disabled = loading || changing;
   el('new').disabled = !loaded || !data.workspaces.length || loading || changing;
   el('workspace').disabled = !!current || loading || changing || data.workspaces.length === 1;
   const blocked = changing || loading || conflict || !loaded || (current && !editable(current));
@@ -153,19 +156,21 @@ function controlState() {
   el('lanes').setAttribute('aria-busy', String(loading || changing));
   controlDetail();
 }
-async function api(path, method = 'GET', body, workspaceId) {
+async function api(path, method = 'GET', body, workspaceId, readOptions) {
   const url = new URL('/studio-taskboard-api/' + path, location.origin);
   if (method !== 'GET' || workspaceId) {
     if (!workspaceId || !projectExists(workspaceId)) throw new Error('所属项目不可用，请刷新后重试。');
     url.searchParams.set('workspace', workspaceId);
   }
   const opts = {method, credentials:'same-origin', cache:'no-store'};
+  if(readOptions?.signal)opts.signal=readOptions.signal;
+  if(readOptions?.known)url.searchParams.set('known',readOptions.known);
   if (body !== undefined) {
     opts.headers = {'Content-Type':'application/json','X-Board-Request':'local'};
     opts.body = JSON.stringify(body);
   }
   let res;
-  try { res = await fetch(url, opts); } catch { throw new Error('无法连接看板插件，请检查 DSH 服务后刷新。'); }
+  try { res = await fetch(url, opts); } catch(err) { if(readOptions?.signal?.aborted)throw err; throw new Error('无法连接看板插件，请检查 DSH 服务。'); }
   const result = await res.json().catch(() => null);
   if (!res.ok) {
     const e = new Error(typeof result?.error === 'string' ? result.error : '请求失败（HTTP ' + res.status + '）。');
@@ -199,38 +204,154 @@ function renderSessions(keep = null) {
   el('session').disabled = !wid || current?.status === 'done' || blockedFields(current) || !!current?.execution?.sessionId;
   sessionAction();
 }
-async function refresh() {
-  const ticket = ++refreshTicket;
-  loading = true;
-  controlState();
-  el('sync-indicator').textContent = '正在读取…';
-  try {
-    const state = await api('state');
-    if (ticket !== refreshTicket) return;
-    if (!Array.isArray(state?.cards)) throw new Error('返回的看板数据格式不正确。');
-    data = {cards:state.cards, sessions:Array.isArray(state.sessions) ? state.sessions : [], workspaces:Array.isArray(state.workspaces) ? state.workspaces : []};
-    loaded = true;
-    if (el('editor').open && current) {
-      const fresh = data.cards.find(c => c.id === current.id && c.workspaceId === current.workspaceId);
-      if (!fresh || fresh.version !== current.version || !editable(current)) {
-        conflict = true;
-        notice('form-error','任务已更新或项目不可用。请复制需要保留的修改，关闭详情后重新打开。');
-      }
-      sessionAction();
-    } else if (el('editor').open && !current) {
-      const selected = el('session').value, previous = editorWorkspace();
-      renderProject(); renderSessions(previous === editorWorkspace() ? selected : null);
-    }
-    notice('page-error',bridgeError);
-    el('sync-indicator').textContent = '已同步 ' + new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit'}).format(new Date());
-  } catch (err) {
-    if (ticket !== refreshTicket) return;
-    loaded = false;
-    notice('page-error', err.message + ' 可点击刷新重试。');
-    el('sync-indicator').textContent = '未同步';
-  } finally {
-    if (ticket === refreshTicket) { loading = false; render(); controlState(); }
+// Routine reads do not put the board into a loading mode. A changed snapshot
+// may update other cards while an editor is open, but never overwrites a draft.
+// A write, active gesture or confirmation invalidates concurrent passive reads.
+function abandonBackgroundRead() {
+  if(readFlight?.background) {
+    ++refreshTicket;readFlight.controller.abort();readFlight=null;
+    if(loading){loading=false;controlState();}
   }
+}
+function interactionBusy(){return changing||!!drag||pointerHeld||el('confirm').open;}
+function scheduleSync(ms=0) {
+  if(!visiblePage())return;
+  const due=performance.now()+ms;
+  if(syncTimer!==null&&syncDue<=due)return;
+  if(syncTimer!==null)clearTimeout(syncTimer);
+  syncDue=due;
+  syncTimer=setTimeout(async()=>{
+    syncTimer=null;syncDue=Infinity;
+    if(!visiblePage())return;
+    if(interactionBusy()||readFlight){scheduleSync(350);return;}
+    await refresh({background:true});
+    scheduleSync(syncFailures?Math.min(12000,1500*2**Math.min(syncFailures-1,3)):1500);
+  },ms);
+}
+function reportSyncError(message) {
+  const previous=syncError;
+  syncError=message;
+  for(const id of ['page-error',...(el('detail').open?['detail-error']:[]),...(el('editor').open?['form-error']:[])]) {
+    const n=el(id);
+    if(n.hidden||n.textContent===previous||id==='page-error')notice(id,message);
+  }
+}
+function clearSyncError() {
+  if(!syncError)return;
+  for(const id of ['page-error','detail-error','form-error']) {
+    if(el(id).textContent===syncError)notice(id,id==='page-error'?bridgeError:'');
+  }
+  syncError='';
+}
+function repairOpenEditor(previous,next) {
+  if(!el('editor').open)return;
+  if(current) {
+    const actual=data.cards.find(c=>c.id===current.id&&c.workspaceId===current.workspaceId);
+    if(!actual||actual.version!==current.version||!editable(actual)) {
+      conflict=true;notice('form-error','任务已更新或项目不可用。请保留未保存的内容，关闭详情后重新打开。');
+    }
+    // Do not rebuild the user's form on unrelated card updates.
+    if(JSON.stringify(previous.sessions)!==JSON.stringify(next.sessions))sessionAction();
+  } else if(JSON.stringify(previous.workspaces)!==JSON.stringify(next.workspaces)||
+            JSON.stringify(previous.sessions)!==JSON.stringify(next.sessions)) {
+    const selected=el('session').value,project=editorWorkspace();
+    if(JSON.stringify(previous.workspaces)!==JSON.stringify(next.workspaces))renderProject();
+    renderSessions(project===editorWorkspace()?selected:null);
+  }
+}
+async function refresh({background=false}={}) {
+  if(background&&(readFlight||interactionBusy()||!visiblePage()))return;
+  if(readFlight){++refreshTicket;readFlight.controller.abort();readFlight=null;}
+  const ticket=++refreshTicket,controller=new AbortController();
+  const known=loaded?revision:'',wasLoaded=loaded;
+  readFlight={controller,background,ticket};
+  // Startup, reconnection, explicit recovery and writes may block controls;
+  // a healthy periodic read never disables the current interaction.
+  if(!background||!loaded){loading=true;controlState();}
+  const deadline=setTimeout(()=>controller.abort(),6000);
+  let redraw=false;
+  try {
+    const state=await api('state','GET',undefined,undefined,{known,signal:controller.signal});
+    if(ticket!==refreshTicket)return;
+    if(background&&(interactionBusy()||!visiblePage())){scheduleSync(250);return;}
+    if(state?.unchanged===true) {
+      if(!known||state.revision!==known||!wasLoaded)throw new Error('服务器未返回可确认的看板状态。');
+    } else {
+      if(!Array.isArray(state?.cards))throw new Error('返回的看板数据格式不正确。');
+      const next={cards:state.cards,sessions:Array.isArray(state.sessions)?state.sessions:[],workspaces:Array.isArray(state.workspaces)?state.workspaces:[]};
+      const candidate=typeof state.revision==='string'&&/^[0-9a-f]{64}$/.test(state.revision)?state.revision:'';
+      const signature=candidate||JSON.stringify(next);
+      if(signature!==snapshotSignature||!wasLoaded) {
+        const previous=data;data=next;redraw=true;repairOpenEditor(previous,next);
+      }
+      revision=candidate;snapshotSignature=signature;
+    }
+    loaded=true;syncFailures=0;clearSyncError();
+    if(!wasLoaded)redraw=true;
+    if(bridgeError&&el('page-error').hidden)notice('page-error',bridgeError);
+  } catch(err) {
+    if(ticket!==refreshTicket)return;
+    if(background&&(!visiblePage()||interactionBusy()))return;
+    loaded=false;syncFailures++;
+    reportSyncError((controller.signal.aborted?'看板同步超时。':err?.message||'看板同步失败。')+' 将自动重连，恢复前暂不可修改。');
+    if(wasLoaded)redraw=true;
+  } finally {
+    clearTimeout(deadline);
+    if(ticket===refreshTicket) {
+      readFlight=null;loading=false;
+      if(redraw)render();else controlState();
+      scheduleSync(syncFailures?Math.min(12000,1500*2**Math.min(syncFailures-1,3)):1500);
+    }
+  }
+}
+// HTTP SSE is an authenticated, data-free invalidation channel. A failed,
+// buffered or unsupported stream never prevents the small conditional GETs.
+function stopWatch() {
+  if(watchTimer!==null){clearTimeout(watchTimer);watchTimer=null;}
+  if(watchController){const old=watchController;watchController=null;old.abort();}
+}
+function ensureWatch(delay=0) {
+  if(!visiblePage()||watchController||watchTimer!==null)return;
+  watchTimer=setTimeout(async()=>{
+    watchTimer=null;if(!visiblePage())return;
+    const controller=new AbortController();watchController=controller;
+    let timer,reader,buffer='';
+    const arm=ms=>{clearTimeout(timer);timer=setTimeout(()=>controller.abort(),ms);};
+    try {
+      arm(6000);
+      const url=new URL('/studio-taskboard-api/watch',location.origin);
+      const res=await fetch(url,{credentials:'same-origin',cache:'no-store',headers:{'X-Board-Watch':'local'},signal:controller.signal});
+      if(!res.ok||!res.body||!res.headers.get('content-type')?.includes('text/event-stream'))throw new Error('Watch unavailable');
+      reader=res.body.getReader();const decoder=new TextDecoder();
+      while(visiblePage()&&watchController===controller) {
+        arm(30000);
+        const part=await reader.read();if(part.done)break;
+        watchFailures=0;
+        buffer+=decoder.decode(part.value,{stream:true});
+        if(buffer.length>8192)throw new Error('Watch frame too large');
+        let boundary;
+        while((boundary=buffer.indexOf('\n\n'))>=0) {
+          const frame=buffer.slice(0,boundary);buffer=buffer.slice(boundary+2);
+          if(frame.split('\n').includes('data: change'))scheduleSync(60);
+        }
+      }
+    }catch{/* periodic conditional reads remain the compatibility fallback */}
+    finally{
+      clearTimeout(timer);try{await reader?.cancel();}catch{}
+      if(watchController===controller){
+        watchController=null;watchFailures++;
+        ensureWatch(Math.min(30000,2000*2**Math.min(watchFailures-1,4)));
+      }
+    }
+  },delay);
+}
+function resumeLive() {
+  if(!visiblePage())return;
+  scheduleSync(0);ensureWatch();
+}
+function pauseLive() {
+  if(syncTimer!==null)clearTimeout(syncTimer);
+  syncTimer=null;syncDue=Infinity;stopWatch();abandonBackgroundRead();
 }
 function stateDate(value, full = false) {
   if (!value) return '';
@@ -341,12 +462,12 @@ function renderCard(c) {
   a.addEventListener('dragstart', e => {
     if(actionOrigin){ actionDrag=true;e.preventDefault();return; }
     if (!editable(c) || !allowedTargets(c).length || !loaded || changing || !e.dataTransfer) { e.preventDefault(); return; }
-    drag = c;
+    abandonBackgroundRead();drag = c;
     e.dataTransfer.effectAllowed = 'move';
     e.dataTransfer.setData('text/plain',c.id);
     a.classList.add('dragging');
   });
-  a.addEventListener('dragend', () => { suppressClickUntil = performance.now()+200; suppressClickKey=key; drag = null; a.classList.remove('dragging'); clearOver(); });
+  a.addEventListener('dragend', () => { suppressClickUntil = performance.now()+200; suppressClickKey=key; drag = null; pointerHeld=false;a.classList.remove('dragging'); clearOver(); scheduleSync(0); });
   a.addEventListener('click', e => {
     if (e.defaultPrevented || suppressClickKey===key&&performance.now()<suppressClickUntil || e.target.closest('button,a,input,textarea,select,label') ||
         window.getSelection()?.toString()) return;
@@ -355,6 +476,30 @@ function renderCard(c) {
   return a;
 }
 function clearOver() { document.querySelectorAll('.lane.over').forEach(n => n.classList.remove('over')); }
+function getLane(id,stage) {
+  let entry=laneNodes.get(id);
+  if(entry)return entry;
+  const lane=node('section','lane');lane.dataset.status=id;lane.setAttribute('aria-labelledby','stage-'+id);
+  const header=node('div','lane-head'),heading=node('h2','',stage.label),count=node('span','count');
+  heading.id='stage-'+id;header.append(node('span','state-dot'),heading,count);
+  const stack=node('div','cards'),empty=node('div','lane-empty'),emptyText=node('span');
+  const create=btn('＋ 创建待办','plain',()=>openEditor(null));
+  empty.append(emptyText,create);lane.append(header,stack,empty);
+  const allowed=()=>drag&&allowedTargets(drag).includes(id)&&!changing&&loaded&&!(drag.status==='todo'&&dispatching);
+  lane.addEventListener('dragover',e=>{
+    if(!allowed())return;e.preventDefault();e.dataTransfer.dropEffect='move';clearOver();lane.classList.add('over');
+  });
+  lane.addEventListener('dragleave',e=>{if(!lane.contains(e.relatedTarget))lane.classList.remove('over');});
+  lane.addEventListener('drop',e=>{
+    if(!allowed())return;e.preventDefault();const c=drag;drag=null;pointerHeld=false;clearOver();void move(c,id);scheduleSync(0);
+  });
+  entry={lane,count,stack,empty,emptyText,create,cards:new Map()};laneNodes.set(id,entry);el('lanes').append(lane);
+  return entry;
+}
+function cardRenderSignature(c) {
+  const session=c.sessionId&&scopedSessions(c.workspaceId).find(s=>s.id===c.sessionId);
+  return JSON.stringify([c,editable(c),workspaceTitle(c),session?.title||'',!!session,modelLabel(c.modelSelection)]);
+}
 function render() {
   if(loaded) {
     const present=new Set(data.cards.map(cardKey));
@@ -362,44 +507,34 @@ function render() {
   }
   const focused=document.activeElement?.closest('.card-title');
   const focusCard=focused?.closest('.card')?.dataset;
-  const term = el('search').value.trim().toLowerCase();
-  const filtered = !!term;
-  const visible = data.cards.filter(c => !term || (c.title + '\n' + (c.executionPrompt || '')).toLowerCase().includes(term));
-  el('project-count').textContent = loaded ? '全部项目 · ' + data.workspaces.length + ' 个可用' : '全部项目';
-  el('reset').hidden = !filtered;
-  const lanes = Object.entries(stages).map(([id,stage]) => {
-    const cards = visible.filter(c => c.status === id);
-    const lane = node('section','lane');
-    lane.dataset.status = id;
-    lane.setAttribute('aria-labelledby','stage-' + id);
-    const header = node('div','lane-head'), h = node('h2','',stage.label);
-    h.id = 'stage-' + id;
-    header.append(node('span','state-dot'),h,node('span','count',String(cards.length)));
-    lane.append(header);
-    if (cards.length) {
-      const stack = node('div','cards');
-      stack.append(...cards.map(renderCard)); lane.append(stack);
-    } else {
-      const empty = node('div','lane-empty');
-      empty.append(node('span','', !loaded ? '暂未加载' : filtered ? '没有匹配的任务' : stage.empty));
-      if (!filtered && id === 'todo' && loaded && data.workspaces.length) empty.append(btn('＋ 创建待办','plain',() => openEditor(null)));
-      lane.append(empty);
+  const horizontal=el('lanes').scrollLeft;
+  const term=el('search').value.trim().toLowerCase(),filtered=!!term;
+  const visible=data.cards.filter(c=>!term||(c.title+'\n'+(c.executionPrompt||'')).toLowerCase().includes(term));
+  el('project-count').textContent=loaded?'全部项目 · '+data.workspaces.length+' 个可用':'全部项目';
+  el('reset').hidden=!filtered;
+  for(const [id,stage] of Object.entries(stages)) {
+    const entry=getLane(id,stage),cards=visible.filter(c=>c.status===id),scroll=entry.stack.scrollTop;
+    entry.count.textContent=String(cards.length);
+    entry.stack.hidden=!cards.length;entry.empty.hidden=!!cards.length;
+    entry.emptyText.textContent=!loaded?'暂未加载':filtered?'没有匹配的任务':stage.empty;
+    entry.create.hidden=filtered||id!=='todo'||!loaded||!data.workspaces.length;
+    const nextCards=new Map(),nextNodes=[];
+    for(const c of cards) {
+      const key=cardKey(c),signature=cardRenderSignature(c),old=entry.cards.get(key);
+      const row=old?.signature===signature?old:{signature,node:renderCard(c)};
+      nextCards.set(key,row);nextNodes.push(row.node);
     }
-    const allowed = () => drag && allowedTargets(drag).includes(id) && !changing && loaded && !(drag.status === 'todo' && dispatching);
-    lane.addEventListener('dragover',e => {
-      if (!allowed()) return;
-      e.preventDefault(); e.dataTransfer.dropEffect = 'move'; clearOver(); lane.classList.add('over');
-    });
-    lane.addEventListener('dragleave',e => { if (!lane.contains(e.relatedTarget)) lane.classList.remove('over'); });
-    lane.addEventListener('drop',e => {
-      if (!allowed()) return;
-      e.preventDefault(); const c = drag; drag = null; clearOver(); void move(c,id);
-    });
-    return lane;
-  });
-  el('lanes').replaceChildren(...lanes);
-  renderDetail(); controlState();
-  if(focusCard&&!el('detail').open&&!el('editor').open&&!el('confirm').open)titleFocus(focusCard.id,focusCard.workspace);
+    // Reuse already mounted nodes and do not detach unaffected cards. Insert
+    // only genuinely changed/moved rows, retaining scroll and selection.
+    for(let i=0;i<nextNodes.length;i++)if(entry.stack.children[i]!==nextNodes[i])
+      entry.stack.insertBefore(nextNodes[i],entry.stack.children[i]||null);
+    while(entry.stack.children.length>nextNodes.length)entry.stack.lastElementChild.remove();
+    entry.cards=nextCards;entry.stack.scrollTop=scroll;
+  }
+  el('lanes').scrollLeft=horizontal;
+  renderDetail();controlState();
+  if(focusCard&&!focused?.isConnected&&!el('detail').open&&!el('editor').open&&!el('confirm').open)
+    titleFocus(focusCard.id,focusCard.workspace,true);
 }
 function updateChecks() {
   const rows=[...el('checklist').children];
@@ -536,7 +671,7 @@ el('reasoning').addEventListener('change',() => updateEffort(selectedModel()));
 el('refresh-models').addEventListener('click',requestModels);
 async function mutate(workspaceId, path, method, body, message, inEditor = false, focusId = '') {
   if (changing || !loaded || !projectExists(workspaceId)) return;
-  changing = true; controlState();
+  abandonBackgroundRead(); changing = true; controlState();
   const where = inEditor ? 'form-error' : el('detail').open ? 'detail-error' : 'page-error';
   bridgeError = ''; notice(where);
   let result;
@@ -722,7 +857,8 @@ el('detail-open-session').addEventListener('click',()=>{const c=detailCard();if(
 // Actual exchange only; old annotation/audit history remains separate and unchanged.
 function renderMessages(c) {
   const list=el('detail-messages');
-  const nearBottom=list.scrollHeight-list.clientHeight-list.scrollTop<35;
+  const previousScroll=list.scrollTop;
+  const nearBottom=list.scrollHeight-list.clientHeight-previousScroll<35;
   const rows=[];
   for(const handoff of c.handoffs||[]) if(typeof handoff.text==='string') rows.push({
     role:'assistant',at:handoff.at,text:handoff.text,label:handoff.truncated?'DSH 最终回复（节选）':'DSH 最终回复'
@@ -745,7 +881,7 @@ function renderMessages(c) {
     li.append(meta,bubble);return li;
   }));
   if(!rows.length)list.append(node('li','chat-empty','暂无评论或已记录的回复。可打开关联会话查看实际内容。'));
-  if(nearBottom)list.scrollTop=list.scrollHeight;
+  list.scrollTop=nearBottom?list.scrollHeight:previousScroll;
 }
 function openFeedback(c) {
   if(!el('detail').open)openDetail(c);
@@ -788,7 +924,7 @@ async function saveDetailChecklist(rendered,index,input) {
   if(desired===old)return;
   const checklist=c.checklist.map((item,i)=>({text:item.text,done:i===index?desired:item.done===true}));
   const shouldFocus=document.activeElement===input;
-  checklistSaving=true;changing=true;notice('detail-error');notice('detail-action-status');controlState();
+  abandonBackgroundRead();checklistSaving=true;changing=true;notice('detail-error');notice('detail-action-status');controlState();
   try {
     const result=await api(cardPath(c),'PATCH',{version:c.version,checklist},c.workspaceId);
     if(result?.id!==c.id||result.workspaceId!==c.workspaceId||!Number.isSafeInteger(result.version)||
@@ -865,7 +1001,7 @@ el('detail-feedback').addEventListener('input',controlDetail);
 el('feedback-form').addEventListener('submit',async e=>{
   e.preventDefault();const c=detailCard(), text=el('detail-feedback').value;
   if(!canRework(c)||!text.trim()||changing||loading||!loaded||dispatching)return;
-  changing=true;controlState();notice('detail-error');notice('detail-action-status');
+  abandonBackgroundRead();changing=true;controlState();notice('detail-error');notice('detail-action-status');
   let confirmed=false, err=null;
   try {
     const row=await api(cardPath(c)+'/rework','POST',{version:c.version,feedback:text},c.workspaceId);
@@ -887,7 +1023,6 @@ el('feedback-form').addEventListener('submit',async e=>{
 el('new').addEventListener('click',() => openEditor(null));
 el('search').addEventListener('input',render);
 el('reset').addEventListener('click',() => { el('search').value = ''; render(); el('search').focus(); });
-el('refresh').addEventListener('click',refresh);
 el('workspace').addEventListener('change',() => {
   if (!current) {
     renderSessions(); // A new destination never retains a session from another project.
@@ -918,19 +1053,25 @@ window.addEventListener('message', e => {
       dispatching = null;
       bridgeError = e.data.phase === 'error' ? String(e.data.error || '任务执行请求未确认，请查看任务状态。') : '';
       if (el('detail').open && detailRef?.id === e.data.cardId && detailRef?.workspaceId === e.data.workspaceId) notice('detail-error',bridgeError);
-      if (!changing) void refresh(); else { render(); notice('page-error',bridgeError); }
+      if(!changing) { render();scheduleSync(0); } else { render(); notice('page-error',bridgeError); }
     }
     return;
   }
   if (e.data?.type === 'board-visible') {
-    requestModels(); if (!changing && !loading && !el('editor').open) void refresh();
-  } else if (e.data?.type === 'board-refresh' && !changing) void refresh();
+    requestModels();resumeLive();
+  } else if(e.data?.type==='board-refresh')scheduleSync(0);
 });
+// Suspend reads and notifications while hidden; an already authorized write
+// is never canceled by visibility. Focus/network recovery checks immediately.
+document.addEventListener('visibilitychange',()=>visiblePage()?resumeLive():pauseLive());
+window.addEventListener('focus',resumeLive);window.addEventListener('online',resumeLive);
+window.addEventListener('pagehide',()=>{pageSuspended=true;pauseLive();});
+window.addEventListener('pageshow',()=>{pageSuspended=false;resumeLive();});
+document.addEventListener('pointerdown',()=>{pointerHeld=true;abandonBackgroundRead();},true);
+const releasePointer=()=>{pointerHeld=false;};
+document.addEventListener('pointerup',releasePointer,true);
+document.addEventListener('pointercancel',releasePointer,true);
+window.addEventListener('blur',releasePointer);
 requestModels();
 await refresh();
-// Observe persisted state while an execution is outstanding. This is a
-// read-only GET: no retry/start occurs from visibility, polling, or reload.
-setInterval(() => {
-  if (document.visibilityState === 'visible' && loaded && !loading && !changing &&
-      !drag && !el('editor').open && !el('confirm').open && (data.cards.some(active) || el('detail').open)) void refresh();
-},3000);
+resumeLive();

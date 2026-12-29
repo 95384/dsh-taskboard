@@ -9,6 +9,8 @@ from pathlib import Path
 from threading import Thread
 from urllib.parse import parse_qs, urlparse
 import json
+import time
+import hashlib
 from playwright.sync_api import expect, sync_playwright
 
 
@@ -27,7 +29,7 @@ def run(top,url):
     projects={"A":"甲项目","B":"乙项目"}
     state={"A":[],"B":[],"O":[]}
     sessions={"A":"a-session","B":"b-session"}
-    writes=[]; executions=[]; reworks=[]; errors=[]; opens=[]; failure={"rework":None,"bridge":None,"checklist":None,"state":None};bridge_errors=[]
+    writes=[]; executions=[]; reworks=[]; errors=[]; opens=[]; failure={"rework":None,"bridge":None,"checklist":None,"state":None};bridge_errors=[];reads=[0]
     top.on("pageerror",lambda exc: errors.append(str(exc)))
     def card(wid,cid,**values):
         return {"id":cid,"workspaceId":wid,"workspaceTitle":projects.get(wid,"已移除项目"),
@@ -42,16 +44,25 @@ def run(top,url):
     def api(route):
         req=route.request;u=urlparse(req.url);m=req.method
         if m=="GET":
+            if u.path.endswith("/watch"):
+                # The fixture intentionally omits streaming transport to verify
+                # the periodic conditional GET fallback independently.
+                route.fulfill(status=404,json={"error":"fixture polling only"});return
             if u.path.endswith("/detail"):
                 wid=parse_qs(u.query)["workspace"][0]; cid=u.path.split("/")[-2]
                 result=next(c for c in state[wid] if c["id"]==cid)
             else:
-                assert u.path=="/studio-taskboard-api/state" and not u.query
+                assert u.path=="/studio-taskboard-api/state" and set(parse_qs(u.query))<={"known"}
+                reads[0]+=1
+                if failure["state"]=="block":
+                    route.abort();return
                 if failure["state"]=="once":
                     failure["state"]=None;route.abort();return
                 result={"workspace":"","workspaces":[{"id":k,"title":v} for k,v in projects.items()],
                         "cards":[c for rows in state.values() for c in rows],
                         "sessions":[{"id":sessions[k],"workspaceId":k,"title":v+"会话"} for k,v in projects.items()]}
+                revision=hashlib.sha256(json.dumps(result,sort_keys=True).encode()).hexdigest()
+                result={"unchanged":True,"revision":revision} if parse_qs(u.query).get("known")==[revision] else {**result,"revision":revision}
         else:
             wid=parse_qs(u.query)["workspace"][0]
             assert wid in projects and req.headers["x-board-request"]=="local"
@@ -67,6 +78,12 @@ def run(top,url):
                 cid=u.path.split("/")[-2] if action in ("intervention","comments","cancel","rework") else action
                 idx=next(i for i,c in enumerate(rows) if c["id"]==cid)
                 c=rows[idx]
+                # Deterministic stale-write races: external mutation arrives
+                # after the rendered snapshot, immediately before the request.
+                if m=="PATCH" and set(body)=={"version","checklist"} and failure["checklist"]=="stale":
+                    c["version"]+=1;failure["checklist"]=None
+                if m=="POST" and action=="rework" and failure["rework"]=="stale":
+                    c["version"]+=1;failure["rework"]=None
                 if body["version"]!=c["version"]:
                     route.fulfill(status=409,json={"error":"任务已更新。请刷新后再试。"});return
                 if m=="POST":
@@ -96,7 +113,7 @@ def run(top,url):
                             failure["checklist"]=None;route.abort();return
                     result={**c,**body,"version":c["version"]+1};rows[idx]=result
                     if is_check and failure["checklist"]=="get-fail":
-                        failure["checklist"]=None;failure["state"]="once"
+                        failure["checklist"]=None;failure["state"]="block"
                 else:
                     assert m=="DELETE";rows.pop(idx);result={}
         route.fulfill(status=200,json=result)
@@ -137,6 +154,23 @@ def run(top,url):
     expect(top.frame_locator("iframe").locator("#new")).to_be_enabled()
     page=next(f for f in top.frames if "/index.html" in f.url)
     q=page.locator
+    def wait_poll(previous=None, timeout=12):
+        target=(reads[0] if previous is None else previous)+1
+        until=time.monotonic()+timeout
+        while reads[0]<target and time.monotonic()<until: top.wait_for_timeout(60)
+        assert reads[0]>=target,"Automatic state polling did not occur"
+    def assert_full_height():
+        geo=page.evaluate("""()=>{
+          const l=document.querySelector('.lanes'), app=document.querySelector('.app');
+          const lr=l.getBoundingClientRect(), ar=app.getBoundingClientRect();
+          return {height:innerHeight, docHeight:document.documentElement.scrollHeight, docWidth:document.documentElement.scrollWidth,
+            width:innerWidth, bottom:lr.bottom, top:lr.top, appBottom:ar.bottom, client:l.clientHeight,
+            lanes:[...l.querySelectorAll('.lane')].map(n=>{const r=n.getBoundingClientRect();return [r.top,r.bottom,r.height]})};}""")
+        assert geo["docHeight"]<=geo["height"]+1 and geo["docWidth"]<=geo["width"]+1,geo
+        assert 0<=geo["height"]-geo["appBottom"]<=1 and 0<=geo["appBottom"]-geo["bottom"]<=15,geo
+        assert max(r[2] for r in geo["lanes"])-min(r[2] for r in geo["lanes"])<=1,geo
+        assert all(abs(r[0]-geo["top"])<=1 and abs(r[2]-geo["client"])<=1 for r in geo["lanes"]),geo
+        assert geo["client"]>max(42,geo["height"]-180),geo
     def expand(tile):
         if tile.get_attribute("data-expanded")!="true":
             tile.locator(".card-title").click()
@@ -159,22 +193,22 @@ def run(top,url):
     expect(q(".lane")).to_have_count(4);expect(q(".card")).to_have_count(2);expect(q(".card[data-expanded=false]")).to_have_count(2)
     expect(q("#project-count")).to_contain_text("全部项目")
     assert q(".intro").count()==0 and q("#summary").count()==0
-    assert q(".foot").inner_text().startswith("已同步")
-    assert q(".filters #new").count()==1 and q(".filters #refresh").count()==1
+    assert not q("#refresh,#sync-indicator,.foot").count()
+    assert q(".filters #new").count()==1
+    assert_full_height()
     assert not q("#priority-filter,#priority,[data-priority]").count()
-    boxes=[q(x).bounding_box() for x in ("#search","#new","#refresh")]
+    boxes=[q(x).bounding_box() for x in ("#search","#new")]
     assert max(b["y"] for b in boxes)-min(b["y"] for b in boxes)<8, boxes
-    assert boxes[0]["x"] < boxes[1]["x"] < boxes[2]["x"]
+    assert boxes[0]["x"] < boxes[1]["x"]
     assert q("#lanes").bounding_box()["y"] < 140, "Removed hero must not leave excess blank space"
     expect(q("#app select#workspace")).to_have_count(0)
     # Four lanes: every dashed placeholder is exactly the same height as a
     # collapsed short or long card, including the inline create action.
     long_title="非常长的任务标题"+"超长文本"*30
     long_project="完整项目名称"+"超长路径"*30
-    state["B"][0]["status"]="doing"
+    state["B"][0]["status"]="doing";state["B"][0]["version"]+=1
     state["A"].append(card("A","geometry",title=long_title,workspaceTitle=long_project,status="doing"))
-    page.click("#refresh")
-    expect(q(".card[data-id=geometry]")).to_be_visible()
+    expect(q(".card[data-id=geometry]")).to_be_visible(timeout=12000)
     # Normal-priority fixture A remains before high-priority fixture B in API order.
     assert q("[data-status=doing] .card").evaluate_all("(els)=>els.map(e=>e.dataset.id)")==["geometry","old-b"]
     def verify_geometry():
@@ -193,21 +227,100 @@ def run(top,url):
         expect(long.locator(".card-title")).to_have_attribute("aria-label",long_title)
         expect(long.locator(".card-title-text")).to_have_attribute("title",long_title)
         expect(long.locator(".card-project")).to_have_attribute("title",long_project)
-        heights=q(".card[data-expanded=false],.lane-empty").evaluate_all("els=>els.map(e=>e.getBoundingClientRect().height)")
+        heights=q(".card[data-expanded=false],.lane-empty:not([hidden])").evaluate_all("els=>els.map(e=>e.getBoundingClientRect().height)")
         assert heights and max(heights)-min(heights)<.5 and abs(heights[0]-42)<.5,heights
         assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
-    for width in (1200,820,760,360):
-        top.set_viewport_size({"width":width,"height":740})
+    for width,height in ((1200,740),(1200,520),(820,600),(760,420),(360,740),(360,440)):
+        top.set_viewport_size({"width":width,"height":height});assert_full_height()
         expect(q("[data-status=todo] .lane-empty button")).to_be_visible()
         expect(q("[data-status=review] .lane-empty")).to_be_visible();verify_geometry()
-    state["B"][0]["status"]="todo";state["A"][0]["status"]="todo";state["O"][0]["status"]="review"
-    page.click("#refresh");expect(q("[data-status=doing] .lane-empty")).to_be_visible()
-    for width in (1200,820,760,360):
-        top.set_viewport_size({"width":width,"height":740})
+    for row,status in ((state["B"][0],"todo"),(state["A"][0],"todo"),(state["O"][0],"review")):
+        row["status"]=status;row["version"]+=1
+    expect(q("[data-status=doing] .lane-empty")).to_be_visible(timeout=12000)
+    for width,height in ((1200,740),(1200,520),(820,600),(760,420),(360,740),(360,440)):
+        top.set_viewport_size({"width":width,"height":height});assert_full_height()
         expect(q("[data-status=done] .lane-empty")).to_be_visible();verify_geometry()
-    state["A"].clear();state["O"][0]["status"]="done"
-    top.set_viewport_size({"width":1200,"height":740})
-    page.click("#refresh");expect(q(".card[data-id=geometry]")).to_have_count(0)
+    state["A"].clear();state["O"][0]["status"]="done";state["O"][0]["version"]+=1
+    top.set_viewport_size({"width":1200,"height":520})
+    expect(q(".card[data-id=geometry]")).to_have_count(0,timeout=12000)
+    # Real scroll containers: two long lists scroll independently, headers stay
+    # put while external snapshot changes preserve the scrolled/expanded card.
+    before_layout_writes=len(writes)
+    for i in range(20):
+        state["A"].append(card("A","scroll-doing-"+str(i),title="执行长列表 "+str(i),status="doing"))
+        state["A"].append(card("A","scroll-review-"+str(i),title="验收长列表 "+str(i),status="review",executionPrompt="初始执行 Prompt"))
+    doing_cards=q('[data-status=doing] .cards');review_cards=q('[data-status=review] .cards')
+    last=q('.card[data-id=scroll-review-19]')
+    expect(last).to_have_count(1,timeout=12000)
+    assert doing_cards.evaluate("e=>e.scrollHeight>e.clientHeight") and review_cards.evaluate("e=>e.scrollHeight>e.clientHeight")
+    head=q('[data-status=review] .lane-head');head_y=head.bounding_box()["y"]
+    review_cards.evaluate("e=>e.scrollTop=e.scrollHeight")
+    assert review_cards.evaluate("e=>e.scrollTop")>0 and doing_cards.evaluate("e=>e.scrollTop")==0
+    assert abs(head.bounding_box()["y"]-head_y)<1
+    last.locator(".card-project").click();expect(last).to_have_attribute("data-expanded","true")
+    review_cards.evaluate("e=>e.scrollTop=e.scrollHeight")
+    review_scroll=review_cards.evaluate("e=>e.scrollTop")
+    # Snapshot change arrives from another project/card, not from user action.
+    state["A"].append(card("A","new-external",title="外部新增任务",status="doing"))
+    expect(q('.card[data-id=new-external]')).to_have_count(1,timeout=12000)
+    expect(last).to_have_attribute("data-expanded","true")
+    assert abs(review_cards.evaluate("e=>e.scrollTop")-review_scroll)<2
+    assert doing_cards.evaluate("e=>e.scrollTop")==0 and abs(head.bounding_box()["y"]-head_y)<1
+    assert_full_height()
+    # Actual drag from a scrolled review lane must focus detail approval only.
+    last.drag_to(q('[data-status=done]'))
+    expect(q("#feedback-approve")).to_be_focused();assert len(writes)==before_layout_writes and not executions
+    close_detail()
+    # No-change polling must not replace a focused card control or reset scroll.
+    review_cards.evaluate("e=>e.scrollTop=e.scrollHeight")
+    review_scroll=review_cards.evaluate("e=>e.scrollTop")
+    assert last.locator(".card-title").evaluate("e=>{window.__sameCardTitle=e;return true}")
+    wait_poll()
+    assert last.locator(".card-title").evaluate("e=>e===window.__sameCardTitle")
+    assert abs(review_cards.evaluate("e=>e.scrollTop")-review_scroll)<2
+    # Updating the *focused card itself* rebuilds its title control. Keep
+    # semantic keyboard focus, but never jump back to that title after the
+    # reader has manually scrolled to other tasks in the lane.
+    focused_title=last.locator(".card-title")
+    focused_title.focus();expect(focused_title).to_be_focused()
+    review_cards.evaluate("e=>e.scrollTop=0")
+    review_scroll=review_cards.evaluate("e=>e.scrollTop")
+    assert review_scroll==0
+    assert focused_title.bounding_box()["y"]>review_cards.bounding_box()["y"]+review_cards.bounding_box()["height"]
+    assert focused_title.evaluate("e=>{window.__changedCardTitle=e;return document.activeElement===e}")
+    changed=next(c for c in state["A"] if c["id"]=="scroll-review-19")
+    changed.update(executionPrompt="外部更新当前聚焦任务的 Prompt",version=changed["version"]+1)
+    expect(last.locator(".card-prompt")).to_have_text("外部更新当前聚焦任务的 Prompt",timeout=12000)
+    assert focused_title.evaluate("e=>e!==window.__changedCardTitle&&!window.__changedCardTitle.isConnected")
+    expect(focused_title).to_be_focused();expect(last).to_have_attribute("data-expanded","true")
+    assert abs(review_cards.evaluate("e=>e.scrollTop")-review_scroll)<2,"Focused card update must not scroll it into view"
+    assert focused_title.bounding_box()["y"]>review_cards.bounding_box()["y"]+review_cards.bounding_box()["height"]
+    assert len(writes)==before_layout_writes and not executions
+    # Headless Chromium may keep multiple pages visible. Simulate a visibility
+    # transition on the real document and exercise production event handlers,
+    # rather than simulating the polling function or merely assuming a tab hid.
+    assert page.evaluate("document.visibilityState") == "visible"
+    page.evaluate("""()=>{
+        Object.defineProperty(document,'visibilityState',{configurable:true,get:()=> 'hidden'});
+        document.dispatchEvent(new Event('visibilitychange'));
+    }""")
+    assert page.evaluate("document.visibilityState")=="hidden"
+    # Drain callback(s) already in transit when the document became hidden.
+    top.wait_for_timeout(150)
+    hidden_reads=reads[0]
+    state["A"].append(card("A","hidden-external",title="隐藏时外部新增任务",status="doing"))
+    page.evaluate("()=>{window.dispatchEvent(new Event('focus'));window.dispatchEvent(new Event('online'));}")
+    top.wait_for_timeout(2600)
+    assert reads[0]==hidden_reads,"Hidden board must suspend state GETs"
+    assert q('.card[data-id=hidden-external]').count()==0
+    assert len(writes)==before_layout_writes and not executions
+    page.evaluate("()=>{delete document.visibilityState;document.dispatchEvent(new Event('visibilitychange'));}")
+    assert page.evaluate("document.visibilityState")=="visible"
+    wait_poll(hidden_reads,timeout=1.2)
+    expect(q('.card[data-id=hidden-external]')).to_have_count(1,timeout=2000)
+    assert len(writes)==before_layout_writes and not executions
+    state["A"].clear();top.set_viewport_size({"width":1200,"height":740})
+    expect(last).to_have_count(0,timeout=12000)
     legacy=q(".card[data-id=old-b]")
     assert "description" not in q("#search").get_attribute("placeholder").lower()
     expect(q("#search")).to_have_attribute("placeholder","搜索标题或执行 Prompt…")
@@ -232,7 +345,7 @@ def run(top,url):
     close_detail();legacy.locator(".card-title").click();expect(legacy).to_have_attribute("data-expanded","false")
     page.fill("#search",legacy_description);expect(legacy).to_have_count(0);page.click("#reset")
     state["B"][0]["executionPrompt"]="历史保留的执行Prompt关键词";state["B"][0]["version"]+=1
-    page.click("#refresh");page.fill("#search","执行Prompt关键词");expect(legacy).to_have_count(1)
+    page.fill("#search","执行Prompt关键词");expect(legacy).to_have_count(1,timeout=12000)
     expand(legacy);expect(legacy.locator(".card-prompt")).to_have_text("历史保留的执行Prompt关键词")
     assert legacy_description not in legacy.inner_text()
     view_card(legacy);expect(q("#detail-prompt")).to_have_text("历史保留的执行Prompt关键词")
@@ -240,13 +353,15 @@ def run(top,url):
     page.click("#reset")
     # A saved model no longer available must be rejected inside detail, no native dispatch.
     state["B"][0]["modelSelection"]={"provider":"missing-provider","model":"missing-model"}
-    state["B"][0]["version"]+=1;page.click("#refresh")
+    state["B"][0]["version"]+=1
     expand(legacy);expect(legacy.locator(".model-label")).to_contain_text("missing-model")
     view_card(legacy);expect(q("#detail-execute")).to_have_text("开始执行");page.click("#detail-execute")
     expect(q("#detail-error")).to_contain_text("当前不可用")
     assert not executions and not bridge_errors and state["B"][0]["status"]=="todo"
     close_detail();legacy.locator(".card-title").click()
-    state["B"][0]["modelSelection"]=None;state["B"][0]["version"]+=1;page.click("#refresh")
+    state["B"][0]["modelSelection"]=None;state["B"][0]["version"]+=1
+    expand(legacy);expect(legacy.locator(".model-label")).to_have_text("DSH 默认模型",timeout=12000)
+    legacy.locator(".card-title").click()
     base_writes=len(writes)
     page.click("#new");expect(q("#workspace")).to_have_value("");expect(q("#save")).to_be_disabled();expect(q("#status")).to_be_disabled();expect(q("#status")).to_have_value("todo")
     page.select_option("#workspace","B");page.select_option("#session","b-session")
@@ -287,7 +402,7 @@ def run(top,url):
     title.press("Space");expect(title).to_have_attribute("aria-expanded","false")
     expect(q("#detail")).to_be_hidden();assert not executions and len(writes)==base_writes+1
     # Expansion survives global refresh and hiding via a filter.
-    expand(a);page.click("#refresh");expect(a).to_have_attribute("data-expanded","true")
+    expand(a);wait_poll();expect(a).to_have_attribute("data-expanded","true")
     expect(b).to_have_attribute("data-expanded","false")
     page.fill("#search","乙");expect(a).to_have_count(0);page.click("#reset")
     expect(a).to_have_attribute("data-expanded","true")
@@ -406,7 +521,7 @@ def run(top,url):
     assert state["A"][0]["checklist"]==[{"text":"核对成果","done":True},{"text":"确认可交付","done":False}]
     expect(q("#detail-feedback")).to_have_value("尚未发送的意见");expect(q("#feedback-approve")).to_be_disabled()
     # Stale version and uncertain network outcome both restore actual state.
-    state["A"][0]["version"]+=1;second_checkbox.click()
+    failure["checklist"]="stale";second_checkbox.click()
     expect(q("#detail-error")).to_contain_text("已刷新为服务器的实际勾选状态")
     expect(second_checkbox).not_to_be_checked();expect(second_checkbox).to_be_enabled()
     failure["checklist"]="before";second_checkbox.click()
@@ -418,7 +533,9 @@ def run(top,url):
     expect(q("#detail-error")).to_contain_text("本次勾选已确认保存")
     expect(second_checkbox).to_be_checked();expect(q("#detail-check-count")).to_contain_text("2/2")
     expect(q("#feedback-approve")).to_be_disabled();expect(q("#detail-check-refresh")).to_be_visible()
-    page.click("#detail-check-refresh");expect(q("#detail-check-refresh")).to_be_hidden()
+    # No manual refresh needed after connectivity returns.
+    failure["state"]=None
+    expect(q("#detail-check-refresh")).to_be_hidden(timeout=12000)
     expect(q("#feedback-approve")).to_be_enabled();expect(q("#detail-feedback")).to_have_value("尚未发送的意见")
     # Clearing a check is also immediately durable and blocks approval again.
     first.click();expect(first).not_to_be_checked();expect(first).to_be_enabled()
@@ -457,7 +574,7 @@ def run(top,url):
     exact="请修正第一处\n\n保持换行  "
     page.fill("#detail-feedback",exact)
     # Version conflict and network failure (without durable write) preserve draft.
-    state["A"][0]["version"]+=1;page.click("#feedback-send")
+    failure["rework"]="stale";page.click("#feedback-send")
     expect(q("#detail-error")).to_contain_text("输入内容仍保留");expect(q("#detail-feedback")).to_have_value(exact);assert not reworks
     failure["rework"]="before";page.click("#feedback-send")
     expect(q("#detail-error")).to_contain_text("输入内容仍保留");expect(q("#detail-feedback")).to_have_value(exact);assert not reworks
@@ -526,7 +643,7 @@ def run(top,url):
     assert len(writes)==before_drag+1 and writes[-1][2]["status"]=="todo" and len(executions)==1
     expect(q("#detail")).to_be_hidden()
     # Legacy doing+finished rows remain in their old column and can enter feedback via detail.
-    state["A"][0]["status"]="doing";state["A"][0]["version"]+=1;page.click("#refresh")
+    state["A"][0]["status"]="doing";state["A"][0]["version"]+=1
     expect(q("[data-status=doing] .card[data-workspace=A]")).to_have_count(1)
     assert not a.locator(".execute-action").count()
     view_card(a);expect(q("#detail-execute")).to_have_text("填写修改意见");page.click("#detail-execute")
@@ -545,12 +662,12 @@ def run(top,url):
     expect(b).to_have_attribute("data-expanded","false");expect(q("#detail")).to_be_hidden()
     b.locator(".card-title").focus();b.locator(".card-title").press("Enter");expect(b.locator(".execution-badge")).to_have_text("执行中")
     assert len(executions)==2 and executions[-1]["workspaceId"]=="B"
-    state["B"][0]["execution"]["phase"]="failed";state["B"][0]["version"]+=1;page.click("#refresh")
+    state["B"][0]["execution"]["phase"]="failed";state["B"][0]["version"]+=1
     expect(b.locator(".execution-badge")).to_have_text("执行失败");assert len(executions)==2
     view_card(b);expect(q("#detail-execute")).to_have_text("重试执行")
     page.click("#detail-execute");expect(q("#detail .detail-phase")).to_have_text("执行中");close_detail()
     assert len(executions)==3 and executions[-1]["retry"]
-    state["B"][0]["execution"]["phase"]="uncertain";state["B"][0]["version"]+=1;page.click("#refresh")
+    state["B"][0]["execution"]["phase"]="uncertain";state["B"][0]["version"]+=1
     expect(b.locator(".execution-badge")).to_have_text("需要核验")
     view_card(b);expect(q("#detail-execute")).to_have_text("恢复核验")
     page.click("#detail-execute");expect(q("#detail .detail-phase")).to_have_text("执行中");close_detail()
@@ -579,21 +696,26 @@ def run(top,url):
     b.locator(".card-title").click();expect(b.locator(".card-body")).to_be_hidden()
     b.locator(".card-title").click();expect(b.locator(".card-body")).to_be_visible()
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-    for control in ("#search","#new","#refresh","#sync-indicator"):
+    for control in ("#search","#new"):
         expect(q(control)).to_be_visible()
     orphan=q(".card[data-workspace=O]"); assert not orphan.locator(".execute-action,.session-link").count()
     expect(orphan).to_have_attribute("data-expanded","false")
     view_card(orphan)
     expect(q("#detail-edit")).to_be_hidden();expect(q("#feedback-send")).to_be_disabled()
     assert q("#detail").evaluate("el => el.scrollWidth <= el.clientWidth+2");close_detail()
-    edit_card(a.locator(".card-title"));page.fill("#execution-prompt","待复制的修改");state["A"][0]["version"]+=1;page.click("#save")
-    expect(q("#form-error")).to_contain_text("重新打开");expect(q("#execution-prompt")).to_have_value("待复制的修改")
+    edit_card(a.locator(".card-title"));page.fill("#execution-prompt","待复制的修改")
+    state["B"][0]["title"]="乙的任务外部更新";state["B"][0]["version"]+=1
+    expect(q(".card[data-id=old-b] .card-title")).to_have_text("乙的任务外部更新",timeout=12000)
+    expect(q("#execution-prompt")).to_have_value("待复制的修改")
+    state["A"][0]["version"]+=1
+    expect(q("#form-error")).to_contain_text("重新打开",timeout=12000);expect(q("#execution-prompt")).to_have_value("待复制的修改")
+    expect(q("#save")).to_be_disabled()
     page.click("#cancel");page.click("#confirm-yes");close_detail()
     edit_card(a.locator(".card-title"));page.click("#delete");page.click("#confirm-yes");expect(a).to_have_count(0);close_detail()
-    projects.pop("A");page.click("#refresh");expect(q("#project-count")).to_contain_text("1 个可用")
+    projects.pop("A");expect(q("#project-count")).to_contain_text("1 个可用",timeout=12000)
     page.click("#new");expect(q("#workspace")).to_have_value("B");expect(q("#workspace")).to_be_disabled();page.click("#cancel")
     assert len(executions)==5 and len(reworks)==2 and not errors, errors
-    print(f"PASS: no priority UI/body/order influence, text-only checklist editor preserves row flags/new false, interactive review checklist immediate persistence, stale/network/sync recovery, busy guard, detail-only execution/retry/recovery with busy, error and unavailable-model guards, passive reopen to todo, feedback-only restart and drag, legacy doing+finished support, title/Prompt-only UI and search, legacy description retained but hidden without fallback, chat-only approval/rework and safe drag focus, readonly detail/edit status, safe assistant Markdown and plain human text, equal empty/card row heights and inline geometry at 1200/820/760/360, compact default, keyboard/body toggle, explicit detail, retained expansion, wide read detail, real wait, chronological chat bubbles, genuine handoff, explicit rework/drag/focus, conflict and network uncertainty, cancel ack, global board, exact execution Prompt field, model and reasoning, explicit start click/drop/detail, retry/resume, review, scoped sessions, conflict and mobile. {len(writes)} writes, {len(executions)} simulated dispatches (no models).")
+    print(f"PASS: simulated document visibility pause/immediate resume, live polling/failure recovery without manual controls, full-height independent lanes, scroll and draft preservation, no priority UI/body/order influence, text-only checklist editor preserves row flags/new false, interactive review checklist immediate persistence, stale/network/sync recovery, busy guard, detail-only execution/retry/recovery with busy, error and unavailable-model guards, passive reopen to todo, feedback-only restart and drag, legacy doing+finished support, title/Prompt-only UI and search, legacy description retained but hidden without fallback, chat-only approval/rework and safe drag focus, readonly detail/edit status, safe assistant Markdown and plain human text, equal empty/card row heights and inline geometry at 1200/820/760/360, compact default, keyboard/body toggle, explicit detail, retained expansion, wide read detail, real wait, chronological chat bubbles, genuine handoff, explicit rework/drag/focus, conflict and network uncertainty, cancel ack, global board, exact execution Prompt field, model and reasoning, explicit start click/drop/detail, retry/resume, review, scoped sessions, conflict and mobile. {len(writes)} writes, {len(executions)} simulated dispatches (no models).")
 
 
 if __name__=="__main__":
