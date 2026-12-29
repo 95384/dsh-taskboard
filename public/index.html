@@ -56,25 +56,8 @@
       <p id="detail-action-status" class="detail-secondary" role="status" hidden></p>
       <p id="detail-missing" class="notice" hidden>该任务已删除或暂时不可用。</p>
       <div id="detail-sections">
-        <section class="detail-section intervention-panel" aria-labelledby="manual-title">
-          <div class="manual-state">
-            <p class="detail-kicker">01 / 人工等待</p><h3 id="manual-title">人工介入</h3>
-            <div id="manual-badges" class="manual-badges"></div>
-            <p id="manual-truth" class="detail-secondary"></p><p id="manual-saved" class="manual-saved"></p>
-          </div>
-          <div class="manual-form">
-            <label class="field" for="intervention-note">人工介入备注（可选）</label>
-            <textarea id="intervention-note" rows="2" maxlength="2000" placeholder="需要人工确认、补充或处理的事项" aria-describedby="intervention-help"></textarea>
-            <div class="inline-actions">
-              <button type="button" id="intervention-required" class="secondary small">标为需人介入</button>
-              <button type="button" id="intervention-clear" class="secondary small">解除需人介入</button>
-              <button type="button" id="intervention-auto" class="plain">恢复自动识别</button>
-            </div>
-            <p class="empty-hint" id="intervention-help">人工标记仅作记录，不改变真实执行状态，也不会代替会话中的人工处理。</p>
-          </div>
-        </section>
         <section class="detail-section" aria-labelledby="content-title">
-          <div class="detail-section-head"><div><p class="detail-kicker">02 / 任务内容</p><h3 id="content-title">描述与执行 Prompt</h3></div></div>
+          <div class="detail-section-head"><div><p class="detail-kicker">01 / 任务内容</p><h3 id="content-title">描述与执行 Prompt</h3></div></div>
           <div class="detail-pair">
             <div class="read-panel"><h4>描述</h4><div id="detail-description" class="read-content"></div></div>
             <div class="read-panel"><h4>执行 Prompt</h4><div id="detail-prompt" class="read-content"></div></div>
@@ -82,7 +65,7 @@
           <div id="detail-check-wrap" class="detail-check-wrap" hidden><h4>验收清单</h4><ul id="detail-checklist"></ul></div>
         </section>
         <section class="detail-section" aria-labelledby="status-title">
-          <div class="detail-section-head"><div><p class="detail-kicker">03 / 状态</p><h3 id="status-title">任务流转</h3></div><span id="detail-phase" class="execution-badge" hidden></span></div>
+          <div class="detail-section-head"><div><p class="detail-kicker">02 / 状态</p><h3 id="status-title">任务流转</h3></div><span id="detail-phase" class="execution-badge" hidden></span></div>
           <div id="detail-stages" class="stage-track"></div>
           <div id="detail-transition-actions" class="inline-actions"></div>
           <p id="detail-state-evidence" class="detail-secondary"></p>
@@ -90,18 +73,17 @@
           <button type="button" id="detail-cancel-execution" class="secondary small danger" hidden>取消执行</button>
         </section>
         <section class="detail-section" aria-labelledby="records-title">
-          <div class="detail-section-head"><div><p class="detail-kicker">04 / 协作记录</p><h3 id="records-title">评论与交接记录</h3></div></div>
-          <div class="detail-pair">
-            <div class="read-panel">
-              <h4>评论</h4>
-              <form id="detail-comment-form">
-                <label class="sr-only" for="detail-comment">新增评论</label><textarea id="detail-comment" rows="2" maxlength="4000" placeholder="添加评论或人工交接说明"></textarea>
-                <div class="inline-actions"><button type="submit" id="comment-add" class="secondary small">添加评论</button></div>
-              </form>
-              <ol id="detail-comments" class="record-list"></ol>
-            </div>
-            <div class="read-panel"><h4>交接 / 执行证据</h4><div id="detail-output"></div><ol id="detail-history" class="record-list"></ol></div>
+          <div class="detail-section-head"><div><p class="detail-kicker">03 / 协作记录</p><h3 id="records-title">评论与交接记录</h3></div></div>
+          <ol id="detail-messages" class="chat-stream" aria-label="评论和交接时间线"></ol>
+          <div class="feedback-area">
+            <p id="feedback-status" class="detail-secondary"></p>
+            <form id="feedback-form" hidden>
+              <label class="field" for="detail-feedback">修改意见</label>
+              <textarea id="detail-feedback" rows="3" maxlength="12000" placeholder="请填写本次返工的具体修改意见"></textarea>
+              <div class="inline-actions feedback-actions"><button type="submit" id="feedback-send" class="primary small">发送修改意见</button></div>
+            </form>
           </div>
+          <details id="execution-records"><summary>执行记录</summary><ol id="detail-history" class="record-list"></ol></details>
         </section>
       </div>
     </div>
@@ -120,6 +102,7 @@
           <label class="field">状态 <select id="status"><option value="todo">待办</option><option value="doing">进行中</option><option value="review">待验收</option><option value="done">已完成</option></select></label>
           <label class="field">优先级 <select id="priority"><option value="normal">普通</option><option value="high">高</option><option value="low">低</option></select></label>
         </div>
+        <p id="rework-edit-hint" class="empty-hint" hidden>退回返工须先填写修改意见。<button type="button" class="plain" id="edit-rework">前往填写修改意见</button></p>
         <section id="model-section" class="list-section" aria-labelledby="model-heading">
           <div class="section-head"><h3 id="model-heading">执行模型</h3><button type="button" class="plain" id="refresh-models">刷新模型</button></div>
           <div class="field"><label for="model">模型</label><select id="model"><option value="">使用 DSH 默认模型</option></select></div>

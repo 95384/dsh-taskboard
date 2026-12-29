@@ -16,7 +16,7 @@ export class BoardError extends Error {
 const fail = (status, message) => { throw new BoardError(status, message); };
 const mutable = ['title', 'description', 'executionPrompt', 'status', 'priority', 'checklist', 'sessionId', 'modelSelection'];
 const transitions = {
-  todo: ['doing'], doing: ['todo', 'review'], review: ['doing', 'done'], done: ['doing'],
+  todo: ['doing'], doing: ['todo', 'review'], review: ['done'], done: ['doing'],
 };
 const statusLabel = { todo: '待办', doing: '进行中', review: '待验收', done: '已完成' };
 const priorityLabel = { low: '低', normal: '普通', high: '高' };
@@ -137,11 +137,9 @@ function humanEvent(card, next, changed) {
   const parts = [];
   if (changed.includes('status')) parts.push(card.status === 'review' && next.status === 'done'
     ? '人工验收通过：待验收 → 已完成'
-    : card.status === 'review' && next.status === 'doing'
-      ? '人工退回返工：待验收 → 进行中'
-      : card.status === 'done' && next.status === 'doing'
-        ? '人工重新打开：已完成 → 进行中'
-        : `${statusLabel[card.status]} → ${statusLabel[next.status]}`);
+    : card.status === 'done' && next.status === 'doing'
+      ? '人工重新打开：已完成 → 进行中'
+      : `${statusLabel[card.status]} → ${statusLabel[next.status]}`);
   if (changed.includes('title')) parts.push('修改了标题');
   if (changed.includes('description')) parts.push('修改了说明');
   if (changed.includes('executionPrompt')) parts.push('修改了执行 Prompt');
@@ -292,6 +290,10 @@ export class BoardStore {
         fail(409, '已派发的任务固定使用原会话，重试与返工须复用该会话。');
       if (card.execution && changed.includes('status') && card.status === 'doing' && next.status === 'review')
         fail(409, '此任务须等待对应官方执行正常结束，不能手动跳过执行核验。');
+      if (card.status === 'review' && next.status === 'doing')
+        fail(409, '退回返工须提交人工反馈，并在原会话中继续执行。');
+      if (card.status === 'doing' && next.status === 'todo' && card.execution?.phase === 'finished')
+        fail(409, '已重新打开的任务须填写反馈后返工，不能退回待办。');
       if (changed.includes('status') && !transitions[card.status].includes(next.status))
         fail(409, '不能直接转到该状态。请按待办、进行中、待验收、已完成的顺序推进。');
       if (next.status === 'done' && (card.checklist.some(i => !i.done) || next.checklist.some(i => !i.done)))
@@ -328,18 +330,64 @@ export class BoardStore {
       const card = this.#find(key, id, version);
       if (!['todo', 'doing'].includes(card.status)) fail(409, '仅待办或进行中的任务可以开始执行。');
       if (activeExecution(card)) fail(409, '此任务已有尚未结束的执行，请先确认其状态。');
+      if (card.execution?.phase === 'finished')
+        fail(409, '已正常结束的任务须提交人工反馈后返工，不能重新发送原始任务。');
       if (retryPhases.has(card.execution?.phase) !== (input.retry === true))
         fail(409, retryPhases.has(card.execution?.phase) ? '执行已失败或取消，请明确重试。' : '此任务没有失败或取消的执行可供重试。');
+      const previous = card.execution;
+      const rework = input.retry === true && previous?.kind === 'rework';
+      if (rework) {
+        const feedback = card.comments.find(comment => comment.id === previous.feedbackId && comment.kind === 'rework');
+        if (!card.sessionId || previous.sessionId !== card.sessionId || !feedback ||
+            feedback.text !== previous.prompt || typeof previous.prompt !== 'string' || !previous.prompt.trim())
+          fail(409, '返工反馈或其原会话无法核实，不能重发。');
+      }
       this.#ensureAvailableSession(key, id, card.sessionId);
       const now = new Date().toISOString();
       const execution = {
-        id: randomUUID(), phase: 'preparing', prompt: buildExecutionPrompt(card),
+        id: randomUUID(), phase: 'preparing', prompt: rework ? previous.prompt : buildExecutionPrompt(card),
+        ...(rework ? { kind: 'rework', feedbackId: previous.feedbackId } : {}),
         modelSelection: structuredClone(card.modelSelection), sessionId: card.sessionId,
         createdAt: now, updatedAt: now,
       };
       const text = (input.retry ? '用户明确重试' : '用户明确启动') + '执行：' + execution.id +
         (card.execution ? '；上一次执行：' + card.execution.id + '（' + phaseLabel[card.execution.phase] + '）' : '');
       return this.#save(key, card, { ...card, status: 'doing', execution }, text);
+    });
+  }
+
+  // Explicit owner review rejection. One transaction records the human feedback
+  // and the new request ID; only the exact original feedback is sent to the
+  // same existing conversation. Generic status edits cannot bypass this.
+  beginRework(workspace, id, fields) {
+    const key = workspaceKey(workspace);
+    id = cardId(id);
+    const input = objectFields(fields, ['version', 'feedback']);
+    const version = expectedVersion(input);
+    const feedback = string(input.feedback, '返工反馈', 12000, { multiline: true, trim: false });
+    return this.#tx(true, () => {
+      const card = this.#find(key, id, version);
+      const previous = card.execution;
+      if (activeExecution(card)) fail(409, '此任务已有尚未结束的执行，请先确认其状态。');
+      if (!((card.status === 'review' && (previous === null || previous.phase === 'finished')) ||
+            (['doing', 'todo'].includes(card.status) && previous?.phase === 'finished')))
+        fail(409, '仅待验收或历史上已结束并重新打开的任务可以提交返工反馈。');
+      if (!card.sessionId || (previous && previous.sessionId !== card.sessionId))
+        fail(409, '返工必须复用可核实的原关联会话。');
+      if (card.comments.length >= 2000)
+        fail(409, '此任务已达到 2000 条评论及反馈上限；返工未启动。');
+      this.#ensureAvailableSession(key, id, card.sessionId);
+      const now = new Date().toISOString();
+      const attemptId = randomUUID();
+      const comment = { id: randomUUID(), at: now, text: feedback, attemptId, kind: 'rework' };
+      const execution = {
+        id: attemptId, kind: 'rework', feedbackId: comment.id, phase: 'preparing',
+        prompt: feedback, modelSelection: structuredClone(card.modelSelection), sessionId: card.sessionId,
+        createdAt: now, updatedAt: now,
+      };
+      const text = '人工退回返工：已保存原始反馈并登记执行：' + attemptId +
+        (previous ? '；上一次执行：' + previous.id : '');
+      return this.#save(key, card, { ...card, status: 'doing', execution, comments: [...card.comments, comment] }, text, now);
     });
   }
 

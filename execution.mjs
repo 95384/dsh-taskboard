@@ -141,6 +141,13 @@ function proofOf(events,execution){
   const proof=executionProof(events,execution);
   return {...proof,handoff:actualHandoff(events,execution,proof)};
 }
+function assertReworkRequest(input){
+  if(!input||typeof input!=='object'||Array.isArray(input)||
+     Object.keys(input).length!==2||!Object.hasOwn(input,'version')||!Object.hasOwn(input,'feedback')||
+     !Number.isSafeInteger(input.version)||input.version<1||
+     typeof input.feedback!=='string'||!input.feedback.trim()||input.feedback.length>12000)
+    throw fail(400,'请填写非空的修改意见，最多 12000 字符。');
+}
 function assertCancelRequest(input){
   if(!input||typeof input!=='object'||Array.isArray(input)||
      Object.keys(input).length!==1||!Object.hasOwn(input,'version')||
@@ -348,6 +355,13 @@ export class BoardExecution {
   }
   async start(workspaceId,id,input){
     assertRequest(input);
+    return this.dispatch(workspaceId,id,input,false);
+  }
+  async rework(workspaceId,id,input){
+    assertReworkRequest(input);
+    return this.dispatch(workspaceId,id,input,true);
+  }
+  async dispatch(workspaceId,id,input,rework){
     const key=this.key(workspaceId,id);
     if(this.running.has(key))throw fail(409,'此任务已有启动请求，请稍候。');
     this.running.set(key,true);
@@ -356,7 +370,15 @@ export class BoardExecution {
     try{
       const before=fresh();
       if(before.version!==input.version)throw fail(409,'任务已更新，请刷新后再试。');
-      if(input.resume){
+      if(rework){
+        // Review feedback is an explicit user-authorized new request in the
+        // *same* previous session. Never create another session or mutate the
+        // status before feedback is accepted. The store atomically persists
+        // its actual text and new durable request ID.
+        if(!before.sessionId||!sessionInWorkspace(this.ctx,workspaceId,before.sessionId))
+          throw fail(409,'原关联会话不可用，未提交修改意见或派发返工。');
+        card={...this.store.beginRework(workspaceId,id,input),workspaceId};
+      }else if(input.resume){
         if(!before.execution||!['preparing','uncertain'].includes(before.execution.phase))throw fail(409,'当前执行不能恢复。');
         let proof;
         try{proof=await this.proofFor(before);}
@@ -385,6 +407,7 @@ export class BoardExecution {
       const attemptId=card.execution.id;
       let sessionId=card.sessionId;
       if(!sessionId){
+        if(card.execution.kind==='rework')throw expectedError('返工必须复用原关联会话，未发送任务。');
         const stable=attemptId;
         if(sessionInWorkspace(this.ctx,workspaceId,stable))sessionId=stable;
         else{

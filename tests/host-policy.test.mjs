@@ -34,9 +34,11 @@ test('actual plugin event mapping: ambiguity, noncompleted turns, repeat event; 
   let saved=store.list(w)[0];
   assert.equal(saved.status,'review');
   assert.equal(linkedEvent(store,w,sid,complete),false);
-  store.update(w,a.id,{version:saved.version,status:'doing'});
+  assert.throws(()=>store.update(w,a.id,{version:saved.version,status:'doing'}),{status:409});
   const b=store.create(w,{title:'Different',sessionId:sid});
+  const c=store.create(w,{title:'Another',sessionId:sid});
   store.update(w,b.id,{version:b.version,status:'doing'});
+  store.update(w,c.id,{version:c.version,status:'doing'});
   assert.equal(linkedEvent(store,w,sid,complete),false);
 });
 test('host route policy: owner, local binding, exact origin, workspace membership, CAS',async t=>{
@@ -150,42 +152,45 @@ test('Desktop forwarding: strict same-origin fallback requires reauthentication 
   assert.ok(presented.every(headers=>Object.keys(headers).length===1&&Object.hasOwn(headers,'cookie')));
 });
 
-test('detail, intervention, comments and cancel routes retain owner/local/workspace/version boundaries',async t=>{
- const store=setup(t),ws={id:'a',title:'A',getSessionHeaders:()=>[]},other={id:'b',title:'B',getSessionHeaders:()=>[]};
+test('detail, explicit rework and cancel routes retain owner/local/workspace/version boundaries; stale annotation endpoints do not dispatch',async t=>{
+ const store=setup(t),ws={id:'a',title:'A',getSessionHeaders:()=>[{id:'s',origin:'human'}]},other={id:'b',title:'B',getSessionHeaders:()=>[]};
  const owner={principal:{kind:'owner'},signal:new AbortController().signal},guest={principal:{kind:'guest'},signal:new AbortController().signal};
  const origin='http://127.0.0.1:4317',seen=[];
  const ctx={logger:{warn(){}},webServer:{getOrigin:()=>origin},workspaceRegistry:{list:()=>[ws,other],get:id=>[ws,other].find(w=>w.id===id),archivedSessionIds:[]},sessions:{get:()=>undefined},sessionProjections:{}};
  const exec={
   async synchronize(){},
   async detail(w,id){seen.push(['detail',w,id]);const c=store.list(w).find(c=>c.id===id);if(!c)throw Object.assign(Error('not found'),{status:404});return c;},
+  async rework(w,id,body){const c=store.beginRework(w,id,body);seen.push(['rework',w,id,body]);return c;},
   async cancel(w,id,body){seen.push(['cancel',w,id,body]);throw Object.assign(Error('No live task execution'),{status:409});},
  };
  const run=boardHandler(ctx,store,exec),base='/studio-taskboard-api/cards/';
- let c=store.create('a',{title:'Task'});
+ let c=store.create('a',{title:'Task',sessionId:'s'});
+ c=store.update('a',c.id,{version:c.version,status:'doing'});
+ c=store.submitForReview('a',c.id,{version:c.version,note:'review'});
  const headers={host:'127.0.0.1:4317',origin,'x-board-request':'local','content-type':'application/json'};
  async function send(op,method='GET',body,workspace='a',h=headers,peer=owner){
   const req={url:base+c.id+'/'+op+'?workspace='+workspace,method,headers:h,async *[Symbol.asyncIterator](){if(body!==undefined)yield Buffer.from(JSON.stringify(body));}};
   let result;await run(req,{writeHead(status){result={status};},end(s){result.data=JSON.parse(s);}},peer);return result;
  }
- assert.equal((await send('detail','GET',undefined,'a',headers,guest)).status,403);
- assert.equal(seen.length,0);
- assert.equal((await send('detail','GET',undefined,'b')).status,404);
- assert.equal((await send('detail')).status,200);
- const i={version:c.version,mode:'required',note:'Needs user'};
- assert.equal((await send('intervention','POST',i,'a',{...headers,origin:'https://foreign.invalid'})).status,403);
- assert.equal((await send('intervention','POST',i,'a',headers,guest)).status,403);
- assert.equal((await send('intervention','POST',i,'b')).status,404);
- assert.equal((await send('intervention','POST',{...i,execution:{phase:'finished'}})).status,400);
- const marked=await send('intervention','POST',i);assert.equal(marked.status,200);
- assert.equal(marked.data.intervention.mode,'required');assert.equal(marked.data.status,'todo');
- c=marked.data;
- assert.equal((await send('comments','POST',{version:c.version-1,text:'stale'})).status,409);
- const note=await send('comments','POST',{version:c.version,text:'Only owner text'});
- assert.equal(note.status,200);assert.equal(note.data.comments[0].text,'Only owner text');
- c=note.data;
+ assert.equal((await send('detail','GET',undefined,'a',headers,guest)).status,403);assert.equal(seen.length,0);
+ assert.equal((await send('detail','GET',undefined,'b')).status,404);assert.equal((await send('detail')).status,200);
+ const body={version:c.version,feedback:'  Exact opinion  \n'};
+ assert.equal((await send('rework','POST',body,'a',{...headers,origin:'https://foreign.invalid'})).status,403);
+ assert.equal((await send('rework','POST',body,'a',headers,guest)).status,403);
+ assert.equal((await send('rework','POST',body,'b')).status,404);
+ assert.equal((await send('rework','POST',{...body,execution:{phase:'finished'}})).status,400);
+ // Stale v105 UI cannot accidentally save an opinion without launching it,
+ // nor continue sending old intervention mutations.
+ assert.equal((await send('intervention','POST',{version:c.version,mode:'required'})).status,409);
+ assert.equal((await send('comments','POST',{version:c.version,text:'Should not dispatch'})).status,409);
+ assert.equal(store.list('a')[0].status,'review');assert.equal(store.list('a')[0].comments.length,0);
+ const submitted=await send('rework','POST',body);assert.equal(submitted.status,200);
+ assert.equal(submitted.data.execution.prompt,body.feedback);assert.equal(submitted.data.comments[0].text,body.feedback);
+ assert.equal(submitted.data.status,'doing');
+ assert.equal((await send('rework','POST',body)).status,409);assert.equal(seen.filter(x=>x[0]==='rework').length,1);
+ c=submitted.data;
  assert.equal((await send('cancel','POST',{version:c.version},'a',{...headers,'x-board-request':undefined})).status,403);
- assert.ok(!seen.some(x=>x[0]==='cancel'));
- assert.equal((await send('cancel','POST',{version:c.version})).status,409);
+ assert.ok(!seen.some(x=>x[0]==='cancel'));assert.equal((await send('cancel','POST',{version:c.version})).status,409);
  assert.equal(seen.filter(x=>x[0]==='cancel').length,1);
- assert.equal(store.list('a')[0].status,'todo');
+ assert.equal(store.list('a')[0].comments.length,1);
 });

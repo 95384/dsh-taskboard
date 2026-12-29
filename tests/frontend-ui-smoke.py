@@ -27,7 +27,7 @@ def run(top,url):
     projects={"A":"甲项目","B":"乙项目"}
     state={"A":[],"B":[],"O":[]}
     sessions={"A":"a-session","B":"b-session"}
-    writes=[]; executions=[]; errors=[]; opens=[]
+    writes=[]; executions=[]; reworks=[]; errors=[]; opens=[]; failure={"rework":None}
     top.on("pageerror",lambda exc: errors.append(str(exc)))
     def card(wid,cid,**values):
         return {"id":cid,"workspaceId":wid,"workspaceTitle":projects.get(wid,"已移除项目"),
@@ -61,23 +61,29 @@ def run(top,url):
                 assert body.get("status","todo")=="todo"
                 result=card(wid,"new-"+wid+"-"+str(len(rows)),**body);rows.append(result)
             else:
-                cid=u.path.split("/")[-2] if action in ("intervention","comments","cancel") else action
+                cid=u.path.split("/")[-2] if action in ("intervention","comments","cancel","rework") else action
                 idx=next(i for i,c in enumerate(rows) if c["id"]==cid)
                 c=rows[idx]
                 if body["version"]!=c["version"]:
                     route.fulfill(status=409,json={"error":"任务已更新。请刷新后再试。"});return
                 if m=="POST":
-                    if action=="intervention":
-                        c["intervention"]={"mode":body["mode"],"note":body["note"].strip(),"updatedAt":"2025-01-01T00:00:00Z"}
-                    elif action=="comments":
-                        c["comments"].append({"id":"comment-"+str(len(c["comments"])+1),"at":"2025-01-01T00:00:00Z","text":body["text"]})
+                    if action=="rework":
+                        assert set(body)=={"version","feedback"} and body["feedback"].strip()
+                        assert c["sessionId"] and (c["status"]=="review" or c["status"]=="doing" and c["execution"]["phase"]=="finished")
+                        if failure["rework"]=="before":
+                            failure["rework"]=None;route.abort();return
+                        aid="rework-"+str(len(reworks)+1); reworks.append(dict(body))
+                        c["comments"].append({"id":aid,"at":"2025-01-01T00:00:0"+str(3+len(reworks))+"Z","kind":"rework","attemptId":aid,"text":body["feedback"]})
+                        c.update(status="doing",execution={"id":aid,"phase":"running","sessionId":c["sessionId"]})
+                        c["version"]+=1;result=c
+                        if failure["rework"]=="after":
+                            failure["rework"]=None;route.abort();return
                     else:
-                        assert action=="cancel"
-                        # Ack only; DSH decides the eventual real phase.
+                        assert action=="cancel", "No manual intervention or generic comment API in v106"
                         assert c["execution"]["phase"] in ("running","waiting","submitted","uncertain")
-                    c["version"]+=1; result=c
+                        c["version"]+=1;result=c
                 elif m=="PATCH":
-                    assert not (c["status"]=="todo" and body.get("status")=="doing"), "Start must use bridge, not status patch"
+                    assert not (c["status"] in ("todo","review") and body.get("status")=="doing"), "Start/rework must not PATCH status"
                     result={**c,**body,"version":c["version"]+1};rows[idx]=result
                 else:
                     assert m=="DELETE";rows.pop(idx);result={}
@@ -95,7 +101,7 @@ def run(top,url):
             assert bool(msg.get("retry"))==(phase in ("failed","canceled"))
             assert bool(msg.get("resume"))==(phase in ("preparing","uncertain"))
             executions.append(dict(msg)); c.update(status="doing",sessionId=sessions[wid],version=c["version"]+1,
-                execution={"id":"attempt-"+str(len(executions)),"phase":"running"})
+                execution={"id":"attempt-"+str(len(executions)),"phase":"running","sessionId":sessions[wid]})
             return {"type":"board-execution","workspaceId":wid,"cardId":c["id"],"phase":"done"}
         if kind=="board-open-session":
             assert msg["id"]==sessions[msg["workspaceId"]]; opens.append(msg);return None
@@ -164,30 +170,64 @@ def run(top,url):
     for name in ("#title","#description","#execution-prompt","#model","#reasoning","#status","#session","#add-check","#delete"):
         expect(q(name)).to_be_disabled()
     page.click("#cancel");expect(q("#detail")).to_be_visible()
-    # Inline comments and notes survive a live genuine waiting event; annotations cannot clear that wait.
-    page.fill("#intervention-note","请人工提供凭据")
-    page.fill("#detail-comment","<img onerror=fixture> 交接备注")
+    # Actual waiting remains and old intervention/comments persist only as historical data.
+    state["A"][0]["intervention"]={"mode":"required","note":"历史介入备注"}
+    state["A"][0]["history"].append({"at":"2025-01-01T00:00:01Z","text":"旧人工介入记录"})
+    state["A"][0]["comments"].append({"id":"old-human","at":"2025-01-01T00:00:01Z","text":"<img onerror=fixture> 旧评论"})
     state["A"][0]["execution"]["phase"]="waiting";state["A"][0]["version"]+=1
-    expect(q("#manual-badges")).to_contain_text("DSH 实际等待用户",timeout=8000)
-    expect(q("#intervention-note")).to_have_value("请人工提供凭据")
-    expect(q("#detail-comment")).to_have_value("<img onerror=fixture> 交接备注")
-    page.click("#intervention-required");expect(q("#manual-badges")).to_contain_text("人工标记：需人介入")
-    page.click("#intervention-clear");expect(q("#manual-badges")).to_contain_text("人工标记：已解除")
-    expect(q("#manual-badges")).to_contain_text("DSH 实际等待用户")
-    page.click("#intervention-auto");expect(q("#manual-badges")).to_contain_text("自动识别")
-    page.click("#comment-add");expect(q("#detail-comments")).to_contain_text("<img onerror=fixture> 交接备注")
-    assert not q("#detail-comments img").count() and len(executions)==1
+    expect(q("#detail-phase")).to_have_text("等待用户",timeout=8000)
+    expect(q("#feedback-form")).to_be_hidden()
+    assert not q(".manual-badge,#intervention-note,#detail-comment").count()
+    expect(q("#detail-messages [data-role=user]")).to_contain_text("<img onerror=fixture> 旧评论")
+    assert not q("#detail-messages img").count()
+    expect(q("#execution-records")).not_to_have_attribute("open","")
+    assert "旧人工介入记录" not in q("#detail-messages").inner_text()
     page.click("#detail-cancel-execution");page.click("#confirm-yes")
-    expect(q("#detail-action-status")).to_contain_text("等待 DSH 确认")
-    expect(q("#detail-phase")).to_have_text("等待用户")
-    # Actual completion appears in open detail without replacing user inputs or fabricating text.
+    expect(q("#detail-action-status")).to_contain_text("等待 DSH 确认");expect(q("#detail-phase")).to_have_text("等待用户")
     state["A"][0].update(status="review",version=state["A"][0]["version"]+1)
     state["A"][0]["execution"]["phase"]="finished"
-    state["A"][0]["handoffs"].append({"attemptId":"attempt-1","sessionId":"a-session","turn":1,"at":"2025-01-01T00:00:00Z","text":"真实最终回复 <img onerror=fixture>","truncated":True})
-    expect(q("#detail-output")).to_contain_text("DSH 最终回复（节选）",timeout=8000)
-    expect(q("#detail-output")).to_contain_text("真实最终回复 <img onerror=fixture>")
-    assert not q("#detail-output img").count()
-    expect(q("#detail-cancel-execution")).to_be_hidden()
+    state["A"][0]["handoffs"].append({"attemptId":"attempt-1","sessionId":"a-session","turn":1,"at":"2025-01-01T00:00:02Z","text":"真实最终回复 <img onerror=fixture>","truncated":True})
+    chat=q("#detail-messages")
+    expect(chat).to_contain_text("DSH 最终回复（节选）",timeout=8000)
+    expect(chat).to_contain_text("真实最终回复 <img onerror=fixture>")
+    assert chat.locator(".chat-message").evaluate_all("(els)=>els.map(e=>e.dataset.role)")==["user","assistant"]
+    assert not chat.locator("img").count()
+    # Status action only focuses feedback and cannot advance automatically.
+    before=len(writes);q("#detail-transition-actions [data-target=doing]").click()
+    expect(q("#detail-feedback")).to_be_focused()
+    expect(q("#feedback-send")).to_be_disabled()
+    assert len(writes)==before and state["A"][0]["status"]=="review"
+    # Editor cannot bypass evidence; explicit navigation points back to feedback.
+    page.click("#detail-edit");page.fill("#description","未保存的文字");page.select_option("#status","doing")
+    expect(q("#form-error")).to_contain_text("请先保存")
+    expect(q("#description")).to_have_value("未保存的文字")
+    expect(q("#status")).to_have_value("review")
+    page.fill("#description","说明");page.select_option("#status","doing")
+    expect(q("#editor")).to_be_hidden();expect(q("#detail-feedback")).to_be_focused()
+    close_detail()
+    # Drag review→doing also only opens feedback and leaves task in review.
+    a.drag_to(q("[data-status=doing]"));expect(q("#detail")).to_be_visible();expect(q("#detail-feedback")).to_be_focused()
+    assert len(writes)==before and not reworks
+    page.fill("#detail-feedback","  ");expect(q("#feedback-send")).to_be_disabled()
+    exact="请修正第一处\n\n保持换行  "
+    page.fill("#detail-feedback",exact)
+    # Version conflict and network failure (without durable write) preserve draft.
+    state["A"][0]["version"]+=1;page.click("#feedback-send")
+    expect(q("#detail-error")).to_contain_text("输入内容仍保留");expect(q("#detail-feedback")).to_have_value(exact);assert not reworks
+    failure["rework"]="before";page.click("#feedback-send")
+    expect(q("#detail-error")).to_contain_text("输入内容仍保留");expect(q("#detail-feedback")).to_have_value(exact);assert not reworks
+    # A separate explicit send performs real rework using the raw feedback only.
+    page.click("#feedback-send")
+    expect(q("#detail-phase")).to_have_text("执行中")
+    expect(q("#detail-feedback")).to_have_value("")
+    assert len(reworks)==1 and reworks[0]["feedback"]==exact and len(executions)==1
+    expect(q("#detail-messages [data-role=user]").last.locator(".chat-bubble")).to_have_text(exact.strip())
+    expect(q("#feedback-form")).to_be_hidden()
+    state["A"][0].update(status="review",version=state["A"][0]["version"]+1)
+    state["A"][0]["execution"]["phase"]="finished"
+    state["A"][0]["handoffs"].append({"attemptId":"rework-1","sessionId":"a-session","turn":2,"at":"2025-01-01T00:00:05Z","text":"第一轮返工完成"})
+    expect(chat).to_contain_text("第一轮返工完成",timeout=8000)
+    assert chat.locator(".chat-message").evaluate_all("(els)=>els.map(e=>e.dataset.role)")==["user","assistant","user","assistant"]
     close_detail()
     expect(q("[data-status=review] .card[data-workspace=A]")).to_have_count(1,timeout=8000)
     a.get_by_role("button",name="人工验收：<img onerror=test> 甲任务").click()
@@ -196,8 +236,17 @@ def run(top,url):
     expect(q("[data-status=done] .card[data-workspace=A]")).to_have_count(1)
     edit_card(a.locator(".card-title"));expect(q("#title")).to_be_disabled()
     page.select_option("#status","doing");page.click("#save");close_detail()
-    expect(a.locator(".execute-action")).to_have_text("开始返工")
+    expect(a.locator(".execute-action")).to_have_text("填写修改意见")
     assert len(executions)==1, "Manual reopen must not dispatch"
+    a.locator(".execute-action").click();expect(q("#detail")).to_be_visible();expect(q("#detail-feedback")).to_be_focused()
+    second="重新打开后继续修改"
+    page.fill("#detail-feedback",second);failure["rework"]="after";page.click("#feedback-send")
+    expect(q("#detail-action-status")).to_contain_text("本次修改意见已记录")
+    expect(q("#detail-feedback")).to_have_value("")
+    assert len(reworks)==2 and reworks[1]["feedback"]==second and len(executions)==1
+    state["A"][0].update(status="review",version=state["A"][0]["version"]+1)
+    state["A"][0]["execution"]["phase"]="finished"
+    expect(q("#detail-phase")).to_have_text("待验收",timeout=8000);close_detail()
 
     # Drag an unrelated pending task into doing, and explicitly retry/verify.
     b.drag_to(q("[data-status=doing]"));expect(b.locator(".execution-badge")).to_have_text("执行中");expect(q("#detail")).to_be_hidden()
@@ -230,7 +279,7 @@ def run(top,url):
         expect(q(control)).to_be_visible()
     orphan=q(".card[data-workspace=O]"); assert not orphan.locator(".quick").count()
     orphan.locator(".card-title").click();expect(q("#detail")).to_be_visible()
-    expect(q("#detail-edit")).to_be_hidden();expect(q("#intervention-required")).to_be_disabled();expect(q("#comment-add")).to_be_disabled()
+    expect(q("#detail-edit")).to_be_hidden();expect(q("#feedback-send")).to_be_disabled()
     assert q("#detail").evaluate("el => el.scrollWidth <= el.clientWidth+2");close_detail()
     edit_card(a.locator(".card-title"));page.fill("#execution-prompt","待复制的修改");state["A"][0]["version"]+=1;page.click("#save")
     expect(q("#form-error")).to_contain_text("重新打开");expect(q("#execution-prompt")).to_have_value("待复制的修改")
@@ -238,8 +287,8 @@ def run(top,url):
     edit_card(a.locator(".card-title"));page.click("#delete");page.click("#confirm-yes");expect(a).to_have_count(0);close_detail()
     projects.pop("A");page.click("#refresh");expect(q("#project-count")).to_contain_text("1 个可用")
     page.click("#new");expect(q("#workspace")).to_have_value("B");expect(q("#workspace")).to_be_disabled();page.click("#cancel")
-    assert len(executions)==5 and not errors, errors
-    print(f"PASS: wide read detail, keyboard/full card vs controls, live real wait/manual annotation, comments, genuine handoff, cancel ack, global board, exact execution Prompt field, model and reasoning, explicit start click/drop/detail, retry/resume, review, scoped sessions, conflict and mobile. {len(writes)} writes, {len(executions)} simulated dispatches (no models).")
+    assert len(executions)==5 and len(reworks)==2 and not errors, errors
+    print(f"PASS: wide read detail, keyboard/full card, real wait, chronological chat bubbles, genuine handoff, explicit rework/drag/focus, conflict and network uncertainty, cancel ack, global board, exact execution Prompt field, model and reasoning, explicit start click/drop/detail, retry/resume, review, scoped sessions, conflict and mobile. {len(writes)} writes, {len(executions)} simulated dispatches (no models).")
 
 
 if __name__=="__main__":

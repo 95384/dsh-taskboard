@@ -47,7 +47,7 @@ function fixture(t){
   }};
  const engine=new BoardExecution(ctx,store);
  t.after(()=>{engine.close();store.close();rmSync(dir,{recursive:true,force:true});});
- return {store,engine,calls,sessions,agents,cancelCalls,queueCalls,disableModel:()=>{routeAllowed=false;},lostAck:()=>{hold=true;}};
+ return {store,engine,calls,sessions,agents,cancelCalls,queueCalls,disableModel:()=>{routeAllowed=false;},enableModel:()=>{routeAllowed=true;},lostAck:()=>{hold=true;}};
 }
 test('explicit start binds real session fixture, applies local selection, deduplicates, verifies waiting/review and rework',async t=>{
  const {store,engine,calls,sessions,agents}=fixture(t);
@@ -70,11 +70,24 @@ test('explicit start binds real session fixture, applies local selection, dedupl
  s.events.push(...data.slice(4));engine.onSessionEvent(s,data.at(-1));a.status='idle';
  c=store.list('w')[0];assert.equal(c.status,'review');assert.equal(c.execution.phase,'finished');
  const old=c.execution.id,sessionId=c.sessionId;
- c=store.update('w',c.id,{version:c.version,status:'doing',executionPrompt:'New user instruction'});
+ assert.throws(()=>store.update('w',c.id,{version:c.version,status:'doing'}),{status:409});
+ await assert.rejects(engine.start('w',c.id,{version:c.version}),{status:409});
+ await assert.rejects(engine.rework('w',c.id,{version:c.version,feedback:' \n '}),{status:400});
  assert.equal(calls.length,1);
- c=await engine.start('w',c.id,{version:c.version});
+ const feedback='  New user instruction\nOnly feedback here  ';
+ const v=c.version;
+ const rework=engine.rework('w',c.id,{version:v,feedback});
+ await assert.rejects(engine.rework('w',c.id,{version:v,feedback}),{status:409});
+ c=await rework;
  assert.equal(calls.length,2);assert.notEqual(c.execution.id,old);assert.equal(c.sessionId,sessionId);
- assert.deepEqual(calls[1].content,[{type:'text',text:'Test\n\nWork\n\nNew user instruction'}]);
+ assert.deepEqual(calls[1].content,[{type:'text',text:feedback}]);
+ assert.equal(calls[1].sessionId,sessionId);
+ assert.equal(c.comments.length,1);
+ assert.equal(c.comments[0].attemptId,c.execution.id);
+ assert.equal(c.comments[0].id,c.execution.feedbackId);
+ assert.equal(c.comments[0].text,feedback);
+ await assert.rejects(engine.rework('w',c.id,{version:v,feedback}),{status:409});
+ assert.equal(calls.length,2);
 });
 test('unavailable route does not send; retry is explicit',async t=>{
  const {store,engine,calls,disableModel}=fixture(t);
@@ -195,4 +208,46 @@ test('cancel exact queued message ID, preserving unrelated pending work and awai
  const gone={...ev('agent/inbox/spliced',{target:'next-turn',start:0,removedCount:1,inserted:[],outcome:'canceled'}),seq:s.events.length};
  s.events.push(gone);a.inbox.nextTurn.shift();engine.onSessionEvent(s,gone);
  c=store.list('w')[0];assert.equal(c.execution.phase,'canceled');assert.equal(a.inbox.nextTurn[0].source.rpcId,'manual-other');
+});
+
+
+test('pre-admission rework failure keeps exact human feedback; explicit retry in same session sends original feedback once',async t=>{
+ const {store,engine,calls,sessions,agents,disableModel,enableModel}=fixture(t);
+ let c=store.create('w',{title:'Task',description:'Description',executionPrompt:'Original instructions',modelSelection:selected});
+ c=await engine.start('w',c.id,{version:c.version});
+ const s=sessions.get(c.sessionId),a=agents.get(c.sessionId),sid=c.sessionId;
+ const done=[...ownStart(c.execution.id),assistant('Real reply'),doneEvent('completed')];
+ s.events.splice(0,s.events.length,...seq(done));a.status='idle';engine.onSessionEvent(s,done.at(-1));
+ c=store.list('w')[0];assert.equal(c.status,'review');
+ disableModel();
+ const feedback='  Fix the failed validation.\nPreserve formatting.  ';
+ c=await engine.rework('w',c.id,{version:c.version,feedback});
+ assert.equal(c.execution.phase,'failed');assert.equal(c.status,'doing');
+ assert.equal(c.comments.length,1);assert.equal(c.comments[0].text,feedback);assert.equal(calls.length,1);
+ const failedId=c.execution.id,feedbackId=c.execution.feedbackId;
+ await assert.rejects(engine.rework('w',c.id,{version:c.version,feedback:'other opinion'}),{status:409});
+ c=store.update('w',c.id,{version:c.version,description:'Changed original description',executionPrompt:'Changed original instructions'});
+ enableModel();c=await engine.start('w',c.id,{version:c.version,retry:true});
+ assert.equal(c.execution.phase,'submitted');assert.equal(calls.length,2);assert.equal(c.comments.length,1);
+ assert.equal(c.execution.kind,'rework');assert.equal(c.execution.feedbackId,feedbackId);assert.notEqual(c.execution.id,failedId);assert.equal(c.sessionId,sid);
+ assert.deepEqual(calls[1].content,[{type:'text',text:feedback}]);assert.equal(calls[1].sessionId,sid);
+ await engine.synchronize();assert.equal(calls.length,2);
+});
+test('lost rework acknowledgement preserves comment + exact request ID, stale submit and passive refresh never replay',async t=>{
+ const {store,engine,calls,sessions,agents,lostAck}=fixture(t);
+ let c=store.create('w',{title:'Task',modelSelection:selected});
+ c=await engine.start('w',c.id,{version:c.version});
+ const s=sessions.get(c.sessionId),a=agents.get(c.sessionId);
+ const done=[...ownStart(c.execution.id),assistant('Actual'),doneEvent('completed')];
+ s.events.splice(0,s.events.length,...seq(done));a.status='idle';engine.onSessionEvent(s,done.at(-1));
+ c=store.list('w')[0];assert.equal(c.status,'review');
+ const oldVersion=c.version,feedback='Follow-up only';
+ lostAck();c=await engine.rework('w',c.id,{version:oldVersion,feedback});
+ assert.equal(calls.length,2);assert.equal(c.comments.length,1);
+ const id=c.execution.id;
+ await assert.rejects(engine.rework('w',c.id,{version:oldVersion,feedback}),{status:409});
+ await engine.synchronize();c=store.list('w')[0];assert.equal(c.execution.phase,'uncertain');
+ assert.equal(c.execution.id,id);assert.equal(c.execution.prompt,feedback);
+ c=await engine.start('w',c.id,{version:c.version,resume:true});
+ assert.equal(calls.length,2);assert.equal(c.comments.length,1);assert.equal(c.execution.id,id);
 });

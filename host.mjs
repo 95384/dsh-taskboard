@@ -123,11 +123,15 @@ export function boardHandler(ctx,store,execution=new BoardExecution(ctx,store)){
       const w=workspaceOf(ctx,wid), body=await bodyOf(req);
       const start=/^\/studio-taskboard-api\/cards\/([\w-]+)\/start$/.exec(p);
       if(start&&req.method==='POST')return json(res,200,decorate(await execution.start(w.id,start[1],body),w.id));
-      const operation=/^\/studio-taskboard-api\/cards\/([\w-]+)\/(intervention|comments|cancel)$/.exec(p);
+      const operation=/^\/studio-taskboard-api\/cards\/([\w-]+)\/(rework|cancel|comments|intervention)$/.exec(p);
       if(operation&&req.method==='POST'){
         const [,id,op]=operation;
-        const card=op==='intervention'?store.setIntervention(w.id,id,body):
-          op==='comments'?store.addComment(w.id,id,body):await execution.cancel(w.id,id,body);
+        // Old annotation rows remain readable. A stale previous client must
+        // not silently save standalone comments or trigger an unapproved
+        // real model call: only explicit feedback on the rework endpoint sends.
+        if(op==='comments')throw error(409,'请在待验收任务的交接记录中填写修改意见并明确发送返工。');
+        if(op==='intervention')throw error(409,'本版本暂停人工介入标记；原有历史仍保留。');
+        const card=op==='rework'?await execution.rework(w.id,id,body):await execution.cancel(w.id,id,body);
         return json(res,200,decorate(card,w.id));
       }
       if(body.sessionId!=null&&!sessionRows(ctx,w).some(s=>s.id===body.sessionId))throw error(400,'关联的会话不属于当前工作区，或已归档。');

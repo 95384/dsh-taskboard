@@ -102,9 +102,8 @@ test('human flow enforces review, unresolved checklist, standalone reopen and se
   blocked(409, () => move(db, c, 'done'));
   blocked(409, () => db.update('w', c.id, { version: c.version, status: 'done', checklist: [] }));
   assert.deepEqual(db.list('w'), [c]);
-  c = move(db, c, 'doing');
+  blocked(409, () => move(db, c, 'doing'));
   c = db.update('w', c.id, { version: c.version, checklist: [{ text: '验收', done: true }] });
-  c = move(db, c, 'review');
   c = move(db, c, 'done');
   assert.match(c.history.at(-1).text, /人工验收通过/);
   blocked(409, () => db.update('w', c.id, { version: c.version, title: '绕过重开' }));
@@ -408,9 +407,10 @@ test('execution snapshots canonical task, model and actual route; owner edits ca
   blocked(409,()=>start(reopened,c));
   c = move(reopened,c,'doing');
   c=reopened.update('w',c.id,{version:c.version,executionPrompt:'New rework prompt'});
-  const rework=start(reopened,c);
+  blocked(409,()=>start(reopened,c));
+  const rework=reopened.beginRework('w',c.id,{version:c.version,feedback:'Actual feedback only'});
   assert.notEqual(rework.execution.id,attempt.id);
-  assert.equal(rework.execution.prompt, 'Task title\n\nMultiline instruction\nCheck output\n\nNew rework prompt');
+  assert.equal(rework.execution.prompt, 'Actual feedback only');
   assert.match(rework.history.at(-3).text,/人工重新打开/);
 });
 
@@ -540,9 +540,9 @@ test('official inbox turn proof immutable; agent evidence is audit-only until ma
   db.close();
   const restarted=open();
   assert.deepEqual(restarted.list('w'),[c]);
-  const returned=move(restarted,c,'doing');
-  assert.match(returned.history.at(-1).text,/人工退回返工/);
-  const next=start(restarted,returned);
+  blocked(409,()=>move(restarted,c,'doing'));
+  const next=restarted.beginRework('w',c.id,{version:c.version,feedback:'Review feedback'});
+  assert.match(next.history.at(-1).text,/人工退回返工/);
   assert.equal(next.execution.turn,undefined);
   blocked(409,()=>recordTurn(restarted,c,1));
 });
@@ -834,8 +834,8 @@ test('official completed-turn handoff is append-only, exact, deduplicated and in
     blocked(400,()=>save(captured,invalid));
   const annotated=comment(db,captured,'Human comment, not final output');
   assert.deepEqual(annotated.handoffs,captured.handoffs);
-  c=move(db,annotated,'doing');
-  c=claim(db,resolveModel(db,start(db,c)));
+  c=db.beginRework('w',annotated.id,{version:annotated.version,feedback:'Rework handoff details'});
+  c=claim(db,resolveModel(db,c));
   c=recordTurn(db,c,16);
   assert.notEqual(c.execution.id,captured.execution.id);
   assert.deepEqual(c.handoffs,captured.handoffs);
@@ -854,4 +854,254 @@ test('official completed-turn handoff is append-only, exact, deduplicated and in
   continued.handoffs[0].text='snapshot mutation';
   db.close();
   assert.deepEqual(open().list('w'),[persisted]);
+});
+
+const rework=(db,card,feedback)=>db.beginRework('w',card.id,{version:card.version,feedback});
+function finishTask(db,card,turn=31) {
+  let c=start(db,card);
+  c=claim(db,resolveModel(db,c,card.modelSelection??model));
+  c=recordTurn(db,c,turn);
+  return phase(db,c,'finished');
+}
+
+test('review rejection atomically saves exactly one raw human feedback and new same-session rework attempt, no original task info in prompt',t=>{
+  const {db,open}=setup(t);
+  const original=db.create('w',{
+    title:'ORIGINAL TITLE',description:'ORIGINAL DESCRIPTION',executionPrompt:'ORIGINAL PROMPT',
+    sessionId:'original-session',modelSelection:model,checklist:[{text:'ORIGINAL CHECKLIST',done:false}],
+  });
+  let reviewed=finishTask(db,original,31);
+  reviewed=db.recordExecutionSummary('w',reviewed.id,reviewed.execution.id,'Verified first delivery');
+  reviewed=comment(db,reviewed,'Existing handoff note');
+  const frozenPrior=structuredClone(reviewed);
+  const feedback=' \n  请改第 2 段，保持其余内容。\n\t不要重做原任务。  \n ';
+  blocked(409,()=>move(db,reviewed,'doing'));
+  blocked(409,()=>start(db,reviewed));
+  const returned=rework(db,reviewed,feedback);
+  assert.equal(returned.status,'doing');
+  assert.equal(returned.version,reviewed.version+1);
+  assert.equal(returned.sessionId,'original-session');
+  assert.equal(returned.execution.sessionId,'original-session');
+  assert.equal(returned.execution.kind,'rework');
+  assert.equal(returned.execution.phase,'preparing');
+  assert.notEqual(returned.execution.id,reviewed.execution.id);
+  assert.equal(returned.execution.prompt,feedback);
+  assert.equal(returned.executionPrompt,original.executionPrompt);
+  assert.deepEqual(returned.execution.modelSelection,model);
+  assert.equal(returned.execution.turn,undefined);
+  assert.equal(returned.execution.actualModelSelection,undefined);
+  assert.deepEqual(returned.handoffs,frozenPrior.handoffs);
+  assert.deepEqual(returned.comments.slice(0,-1),frozenPrior.comments);
+  const newComment=returned.comments.at(-1);
+  assert.match(newComment.id,/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/);
+  assert.deepEqual(newComment,{
+    id:returned.execution.feedbackId,at:returned.updatedAt,text:feedback,attemptId:returned.execution.id,kind:'rework',
+  });
+  assert.equal(returned.execution.createdAt,newComment.at);
+  assert.deepEqual(returned.history.slice(0,-1),frozenPrior.history);
+  assert.match(returned.history.at(-1).text,/人工退回返工/);
+  const other=open();
+  blocked(409,()=>rework(other,reviewed,feedback)); // stale retry never creates duplicate bubble
+  blocked(409,()=>rework(other,returned,feedback)); // still executing
+  assert.deepEqual(other.list('w'),[returned]);
+  db.close();
+  assert.deepEqual(open().list('w'),[returned]);
+});
+
+test('legacy manually reviewed tasks may rework only with a real linked session; reopened finished tasks require fresh feedback',t=>{
+  const {db}=setup(t);
+  let legacy=db.create('w',{title:'Legacy task',sessionId:'old-session'});
+  legacy=move(db,move(db,legacy,'doing'),'review');
+  legacy=comment(db,legacy,'Existing old-format comment');
+  assert.equal(legacy.execution,null);
+  const next=rework(db,legacy,'Legacy correction');
+  assert.equal(next.execution.prompt,'Legacy correction');
+  assert.equal(next.execution.sessionId,'old-session');
+  assert.equal(next.comments.length,2);
+  assert.deepEqual(next.comments[0],legacy.comments[0]);
+  assert.equal(next.comments[1].kind,'rework');
+  let unlinked=db.create('w',{title:'No session'});
+  unlinked=move(db,move(db,unlinked,'doing'),'review');
+  blocked(409,()=>rework(db,unlinked,'Please fix'));
+  assert.deepEqual(db.list('w').find(row=>row.id===unlinked.id),unlinked);
+  let done=finishTask(db,db.create('w',{title:'Finished previously',sessionId:'completed-session'}));
+  done=move(db,done,'done');
+  blocked(409,()=>rework(db,done,'Not reopened'));
+  const reopened=move(db,done,'doing');
+  assert.deepEqual(reopened.execution,done.execution); // this only reopens, never dispatches
+  blocked(409,()=>start(db,reopened));
+  blocked(409,()=>move(db,reopened,'todo'));
+  const returned=rework(db,reopened,'Fresh rework feedback');
+  assert.equal(returned.execution.prompt,'Fresh rework feedback');
+  assert.equal(returned.execution.sessionId,done.execution.sessionId);
+});
+
+test('rework failure or cancel retries preserve only original feedback, same feedback ID and session, with a fresh attempt and current model',t=>{
+  const {db,open}=setup(t);
+  let c=finishTask(db,db.create('w',{title:'Initial',description:'Must not resend initial data',sessionId:'s'}));
+  c=rework(db,c,' \nOnly the actual feedback.\n ');
+  const feedback=c.comments.at(-1);
+  const firstAttempt=c.execution.id;
+  c=claim(db,resolveModel(db,c));
+  c=recordTurn(db,c,32);
+  c=phase(db,c,'failed','definite failure');
+  assert.equal(c.status,'doing');
+  blocked(409,()=>rework(db,c,'Different feedback not allowed while failed'));
+  blocked(409,()=>start(db,c));
+  blocked(409,()=>db.update('w',c.id,{version:c.version,sessionId:'different'}));
+  const updatedModel={provider:'new-provider',model:'new-model',reasoningEffort:'low'};
+  c=db.update('w',c.id,{version:c.version,title:'Updated title',description:'Updated description',executionPrompt:'Updated execution prompt',modelSelection:updatedModel});
+  let retry=start(db,c,{retry:true});
+  assert.notEqual(retry.execution.id,firstAttempt);
+  assert.equal(retry.execution.kind,'rework');
+  assert.equal(retry.execution.feedbackId,feedback.id);
+  assert.equal(retry.execution.prompt,feedback.text);
+  assert.equal(retry.execution.sessionId,'s');
+  assert.deepEqual(retry.execution.modelSelection,updatedModel);
+  assert.deepEqual(retry.comments,c.comments);
+  assert.equal(retry.comments.at(-1).attemptId,firstAttempt);
+  blocked(409,()=>db.claimSubmission('w',c.id,firstAttempt));
+  retry=claim(db,resolveModel(db,retry,updatedModel));
+  retry=phase(db,retry,'canceled');
+  const third=start(db,retry,{retry:true});
+  assert.notEqual(third.execution.id,retry.execution.id);
+  assert.equal(third.execution.prompt,feedback.text);
+  assert.deepEqual(third.comments,retry.comments);
+  let uncertain=claim(db,resolveModel(db,third,updatedModel));
+  uncertain=phase(db,uncertain,'uncertain','No confirmed receipt');
+  blocked(409,()=>start(db,uncertain,{retry:true}));
+  db.close();
+  const restored=open();
+  const resumed=resume(restored,restored.list('w')[0]);
+  assert.equal(resumed.execution.id,uncertain.execution.id);
+  assert.equal(resumed.execution.feedbackId,feedback.id);
+  assert.equal(resumed.execution.prompt,feedback.text);
+  assert.equal(resumed.execution.sessionId,'s');
+  assert.equal(resumed.execution.submittedAt,uncertain.execution.submittedAt);
+  assert.deepEqual(resumed.comments,[feedback]);
+});
+
+test('rework validates exact payload, states, original session ownership and competing active sessions',t=>{
+  const {db}=setup(t);
+  const todo=db.create('w',{title:'Not reviewed',sessionId:'s'});
+  blocked(409,()=>rework(db,todo,'feedback'));
+  const doing=move(db,todo,'doing');
+  blocked(409,()=>rework(db,doing,'feedback'));
+  let c=move(db,doing,'review');
+  for(const feedback of [undefined,null,{},[],false,1,'',' \n\t','x'.repeat(12001),'bad\u0000','\uD800'])
+    blocked(400,()=>rework(db,c,feedback));
+  for(const key of ['workspace','sessionId','attemptId','kind','prompt','comments','execution','feedbackId','__proto__']){
+    blocked(400,()=>db.beginRework('w',c.id,{version:c.version,feedback:'valid',[key]:'spoof'}));
+    if(key!=='sessionId') blocked(400,()=>db.update('w',c.id,{version:c.version,[key]:'spoof'}));
+  }
+  for(const version of [undefined,null,0,'1',2.2])blocked(400,()=>db.beginRework('w',c.id,{version,feedback:'valid'}));
+  blocked(404,()=>db.beginRework('other',c.id,{version:c.version,feedback:'valid'}));
+  const competitor=start(db,db.create('w',{title:'Busy same session',sessionId:'s'}));
+  blocked(409,()=>rework(db,c,'Session busy'));
+  assert.deepEqual(db.list('w').find(x=>x.id===c.id),c);
+  phase(db,competitor,'canceled');
+  const attempt=rework(db,c,'x'.repeat(12000));
+  assert.equal(attempt.execution.prompt.length,12000);
+  assert.equal(attempt.comments.at(-1).text,attempt.execution.prompt);
+});
+
+test('rework preserves old rows and refuses mismatched previous session even for old data; event failure rolls back both feedback and execution',t=>{
+  const {db,dir,open}=setup(t);
+  let c=finishTask(db,db.create('w',{title:'Atomic feedback',sessionId:'real-session'}));
+  c=comment(db,c,'Old comment');
+  db.close();
+  const raw=new DatabaseSync(join(dir,'board.sqlite'));
+  let restored;
+  try {
+    const body=JSON.parse(raw.prepare('SELECT body FROM board_cards WHERE id=?').get(c.id).body);
+    body.sessionId='wrong-session'; // defensive fixture for an older or inconsistent row
+    raw.prepare('UPDATE board_cards SET body=? WHERE id=?').run(JSON.stringify(body),c.id);
+    const before=raw.prepare('SELECT * FROM board_cards ORDER BY id').all();
+    const eventsBefore=raw.prepare('SELECT * FROM board_events ORDER BY seq').all();
+    restored=open();
+    const mismatched=restored.list('w')[0];
+    blocked(409,()=>rework(restored,mismatched,'No cross-session feedback'));
+    assert.deepEqual(raw.prepare('SELECT * FROM board_cards ORDER BY id').all(),before);
+    assert.deepEqual(raw.prepare('SELECT * FROM board_events ORDER BY seq').all(),eventsBefore);
+    body.sessionId='real-session';
+    raw.prepare('UPDATE board_cards SET body=? WHERE id=?').run(JSON.stringify(body),c.id);
+    const corrected=restored.list('w')[0];
+    assert.deepEqual(corrected,c);
+    raw.exec("CREATE TRIGGER force_rework_rollback BEFORE INSERT ON board_events BEGIN SELECT RAISE(ABORT, 'deliberate audit failure'); END");
+    assert.throws(()=>rework(restored,corrected,'Must roll back'),/deliberate audit failure/);
+    assert.deepEqual(restored.list('w'),[corrected]);
+    assert.deepEqual(raw.prepare('SELECT * FROM board_events ORDER BY seq').all(),eventsBefore);
+    raw.exec('DROP TRIGGER force_rework_rollback');
+    const retried=rework(restored,corrected,'Now atomic');
+    assert.equal(retried.comments.length,corrected.comments.length+1);
+    assert.deepEqual(retried.comments[0],corrected.comments[0]);
+    assert.equal(retried.execution.prompt,'Now atomic');
+    assert.equal(raw.prepare('PRAGMA user_version').get().user_version,1);
+  } finally {raw.close();}
+});
+
+test('two independent rework clients cannot both persist feedback for the same version',async t=>{
+  const {db,dir}=setup(t);
+  const card=finishTask(db,db.create('w',{title:'Race',sessionId:'s'}));
+  const moduleURL=new URL('../store.mjs',import.meta.url).href;
+  const race=feedback=>new Promise((resolve,reject)=>{
+    const worker=new Worker(`
+      const {workerData:d,parentPort}=require('node:worker_threads');
+      (async()=>{
+        const {BoardStore}=await import(d.moduleURL);
+        const db=new BoardStore(d.dir);
+        try {
+          const result=db.beginRework('w',d.id,{version:d.version,feedback:d.feedback});
+          parentPort.postMessage({status:200,identity:result.execution.id});
+        } catch(e) {if(!e.status)throw e;parentPort.postMessage({status:e.status});}
+        finally {db.close();}
+      })().catch(e=>{throw e;});
+    `,{eval:true,workerData:{moduleURL,dir,id:card.id,version:card.version,feedback}});
+    let result;
+    worker.once('message',value=>result=value);
+    worker.once('error',reject);
+    worker.once('exit',code=>code===0?resolve(result):reject(Error('Worker code '+code)));
+  });
+  const results=await Promise.all([race('First feedback'),race('Second feedback')]);
+  assert.deepEqual(results.map(row=>row.status).sort(),[200,409]);
+  const [winner]=db.list('w');
+  assert.equal(winner.version,card.version+1);
+  assert.equal(winner.comments.length,1);
+  assert.equal(winner.comments[0].text,winner.execution.prompt);
+  assert.equal(winner.comments[0].id,winner.execution.feedbackId);
+  assert.equal(winner.execution.id,results.find(row=>row.status===200).identity);
+  assert.equal(winner.history.length,card.history.length+1);
+});
+
+test('legal v1.0.5 legacy todo with finished attempt can only rework in original session with exact feedback',t=>{
+  const {db,dir,open}=setup(t);
+  let c=finishTask(db,db.create('w',{title:'Legacy reopened then parked',sessionId:'original-session'}));
+  c=move(db,move(db,c,'done'),'doing');
+  db.close();
+  // v1.0.5 permitted doing → todo after reopening. Recreate that persisted row
+  // without making the new store rewrite the old state on read.
+  const raw=new DatabaseSync(join(dir,'board.sqlite'));
+  try {
+    const old=JSON.parse(raw.prepare('SELECT body FROM board_cards WHERE id=?').get(c.id).body);
+    old.status='todo';
+    old.version++;
+    const at=new Date().toISOString();
+    old.updatedAt=at;
+    raw.prepare('UPDATE board_cards SET body=? WHERE id=?').run(JSON.stringify(old),c.id);
+    raw.prepare('INSERT INTO board_events(card_id,at,text) VALUES(?,?,?)').run(c.id,at,'进行中 → 待办');
+    const rows=raw.prepare('SELECT * FROM board_cards ORDER BY id').all();
+    const restored=open();
+    const [legacy]=restored.list('w');
+    assert.equal(legacy.status,'todo');
+    assert.equal(legacy.execution.phase,'finished');
+    assert.deepEqual(legacy.execution,c.execution);
+    assert.deepEqual(raw.prepare('SELECT * FROM board_cards ORDER BY id').all(),rows);
+    blocked(409,()=>start(restored,legacy));
+    blocked(400,()=>rework(restored,legacy,'   '));
+    const returned=rework(restored,legacy,' Legacy-only feedback. ');
+    assert.equal(returned.status,'doing');
+    assert.equal(returned.execution.prompt,' Legacy-only feedback. ');
+    assert.equal(returned.execution.sessionId,'original-session');
+    assert.equal(returned.comments.at(-1).text,' Legacy-only feedback. ');
+  } finally {raw.close();}
 });

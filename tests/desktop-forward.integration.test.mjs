@@ -155,6 +155,16 @@ test('real official DSH Desktop authentication: fixed create/patch/delete via fo
   assert.equal(changed.data.title,'Desktop updated');
   assert.equal(changed.data.executionPrompt,'Updated instructions');
   const saved=store.list('wa');
+  const reworkPath=API+'/cards/'+card.id+'/rework?workspace=wa';
+  const feedback={version:changed.data.version,feedback:'Exact feedback'};
+  // The official desktop authentication admits the new explicit rework
+  // route, but a card with no linked session must be refused by the business
+  // guard (409, not a write-auth 403); invalid origins still cannot reach it.
+  const noSession=await f(reworkPath,'POST',feedback);
+  assert.equal(noSession.status,409);
+  assert.match(noSession.data.error,/原关联会话不可用/);
+  assert.equal((await f(reworkPath,'POST',feedback,{'Origin':'https://foreign.invalid','X-Board-Request':'local'})).status,403);
+  assert.deepEqual(store.list('wa'),saved);
   const invalid=[ // direct-to-Host, not privileged Electron IPC
     ['missing marker',{cookie:privateCredential}],
     ['forged credential',{'x-board-request':'local',cookie:'dsh-desktop-session='+randomBytes(32).toString('base64url')}],

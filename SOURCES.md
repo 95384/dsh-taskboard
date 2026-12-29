@@ -38,3 +38,11 @@
 - 详情设计参考用户提供的交互截图：独立宽幅阅读区、人工介入、状态操作与交接记录；未复制相关参考项目源代码。
 - 官方固定 `@deepseek-ai/dsh-api-session-controller@0.4.0-rc.1`：`cancel({sessionId})` 仅限当前已证明唯一归属于任务的运行轮次（保留其他待处理输入），`updateQueue({sessionId,itemId,action:{kind:'remove'}})` 仅删除精确官方队列 ID。调用前检查真实日志、属于工作区、非归档和当前附着 Agent，不主动唤醒冷会话。
 - 同版 `dsh-session` / `dsh-agent` 官方事件：`agent/inbox/spliced`、`user/message`、`turn/start`、`assistant/message`（仅原生 append 且可见 text 区块）、`turn/end` 与真实取消证据；`dsh-session-query` 只读日志补验。保留真实任务状态，仅记录对应完成轮次的真实最后回复，不调用额外模型。
+
+
+## v1.0.6 聊天式交接与意见返工
+
+依据用户明确的交互要求实现。旧人工介入字段及旧评论继续读取，界面暂停独立写入。
+真实助手交接与人类意见按时间展示。新增意见通过带版本约束的原子 SQLite 事务与同一会话内
+新的官方执行 UUID 关联，官方 `sessionController.prompt` 的文本只使用该次冻结意见原文；
+已提交请求的证据和去重机制延续 v1.0.5。未引入任何参考项目代码。

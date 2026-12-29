@@ -2,7 +2,7 @@
 // no credentials, no network methods, no external model or provider requests.
 // It records only the synthetic model, effort and exact synthetic user text
 // from this disposable test, then emits official DSH StreamChunk frames.
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 const { LlmAdapter } = await import(pathToFileURL(process.env.STUDIO_TEST_LLM_MODULE).href);
@@ -23,18 +23,28 @@ class LocalFixture extends LlmAdapter {
     // Use only actual user-role input, never the system prompt or assistant
     // history. Titles are deliberately unique synthetic strings; find the last
     // matching user message even when a shared session contains earlier tasks.
+    // Rework is identified by its own natural-language fixture feedback, not
+    // an old title, board ID, or any extra marker supplied by the runtime.
     const task=options.messages.filter(m=>m.role==='user' && Array.isArray(m.content))
       .map(m=>({source:m.source,parts:m.content.filter(p=>p?.type==='text').map(p=>p.text),
         blockCount:m.content.length}))
       .map(m=>({...m,text:m.parts.join('')}))
-      .filter(m=>/Fixture (?:success|drag|detail|failure|waits) [a-f0-9]{5}/u.test(m.text)).at(-1);
+      .filter(m=>/Fixture (?:success|drag|detail|failure|waits) [a-f0-9]{5}/u.test(m.text) ||
+        /^\s*Please (?:revise the wording|tighten the conclusion|adjust the tone)/u.test(m.text)).at(-1);
     const title=task?.text.match(/Fixture (?:success|drag|detail|failure|waits) [a-f0-9]{5}/u)?.[0] ?? null;
-    appendFileSync(process.env.STUDIO_TEST_CALL_LOG,JSON.stringify({
+    // A particular natural feedback message intentionally fails on its first
+    // actual call. Retry succeeds only once that identical body has appeared
+    // before in the same disposable official session, even after restart.
+    const path=process.env.STUDIO_TEST_CALL_LOG;
+    const failFeedback=/^\s*Please tighten the conclusion/u.test(task?.text??'') &&
+      !(existsSync(path) && readFileSync(path,'utf8').split('\n').filter(Boolean).map(JSON.parse)
+        .some(row=>row.purpose===null && row.sessionId===options.sessionId && row.userText===task?.text));
+    appendFileSync(path,JSON.stringify({
       provider:options.provider,model:options.model,effort:options.reasoningEffort,sessionId:options.sessionId,
       purpose:options.purpose??null,title,userText:task?.text??null,textBlocks:task?.parts??[],
       blockCount:task?.blockCount??0,rpcId:task?.source?.rpcId??null,
     })+'\n');
-    if(options.model==='fixture-failure'){
+    if(options.model==='fixture-failure' || failFeedback){
       yield {type:'finish',reason:{kind:'error',failure:{code:'INVALID_REQUEST',message:'Synthetic request failure'}}};return;
     }
     if(options.model==='fixture-waiting' && title){
@@ -48,7 +58,7 @@ class LocalFixture extends LlmAdapter {
         yield {type:'finish',reason:{kind:'tool-calls'}};return;
       }
     }
-    const text='Local fixture delivered '+title+' / '+createHash('sha256').update(task?.text??'').digest('hex').slice(0,12)+'.';
+    const text='Local fixture delivered '+createHash('sha256').update(task?.text??'').digest('hex').slice(0,12)+'.';
     // Ensure handoff extraction never copies hidden reasoning; result text is
     // deliberately unique to the task's exact prompt, even on rework/retry.
     const reasoningText='SYNTHETIC TEST REASONING MUST NOT APPEAR IN HANDOFF';
