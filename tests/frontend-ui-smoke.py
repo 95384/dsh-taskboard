@@ -129,9 +129,15 @@ def run(top,url):
     def view_card(tile):
         expand(tile);tile.locator(".card-detail").click()
         expect(q("#detail")).to_be_visible();expect(q("#editor")).to_be_hidden()
+        for selector in ("#status-title","#detail-stages","#detail-transition-actions","#detail-execute","#detail-cancel-execution","#detail-state-evidence"):
+            assert q(selector).count()==0
+        assert q("#detail .detail-status").count()==1
+        assert q("#detail .detail-kicker").all_text_contents()==["01 / 任务内容","02 / 协作记录"]
     def edit_card(title):
         view_card(title.locator("xpath=ancestor::article"))
         page.click("#detail-edit");expect(q("#editor")).to_be_visible()
+        expect(q("#status")).to_be_disabled()
+        assert not q("#compose,#compose-section,#edit-rework,#rework-edit-hint").count()
     def close_detail():
         page.click("#detail-close"); expect(q("#detail")).to_be_hidden()
     expect(q(".lane")).to_have_count(4);expect(q(".card")).to_have_count(2);expect(q(".card[data-expanded=false]")).to_have_count(2)
@@ -183,7 +189,7 @@ def run(top,url):
     state["A"].clear();state["O"][0]["status"]="done"
     top.set_viewport_size({"width":1200,"height":740})
     page.click("#refresh");expect(q(".card[data-id=geometry]")).to_have_count(0)
-    page.click("#new");expect(q("#workspace")).to_have_value("");expect(q("#save")).to_be_disabled()
+    page.click("#new");expect(q("#workspace")).to_have_value("");expect(q("#save")).to_be_disabled();expect(q("#status")).to_be_disabled();expect(q("#status")).to_have_value("todo")
     page.select_option("#workspace","B");page.select_option("#session","b-session")
     page.select_option("#workspace","A");expect(q("#session")).to_have_value("")
     assert q("#session option").evaluate_all("(opts)=>opts.map(o=>o.value)")==["","a-session"]
@@ -242,37 +248,58 @@ def run(top,url):
     # Actual waiting remains and old intervention/comments persist only as historical data.
     state["A"][0]["intervention"]={"mode":"required","note":"历史介入备注"}
     state["A"][0]["history"].append({"at":"2025-01-01T00:00:01Z","text":"旧人工介入记录"})
-    state["A"][0]["comments"].append({"id":"old-human","at":"2025-01-01T00:00:01Z","text":"<img onerror=fixture> 旧评论"})
+    state["A"][0]["comments"].append({"id":"old-human","at":"2025-01-01T00:00:01Z","text":"<img onerror=fixture> 旧评论 **纯文本**"})
     state["A"][0]["execution"]["phase"]="waiting";state["A"][0]["version"]+=1
-    expect(q("#detail-phase")).to_have_text("等待用户",timeout=8000)
+    expect(q("#detail .detail-phase")).to_have_text("等待用户",timeout=8000)
     expect(q("#feedback-form")).to_be_hidden()
     assert not q(".manual-badge,#intervention-note,#detail-comment").count()
     expect(q("#detail-messages [data-role=user]")).to_contain_text("<img onerror=fixture> 旧评论")
     assert not q("#detail-messages img").count()
+    expect(q("#detail-messages [data-role=user]")).to_contain_text("**纯文本**")
+    assert not q("#detail-messages [data-role=user] strong").count()
     expect(q("#execution-records")).not_to_have_attribute("open","")
     assert "旧人工介入记录" not in q("#detail-messages").inner_text()
-    page.click("#detail-cancel-execution");page.click("#confirm-yes")
-    expect(q("#detail-action-status")).to_contain_text("等待 DSH 确认");expect(q("#detail-phase")).to_have_text("等待用户")
+    close_detail();a.get_by_role("button",name="取消执行：<img onerror=test> 甲任务").click();page.click("#confirm-yes")
+    expect(q("#announce")).to_contain_text("等待 DSH 确认")
+    expect(a.locator(".execution-badge")).to_have_text("等待用户")
+    assert state["A"][0]["execution"]["phase"]=="waiting"
+    view_card(a);expect(q("#detail .detail-phase")).to_have_text("等待用户")
     state["A"][0].update(status="review",version=state["A"][0]["version"]+1)
     state["A"][0]["execution"]["phase"]="finished"
-    state["A"][0]["handoffs"].append({"attemptId":"attempt-1","sessionId":"a-session","turn":1,"at":"2025-01-01T00:00:02Z","text":"真实最终回复 <img onerror=fixture>","truncated":True})
+    state["A"][0]["handoffs"].append({"attemptId":"attempt-1","sessionId":"a-session","turn":1,"at":"2025-01-01T00:00:02Z","text":'## 交接标题\n\n**加粗内容** 和 *斜体内容*\n\n- 项目一\n- 项目二\n\n> 引用说明\n\n```js\nconst example = 123;\n```\n\n| 名称 | 数值 |\n| --- | --- |\n| 测项 | 42 |\n\n[本地文件](./example.txt) [正常链接](https://example.invalid/) [危险](javascript:alert%281%29)\n\n![远端图片](https://example.invalid/never.png)\n\n真实最终回复 <img onerror=fixture> <script>alert(1)</script>','truncated':True})
     chat=q("#detail-messages")
     expect(chat).to_contain_text("DSH 最终回复（节选）",timeout=8000)
     expect(chat).to_contain_text("真实最终回复 <img onerror=fixture>")
+    markdown=chat.locator(".agent-markdown")
+    expect(markdown.locator("h2")).to_have_text("交接标题")
+    expect(markdown.locator("strong")).to_have_text("加粗内容")
+    expect(markdown.locator("em")).to_have_text("斜体内容")
+    expect(markdown.locator("ul li")).to_have_count(2)
+    expect(markdown.locator("blockquote")).to_contain_text("引用说明")
+    expect(markdown.locator("pre code")).to_contain_text("const example")
+    expect(markdown.locator("table")).to_contain_text("测项")
+    expect(markdown).to_contain_text("本地文件")
+    expect(markdown.locator("a")).to_have_count(1)
+    expect(markdown.locator("a")).to_have_attribute("href","https://example.invalid/")
+    assert not markdown.locator("img,script,iframe,object,[onerror],[onclick],a[href^=javascript],a[href^=file]").count()
+    if environ.get("DSH_TEST_SCREENSHOT"):
+        chat.evaluate("(e)=>{e.scrollTop=0}")
+        q("#records-title").scroll_into_view_if_needed()
+        q("#detail").screenshot(path=environ["DSH_TEST_SCREENSHOT"])
+
     assert chat.locator(".chat-message").evaluate_all("(els)=>els.map(e=>e.dataset.role)")==["user","assistant"]
     assert not chat.locator("img").count()
-    # Status action only focuses feedback and cannot advance automatically.
-    before=len(writes);q("#detail-transition-actions [data-target=doing]").click()
-    expect(q("#detail-feedback")).to_be_focused()
-    expect(q("#feedback-send")).to_be_disabled()
+    # Editor is task-field-only even if a disabled status element is tampered with.
+    page.click("#detail-edit");expect(q("#status")).to_be_disabled();expect(q("#status")).to_have_value("review")
+    page.fill("#description","更新的说明")
+    q("#status").evaluate("e=>e.value='doing'")
+    page.click("#save");expect(q("#editor")).to_be_hidden()
+    assert state["A"][0]["status"]=="review" and "status" not in writes[-1][2] and len(executions)==1
+    close_detail()
+    # Expanded-board rework action focuses feedback without advancing.
+    before=len(writes);a.locator(".rework-action").click()
+    expect(q("#detail-feedback")).to_be_focused();expect(q("#feedback-send")).to_be_disabled()
     assert len(writes)==before and state["A"][0]["status"]=="review"
-    # Editor cannot bypass evidence; explicit navigation points back to feedback.
-    page.click("#detail-edit");page.fill("#description","未保存的文字");page.select_option("#status","doing")
-    expect(q("#form-error")).to_contain_text("请先保存")
-    expect(q("#description")).to_have_value("未保存的文字")
-    expect(q("#status")).to_have_value("review")
-    page.fill("#description","说明");page.select_option("#status","doing")
-    expect(q("#editor")).to_be_hidden();expect(q("#detail-feedback")).to_be_focused()
     close_detail()
     # Drag review→doing also only opens feedback and leaves task in review.
     a.drag_to(q("[data-status=doing]"));expect(q("#detail")).to_be_visible();expect(q("#detail-feedback")).to_be_focused()
@@ -287,7 +314,7 @@ def run(top,url):
     expect(q("#detail-error")).to_contain_text("输入内容仍保留");expect(q("#detail-feedback")).to_have_value(exact);assert not reworks
     # A separate explicit send performs real rework using the raw feedback only.
     page.click("#feedback-send")
-    expect(q("#detail-phase")).to_have_text("执行中")
+    expect(q("#detail .detail-phase")).to_have_text("执行中")
     expect(q("#detail-feedback")).to_have_value("")
     assert len(reworks)==1 and reworks[0]["feedback"]==exact and len(executions)==1
     expect(q("#detail-messages [data-role=user]").last.locator(".chat-bubble")).to_have_text(exact.strip())
@@ -303,8 +330,9 @@ def run(top,url):
     expect(q("#form-error")).to_contain_text("未核对");q(".check-row input[type=checkbox]").check();page.click("#save")
     a.get_by_role("button",name="人工验收：<img onerror=test> 甲任务").click();page.click("#confirm-yes")
     expect(q("[data-status=done] .card[data-workspace=A]")).to_have_count(1)
-    edit_card(a.locator(".card-title"));expect(q("#title")).to_be_disabled()
-    page.select_option("#status","doing");page.click("#save");close_detail()
+    edit_card(a.locator(".card-title"));expect(q("#title")).to_be_disabled();expect(q("#status")).to_be_disabled()
+    page.click("#cancel");close_detail()
+    a.get_by_role("button",name="重新打开：<img onerror=test> 甲任务").click()
     expect(a.locator(".execute-action")).to_have_text("填写修改意见")
     assert len(executions)==1, "Manual reopen must not dispatch"
     a.locator(".execute-action").click();expect(q("#detail")).to_be_visible();expect(q("#detail-feedback")).to_be_focused()
@@ -315,7 +343,7 @@ def run(top,url):
     assert len(reworks)==2 and reworks[1]["feedback"]==second and len(executions)==1
     state["A"][0].update(status="review",version=state["A"][0]["version"]+1)
     state["A"][0]["execution"]["phase"]="finished"
-    expect(q("#detail-phase")).to_have_text("待验收",timeout=8000);close_detail()
+    expect(q("#detail .detail-phase")).to_have_text("待验收",timeout=8000);close_detail()
 
     # Drag an unrelated pending task into doing, and explicitly retry/verify.
     expect(b).to_have_attribute("data-expanded","false")
@@ -332,11 +360,13 @@ def run(top,url):
     b.locator(".execute-action").click();expect(b.locator(".execution-badge")).to_have_text("执行中")
     assert len(executions)==4 and executions[-1]["resume"] and not executions[-1].get("retry")
     b.locator(".session-link").click();expect(q("#detail")).to_be_hidden();expect(b).to_have_attribute("data-expanded","true")
-    # Detail status change persists edits first, then starts exact new version.
+    # Detail editor persists fields only; separate board action starts the saved version.
     page.click("#new");page.select_option("#workspace","B");page.fill("#title","详情开始");page.click("#save")
     detail=page.get_by_role("button",name="详情开始",exact=True);expect(detail).to_be_visible();assert len(executions)==4
-    edit_card(detail);expect(q("#execution-prompt")).to_have_value("");page.fill("#execution-prompt","更新的 Prompt\n保持换行");page.select_option("#model",wanted);page.select_option("#reasoning","medium");page.select_option("#status","doing");page.click("#save")
-    tile=detail.locator("xpath=ancestor::article");expect(tile.locator(".execution-badge")).to_have_text("执行中");close_detail()
+    edit_card(detail);expect(q("#execution-prompt")).to_have_value("");page.fill("#execution-prompt","更新的 Prompt\n保持换行");page.select_option("#model",wanted);page.select_option("#reasoning","medium");expect(q("#status")).to_be_disabled();page.click("#save")
+    tile=detail.locator("xpath=ancestor::article");close_detail();expect(tile).to_have_attribute("data-expanded","true")
+    assert len(executions)==4
+    tile.locator(".execute-action").click();expect(tile.locator(".execution-badge")).to_have_text("执行中")
     assert len(executions)==5 and executions[-1]["version"]==2
     assert writes[-1][1]=="PATCH" and "status" not in writes[-1][2]
     assert writes[-1][2]["modelSelection"]["reasoningEffort"]=="medium"
@@ -365,7 +395,7 @@ def run(top,url):
     projects.pop("A");page.click("#refresh");expect(q("#project-count")).to_contain_text("1 个可用")
     page.click("#new");expect(q("#workspace")).to_have_value("B");expect(q("#workspace")).to_be_disabled();page.click("#cancel")
     assert len(executions)==5 and len(reworks)==2 and not errors, errors
-    print(f"PASS: equal empty/card row heights and inline geometry at 1200/820/760/360, compact default, keyboard/body toggle, explicit detail, retained expansion, wide read detail, real wait, chronological chat bubbles, genuine handoff, explicit rework/drag/focus, conflict and network uncertainty, cancel ack, global board, exact execution Prompt field, model and reasoning, explicit start click/drop/detail, retry/resume, review, scoped sessions, conflict and mobile. {len(writes)} writes, {len(executions)} simulated dispatches (no models).")
+    print(f"PASS: board-only state controls, readonly detail/edit status, safe assistant Markdown and plain human text, equal empty/card row heights and inline geometry at 1200/820/760/360, compact default, keyboard/body toggle, explicit detail, retained expansion, wide read detail, real wait, chronological chat bubbles, genuine handoff, explicit rework/drag/focus, conflict and network uncertainty, cancel ack, global board, exact execution Prompt field, model and reasoning, explicit start click/drop/detail, retry/resume, review, scoped sessions, conflict and mobile. {len(writes)} writes, {len(executions)} simulated dispatches (no models).")
 
 
 if __name__=="__main__":

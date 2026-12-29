@@ -6,6 +6,8 @@
   <meta name="color-scheme" content="light dark">
   <title>DSH 任务看板</title>
   <link rel="stylesheet" href="board.css">
+  <script defer src="vendor/markdown-it.min.js"></script>
+  <script defer src="markdown.js"></script>
   <script type="module" src="board.js"></script>
 </head>
 <body>
@@ -45,7 +47,6 @@
         <div id="detail-meta" class="detail-meta"></div>
       </div>
       <div class="detail-actions">
-        <button id="detail-execute" class="primary small" type="button" hidden></button>
         <button id="detail-open-session" class="secondary small" type="button" hidden><svg class="icon" aria-hidden="true"><use href="#i-open"/></svg>打开会话</button>
         <button id="detail-edit" class="secondary small" type="button">编辑任务</button>
         <button id="detail-close" class="icon-btn" type="button" title="关闭详情" aria-label="关闭任务详情"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
@@ -64,16 +65,8 @@
           </div>
           <div id="detail-check-wrap" class="detail-check-wrap" hidden><h4>验收清单</h4><ul id="detail-checklist"></ul></div>
         </section>
-        <section class="detail-section" aria-labelledby="status-title">
-          <div class="detail-section-head"><div><p class="detail-kicker">02 / 状态</p><h3 id="status-title">任务流转</h3></div><span id="detail-phase" class="execution-badge" hidden></span></div>
-          <div id="detail-stages" class="stage-track"></div>
-          <div id="detail-transition-actions" class="inline-actions"></div>
-          <p id="detail-state-evidence" class="detail-secondary"></p>
-          <p id="detail-execution-error" class="execution-error" hidden></p>
-          <button type="button" id="detail-cancel-execution" class="secondary small danger" hidden>取消执行</button>
-        </section>
         <section class="detail-section" aria-labelledby="records-title">
-          <div class="detail-section-head"><div><p class="detail-kicker">03 / 协作记录</p><h3 id="records-title">评论与交接记录</h3></div></div>
+          <div class="detail-section-head"><div><p class="detail-kicker">02 / 协作记录</p><h3 id="records-title">评论与交接记录</h3></div></div>
           <ol id="detail-messages" class="chat-stream" aria-label="评论和交接时间线"></ol>
           <div class="feedback-area">
             <p id="feedback-status" class="detail-secondary"></p>
@@ -99,10 +92,9 @@
         <label class="field">描述 <textarea id="description" rows="3" maxlength="12000" placeholder="补充背景、预期结果或验收标准"></textarea></label>
         <div class="field"><label for="execution-prompt">执行 Prompt（可选）</label><textarea id="execution-prompt" rows="3" maxlength="12000" aria-describedby="execution-prompt-hint" placeholder="补充本次执行的指令"></textarea><p id="execution-prompt-hint" class="empty-hint">实际发送的消息由标题、非空描述、非空执行 Prompt 依次组成，各段之间空一行，不附加其他内容。</p></div>
         <div class="pair">
-          <label class="field">状态 <select id="status"><option value="todo">待办</option><option value="doing">进行中</option><option value="review">待验收</option><option value="done">已完成</option></select></label>
+          <label class="field">状态 <select id="status" disabled><option value="todo">待办</option><option value="doing">进行中</option><option value="review">待验收</option><option value="done">已完成</option></select></label>
           <label class="field">优先级 <select id="priority"><option value="normal">普通</option><option value="high">高</option><option value="low">低</option></select></label>
         </div>
-        <p id="rework-edit-hint" class="empty-hint" hidden>退回返工须先填写修改意见。<button type="button" class="plain" id="edit-rework">前往填写修改意见</button></p>
         <section id="model-section" class="list-section" aria-labelledby="model-heading">
           <div class="section-head"><h3 id="model-heading">执行模型</h3><button type="button" class="plain" id="refresh-models">刷新模型</button></div>
           <div class="field"><label for="model">模型</label><select id="model"><option value="">使用 DSH 默认模型</option></select></div>
@@ -114,7 +106,6 @@
           <p id="execution-error" class="execution-error" hidden></p><p id="execution-hint" class="empty-hint"></p>
         </section>
         <div class="field"><label for="session">关联已有会话</label><div class="session-row"><select id="session"></select><button id="open-session" type="button" class="secondary small" hidden><svg class="icon" aria-hidden="true"><use href="#i-open"/></svg>打开会话</button></div><p id="session-hint" class="empty-hint" hidden>原关联会话已归档或不可用，选择其他会话或取消关联并保存后即可继续。</p></div>
-        <section id="compose-section" hidden><button type="button" id="compose" class="secondary small"><svg class="icon" aria-hidden="true"><use href="#i-open"/></svg><span id="compose-label">开始执行</span></button><p id="compose-hint" class="empty-hint">执行会在 DSH 会话中发送任务，调用所选模型。</p></section>
         <section class="list-section" aria-labelledby="check-heading"><div class="section-head"><h3 id="check-heading">检查清单 <span id="check-count"></span></h3><button type="button" id="add-check" class="plain">＋ 添加项目</button></div><div id="checklist"></div><p id="check-empty" class="empty-hint">可用检查项记录交付前需要核对的内容。</p></section>
         <details id="history-section"><summary>变更记录 <span id="history-count"></span></summary><ol id="history"></ol></details>
       </div>

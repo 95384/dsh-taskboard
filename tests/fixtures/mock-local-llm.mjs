@@ -58,7 +58,8 @@ class LocalFixture extends LlmAdapter {
         yield {type:'finish',reason:{kind:'tool-calls'}};return;
       }
     }
-    const text='Local fixture delivered '+createHash('sha256').update(task?.text??'').digest('hex').slice(0,12)+'.';
+    const text=['## Local fixture delivered '+createHash('sha256').update(task?.text??'').digest('hex').slice(0,12)+'.',
+      ...["", "**Verified result** and *important note* with `fixture()` inline code.", "", "- First item", "- Second item", "", "1. Ordered item", "2. Another ordered item", "", "> Fixture quote", "", "```text", "fixture code line", "```", "", "| Field | Value |", "| --- | --- |", "| Fixture | Passed |", "", "[C:\\Studio\\Fixture\\handoff.txt](file:///C:/Studio/Fixture/handoff.txt)", "", "[Safe docs](https://example.invalid/studio-docs)", "", "[Unsafe javascript](javascript:window.__studioMarkdownExecuted=true)", "", "[Relative file](./handoff.txt)", "", "![Remote fixture image](https://example.invalid/remote-fixture.png)", "", "<img src=\"https://example.invalid/unsafe-fixture.png\" onerror=\"window.__studioMarkdownExecuted=true\">", "", "<script>window.__studioMarkdownExecuted=true</script>"]].join('\n');
     // Ensure handoff extraction never copies hidden reasoning; result text is
     // deliberately unique to the task's exact prompt, even on rework/retry.
     const reasoningText='SYNTHETIC TEST REASONING MUST NOT APPEAR IN HANDOFF';

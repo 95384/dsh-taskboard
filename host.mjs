@@ -8,7 +8,7 @@ import { BoardExecution } from './execution.mjs';
 export const name='dsh-taskboard-studio';
 export const inject=['profileContext','webServer','connection','connection:authentication','workspaceRegistry','tools','sessions','sessionProjections','sessionController','sessionQuery','agents','llm'];
 const here=path.dirname(fileURLToPath(import.meta.url));
-const files=new Map([['/studio-taskboard','index.html'],['/studio-taskboard/','index.html'],['/studio-taskboard/index.html','index.html'],['/studio-taskboard/board.css','board.css'],['/studio-taskboard/board.js','board.js']]);
+const files=new Map([['/studio-taskboard','index.html'],['/studio-taskboard/','index.html'],['/studio-taskboard/index.html','index.html'],['/studio-taskboard/board.css','board.css'],['/studio-taskboard/board.js','board.js'],['/studio-taskboard/markdown.js','markdown.js'],['/studio-taskboard/vendor/markdown-it.min.js','vendor/markdown-it.min.js']]);
 const mime={html:'text/html; charset=utf-8',js:'text/javascript; charset=utf-8',css:'text/css; charset=utf-8'};
 function error(status,msg){return Object.assign(new Error(msg),{status});}
 const json=(res,status,data)=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(data));};

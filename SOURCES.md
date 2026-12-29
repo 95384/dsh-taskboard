@@ -57,3 +57,11 @@
 ## v1.0.8 卡片单行与空占位等高
 
 仅根据用户最新布局要求修改卡片首行与空列占位样式，不涉及后端、数据结构或模型调用。
+
+
+## v1.0.9 详情只读状态与安全 Markdown
+
+详情移除状态流转操作，以卡面与拖动作为一般迁移入口；反馈聊天的显式返工请求保持原实现。
+Markdown 采用本地固定 [markdown-it 15.2.2](https://registry.npmjs.org/markdown-it/-/markdown-it-15.2.2.tgz) 官方 MIT UMD 浏览器包（vendor 文件 SHA-256 `73b83f8f259b662902312ef03f3d4c3aa2426646e140f86eed764e04239d7c26`），经过独立严格允许列表的 token→DOM 渲染器；不使用
+`innerHTML` 将模型内容注入页面，不加载外链图片，不执行原文 HTML。参见 `licenses/` 中
+渲染依赖的许可与第三方通知（`markdown-it-MIT.txt`、`markdown-it-BUNDLED-NOTICES.txt`）；后者依官方源映射核对浏览器包内的确切依赖版本。

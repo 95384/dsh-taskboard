@@ -113,16 +113,13 @@ dialog::backdrop{background:#12191370}#editor{width:min(600px,calc(100vw - 28px)
 .read-content.empty{color:var(--muted)}.detail-check-wrap{margin-top:9px}
 #detail-checklist{list-style:none;margin:0;padding:0;display:flex;flex-wrap:wrap;gap:4px 12px;font-size:12px;color:var(--body)}
 #detail-checklist li{overflow-wrap:anywhere;max-width:100%}
-.stage-track{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:7px}
-.stage-step{display:flex;align-items:center;justify-content:center;min-width:0;border:1px solid var(--line);border-radius:6px;color:var(--muted);font-size:12px;padding:7px 4px;text-align:center}
-.stage-step[aria-current=step]{color:var(--accent);background:var(--accent-soft);font-weight:700;border-color:var(--accent)}
 .record-list{list-style:none;padding:0;margin:8px 0 0;max-height:290px;overflow:auto;display:grid;gap:6px}
 .record-entry{border-top:1px solid var(--line);padding:6px 0 0;font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--body)}
 .record-entry time{display:block;font-size:10px;color:var(--muted);margin-bottom:2px}
 .record-empty{font-size:12px;color:var(--muted);padding:4px 0}
 #detail-output p{white-space:pre-wrap;overflow-wrap:anywhere;max-height:250px;overflow:auto}
 @media(max-width:720px){.detail-head{flex-wrap:wrap;padding:13px}.detail-actions{flex:1 1 100%;justify-content:flex-start}.detail-body{padding:12px}.detail-pair{grid-template-columns:1fr}.detail-section{padding:12px}.detail-actions .icon-btn{margin-left:auto}}
-@media(max-width:420px){#detail{width:calc(100vw - 16px);max-height:95dvh}.detail-head{padding:10px}.detail-body{padding:8px}.stage-track{gap:4px}.stage-step{font-size:11px;padding:6px 2px}}
+@media(max-width:420px){#detail{width:calc(100vw - 16px);max-height:95dvh}.detail-head{padding:10px}.detail-body{padding:8px}}
 
 /* One chronological human/DSH exchange, with audit folded separately. */
 .chat-stream{list-style:none;margin:4px 0 10px;padding:6px 0 12px;display:flex;flex-direction:column;gap:12px;max-height:420px;overflow:auto;overscroll-behavior:contain}
@@ -158,3 +155,23 @@ dialog::backdrop{background:#12191370}#editor{width:min(600px,calc(100vw - 28px)
 .lane-empty{box-sizing:border-box;display:flex;align-items:center;justify-content:center;gap:5px;height:var(--compact-row-height);min-height:var(--compact-row-height);max-height:var(--compact-row-height);padding:0 7px;white-space:nowrap;overflow:hidden}
 .lane-empty>span{min-width:0;overflow:hidden;text-overflow:ellipsis}
 .lane-empty .plain{flex:none;white-space:nowrap;font-size:11px;padding:2px 0}
+
+/* Markdown is only applied to verified assistant handoff text. */
+.agent-markdown{white-space:normal;min-width:0;max-width:100%;overflow-wrap:anywhere;line-height:1.65}
+.agent-markdown.markdown-plaintext{white-space:pre-wrap}
+.agent-markdown> :first-child{margin-top:0}.agent-markdown> :last-child{margin-bottom:0}
+.agent-markdown p,.agent-markdown ul,.agent-markdown ol,.agent-markdown blockquote,.agent-markdown pre,.agent-markdown table{margin:7px 0}
+.agent-markdown h1,.agent-markdown h2,.agent-markdown h3,.agent-markdown h4,.agent-markdown h5,.agent-markdown h6{font-weight:700;line-height:1.4;margin:11px 0 5px;letter-spacing:normal}
+.agent-markdown h1{font-size:18px}.agent-markdown h2{font-size:16px}.agent-markdown h3,.agent-markdown h4{font-size:14px}.agent-markdown h5,.agent-markdown h6{font-size:13px}
+.agent-markdown ul,.agent-markdown ol{padding-left:20px}
+.agent-markdown li{margin:3px 0}.agent-markdown li>p{margin:3px 0}
+.agent-markdown blockquote{padding:3px 10px;border-left:3px solid var(--line);color:var(--muted)}
+.agent-markdown code{font:12px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;background:var(--paper);border:1px solid var(--soft-line);border-radius:3px;padding:1px 3px;white-space:pre-wrap;overflow-wrap:anywhere}
+.agent-markdown pre{padding:8px 10px;max-width:100%;overflow-x:auto;background:var(--paper);border:1px solid var(--line);border-radius:6px}
+.agent-markdown pre code{display:block;border:0;background:transparent;padding:0;white-space:pre;overflow-wrap:normal}
+.agent-markdown table{display:block;border-collapse:collapse;max-width:100%;overflow-x:auto}
+.agent-markdown th,.agent-markdown td{border:1px solid var(--line);padding:5px 8px;text-align:left;min-width:55px}
+.agent-markdown th{background:var(--paper);font-weight:650}
+.agent-markdown hr{border:0;border-top:1px solid var(--line);margin:10px 0}
+.agent-markdown a{color:var(--accent);text-decoration:underline;text-underline-offset:2px;overflow-wrap:anywhere}
+.agent-markdown .markdown-link-inert,.agent-markdown .markdown-image-placeholder{color:var(--muted);overflow-wrap:anywhere}

@@ -2,7 +2,7 @@
 No real provider/model calls; the one-off test profile disables built-in network
 adapters and enables only a local test adapter. Install real DSH 0.4.0-rc.1,
 playwright/Chromium; set DSH_TEST_CLI and CHROMIUM_PATH, then run:
-  python tests/native-execution-smoke.py /path/to/dsh-taskboard-studio-1.0.8.tgz
+  python tests/native-execution-smoke.py /path/to/dsh-taskboard-studio-1.0.9.tgz
 """
 import os, sys, re, socket, time, json, signal, subprocess, tempfile, uuid, shutil, hashlib
 from pathlib import Path
@@ -87,13 +87,45 @@ def send_feedback(board,body):
     expect(board.locator('#feedback-send')).to_be_enabled()
     board.locator('#feedback-send').click()
 
+def summary_heading(raw):
+    return raw.splitlines()[0].removeprefix('## ')
+
+def assert_markdown(msg,raw):
+    md=msg.locator('.agent-markdown')
+    expect(md).to_be_visible(timeout=15000)
+    expect(md.locator('h2')).to_have_text(summary_heading(raw))
+    expect(md.locator('strong')).to_have_text('Verified result')
+    expect(md.locator('em')).to_have_text('important note')
+    expect(md.locator('ul li')).to_have_count(2)
+    expect(md.locator('ol li')).to_have_count(2)
+    expect(md.locator('blockquote')).to_contain_text('Fixture quote')
+    expect(md.locator('pre code')).to_contain_text('fixture code line')
+    expect(md.locator('p code')).to_have_text('fixture()')
+    expect(md.locator('table th')).to_have_count(2)
+    expect(md.locator('table td')).to_have_count(2)
+    safe=md.get_by_role('link',name='Safe docs',exact=True)
+    expect(safe).to_have_attribute('href','https://example.invalid/studio-docs')
+    expect(safe).to_have_attribute('target','_blank')
+    assert {'noopener','noreferrer'}.issubset(set(safe.get_attribute('rel').split()))
+    assert md.locator('a[href]').count()==1,'An unsafe or local link became clickable'
+    expect(md).to_contain_text('C:\\Studio\\Fixture\\handoff.txt')
+    expect(md).to_contain_text('Unsafe javascript')
+    expect(md).to_contain_text('Relative file')
+    expect(md).to_contain_text('Remote fixture image')
+    assert not md.locator('img,script,iframe,object,embed,svg,style,[onerror],[onclick]').count()
+    assert not md.evaluate('el=>Boolean(el.ownerDocument.defaultView.__studioMarkdownExecuted)')
+
 def assert_feedback_chat(board,title,roles,texts):
     detail(board,title)
     messages=board.locator('#detail-messages .chat-message')
     expect(messages).to_have_count(len(roles),timeout=15000)
     assert [x.get_attribute('data-role') for x in messages.all()]==roles
     for msg,role,text in zip(messages.all(),roles,texts):
-        expect(msg).to_contain_text(text)
+        if role=='assistant':assert_markdown(msg,text)
+        else:
+            bubble=msg.locator('.chat-bubble')
+            assert bubble.text_content()==text,(bubble.text_content(),text)
+            assert not bubble.locator('strong,em,a,code,pre,img,script,b,.agent-markdown').count(),'Human feedback was interpreted as Markdown/HTML'
         # Recent Chromium serializes flex-start/end as flow-start/end.
         # Verify both actual geometry and the computed alignment semantics.
         aligned=msg.evaluate('''el=>{
@@ -144,7 +176,9 @@ def create(board,page,title,model,effort='fixture-deep',session=None,description
     return record
 
 def expected_summary(title,prompt):
-    return 'Local fixture delivered '+hashlib.sha256(prompt.encode()).hexdigest()[:12]+'.'
+    return '\n'.join(['## Local fixture delivered '+hashlib.sha256(prompt.encode()).hexdigest()[:12]+'.',
+      *['', '**Verified result** and *important note* with `fixture()` inline code.', '', '- First item', '- Second item', '', '1. Ordered item', '2. Another ordered item', '', '> Fixture quote', '', '```text', 'fixture code line', '```', '', '| Field | Value |', '| --- | --- |', '| Fixture | Passed |', '', '[C:\\Studio\\Fixture\\handoff.txt](file:///C:/Studio/Fixture/handoff.txt)', '', '[Safe docs](https://example.invalid/studio-docs)', '', '[Unsafe javascript](javascript:window.__studioMarkdownExecuted=true)', '', '[Relative file](./handoff.txt)', '', '![Remote fixture image](https://example.invalid/remote-fixture.png)', '', '<img src="https://example.invalid/unsafe-fixture.png" onerror="window.__studioMarkdownExecuted=true">', '', '<script>window.__studioMarkdownExecuted=true</script>']])
+
 
 def close_detail(board):
     if board.locator('#detail').is_visible():
@@ -266,6 +300,10 @@ def detail(board,title):
     expect(board.locator('#detail')).to_be_visible()
     expect(board.locator('#detail-title')).to_have_text(title)
     expect(board.locator('#editor')).not_to_be_visible()
+    expect(board.locator('#detail .detail-status')).to_be_visible()
+    assert not board.locator('#detail').get_by_role('heading',name='任务流转',exact=True).count()
+    for selector in ['#detail-stages','#detail-transition-actions','#detail-phase','#detail-cancel-execution','#detail-execute']:
+        assert not board.locator(selector).count(),f'Removed detail task-flow control still exists: {selector}'
     return board.locator('#detail')
 
 def expansion_acceptance(board,page,record,log):
@@ -309,6 +347,7 @@ def expansion_acceptance(board,page,record,log):
         assert_expanded(board,tile)
         # Only the explicit button now opens task detail.
         detail(board,title)
+        expect(board.locator('#detail .detail-status')).to_have_text('待办')
         expect(board.locator('#detail-description')).to_contain_text('Second line of task description.')
         assert not board.locator('#intervention-required').count()
         close_detail(board)
@@ -323,12 +362,25 @@ def edit(board,title):
     detail(board,title)
     board.locator('#detail-edit').click()
     expect(board.locator('#editor')).to_be_visible()
+    expect(board.locator('#status')).to_be_disabled()
+    assert not board.locator('#compose').count(),'Editor still offers an execution action'
+
+def board_action(board,title,selector=None,label=None):
+    close_detail(board)
+    tile=expand(board,title)
+    action=tile.locator(selector) if selector else tile.get_by_role('button',name=label+'：'+title,exact=True)
+    expect(action).to_be_visible()
+    action.click()
 
 def start(board,title):
-    detail(board,title)
-    expect(board.locator('#detail-execute')).to_be_visible()
-    board.locator('#detail-execute').click()
-    close_detail(board)
+    board_action(board,title,selector='.execute-action')
+    expect(board.locator('#detail')).not_to_be_visible()
+
+def approve(board,title):
+    board_action(board,title,label='人工验收')
+    expect(board.locator('#confirm-yes')).to_be_visible()
+    board.locator('#confirm-yes').click()
+    expect(board.locator('#detail')).not_to_be_visible()
 
 def card_of(page,title):
     return next(c for c in state(page)['cards'] if c['title']==title)
@@ -347,9 +399,11 @@ def assert_handoff(board,page,record,expected):
     want=expected_summary(title,expected)
     c=await_field(page,title,lambda c:any(x.get('attemptId')==attempt for x in c.get('handoffs',[])))
     actual=next(x for x in c['handoffs'] if x['attemptId']==attempt)
+    expect(board.locator('#detail .detail-status')).to_have_text({'todo':'待办','doing':'进行中','review':'待验收','done':'已完成'}[c['status']],timeout=15000)
     assert actual['text']==want,(actual,want)
     assert actual['sessionId']==record['sessionId'] and actual['turn']==record['execution']['turn']
-    expect(board.locator('#detail-messages .chat-message[data-role="assistant"]').filter(has_text=want)).to_be_visible(timeout=15000)
+    message=board.locator('#detail-messages .chat-message[data-role="assistant"]').filter(has_text=summary_heading(want))
+    assert_markdown(message,want)
     assert 'SYNTHETIC TEST REASONING' not in board.locator('#detail-messages').inner_text()
     close_detail(board)
     return c
@@ -359,6 +413,8 @@ def acceptance(browser,origin,login,log):
     context=util.context_for(browser,origin)
     page=context.new_page();page.set_default_timeout(12000);faults=[]
     page.on('pageerror',lambda x:faults.append(util.scrub(x)))
+    fixture_network=[]
+    page.on('request',lambda req:fixture_network.append(req.url) if 'example.invalid' in req.url else None)
     attestations={}
     try:
         page.goto(login,wait_until='domcontentloaded')
@@ -428,32 +484,29 @@ def acceptance(browser,origin,login,log):
         verify_message(attestations,dragged_done,dragcalls[0],exact_prompt(dragtitle,'',dragprompt))
         dragged_done=assert_handoff(board,page,dragged_done,exact_prompt(dragtitle,'',dragprompt))
         print('PASS: collapsed-card drag dispatches once without opening a modal or expanding; explicitly linked existing session reused, exact changed reasoning used.',flush=True)
-        # Detail status change uses the same dispatch pathway.
+        # Editing metadata in detail cannot change state or dispatch. The
+        # explicit board action still runs the title-only ordinary prompt.
         detailtitle='Fixture detail '+uuid.uuid4().hex[:5]
         board.locator('#refresh').click()
         detailed=create(board,page,detailtitle,'fixture-success',description=' \n ',prompt='  ')
         edit(board,detailtitle)
-        board.locator('#status').select_option('doing')
+        board.locator('#priority').select_option('high')
         board.locator('#save').click()
         expect(board.locator('#editor')).not_to_be_visible()
         close_detail(board)
+        unchanged=await_field(page,detailtitle,lambda c:c['priority']=='high')
+        assert unchanged['status']=='todo' and unchanged['execution'] is None and not calls_for(log,detailtitle)
+        start(board,detailtitle)
         detaildone=await_card(page,detailtitle,'finished')
         detailcalls=calls_for(log,detailtitle)
         assert detaildone['status']=='review' and len(detailcalls)==1
         verify_message(attestations,detaildone,detailcalls[0],detailtitle)
         detaildone=assert_handoff(board,page,detaildone,detailtitle)
-        print('PASS: detail status change todo→doing dispatches once.',flush=True)
+        print('PASS: detail has no task-flow controls, editor only changes metadata, board start dispatches once.',flush=True)
         # Complete one card only through the human review confirmation.
         board.locator('#refresh').click()
-        edit(board,first)
-        board.locator('#status').select_option('done')
-        board.locator('#save').click()
-        board.locator('#confirm-yes').click()
-        expect(board.locator('#editor')).not_to_be_visible()
-        close_detail(board)
-        board.get_by_role('button',name=first,exact=True).wait_for()
-        page.wait_for_timeout(180)
-        accepted=next(c for c in state(page)['cards'] if c['title']==first)
+        approve(board,first)
+        accepted=await_field(page,first,lambda c:c['status']=='done')
         assert accepted['status']=='done' and accepted['execution']['id']==done['execution']['id']
         assert len(calls_for(log,first))==1
         # Review can never be silently changed to doing. A stale rework, a
@@ -467,11 +520,9 @@ def acceptance(browser,origin,login,log):
         assert stale['status']==409,stale
         assert read_calls(log)==initial_rework_calls
         assert card_of(page,detailtitle)['status']=='review'
-        # Editor selection review→doing opens the feedback composer instead of
+        # The explicit board rework action opens the feedback composer without
         # silently saving a status-only rejection.
-        edit(board,detailtitle)
-        board.locator('#status').select_option('doing')
-        expect(board.locator('#editor')).not_to_be_visible()
+        board_action(board,detailtitle,selector='.rework-action')
         expect(board.locator('#detail-feedback')).to_be_focused()
         assert card_of(page,detailtitle)['status']=='review' and read_calls(log)==initial_rework_calls
         close_detail(board)
@@ -487,7 +538,7 @@ def acceptance(browser,origin,login,log):
         expect(board.locator('#feedback-send')).to_be_disabled()
         # No title, original description, or prompt metadata is included.
         # Leading/trailing whitespace and a blank line must remain exact.
-        feedback='  Please revise the wording; remove needless repetition.\n\nPreserve the original facts.  '
+        feedback='  Please revise the wording; remove needless repetition.\n\n**Preserve the original facts.** [Plain link](https://example.invalid/human-link) <b>literal</b>  '
         assert detailtitle not in feedback
         old=card_of(page,detailtitle)
         send_feedback(board,feedback)
@@ -506,7 +557,7 @@ def acceptance(browser,origin,login,log):
         reworked=assert_handoff(board,page,reworked,feedback)
         assert [h['attemptId'] for h in reworked['handoffs']]==[detaildone['execution']['id'],reworked['execution']['id']]
         assert_feedback_chat(board,detailtitle,['assistant','user','assistant'],
-             [expected_summary(detailtitle,detailtitle),feedback.strip(),expected_summary(detailtitle,feedback)])
+             [expected_summary(detailtitle,detailtitle),feedback,expected_summary(detailtitle,feedback)])
         print('PASS: review drag requires feedback; blank, stale, status-only and duplicate requests dispatch nothing; explicit feedback is exact same-session official user message, ordered assistant/user/assistant bubbles.',flush=True)
         # Another review feedback intentionally fails only on its first model
         # call. Explicit retry is a new durable request in the same session,
@@ -517,7 +568,7 @@ def acceptance(browser,origin,login,log):
         reworkfailed=await_new_attempt(page,detailtitle,reworked['execution']['id'],'failed')
         # API may report the terminal event before the open iframe's next
         # read-only refresh. Wait for actual UI phase before an edit.
-        expect(board.locator('#detail-phase')).to_contain_text('执行失败',timeout=15000)
+        expect(board.locator('#detail .detail-phase')).to_contain_text('执行失败',timeout=15000)
         assert reworkfailed['status']=='doing' and reworkfailed['sessionId']==detaildone['sessionId']
         assert reworkfailed['execution']['kind']=='rework'
         failed_feedback_calls=calls_body(log,feedback2)
@@ -526,7 +577,7 @@ def acceptance(browser,origin,login,log):
         failed_feedbacks=feedback_comments(reworkfailed)
         assert len(failed_feedbacks)==2 and failed_feedbacks[-1]['text']==feedback2
         assert_feedback_chat(board,detailtitle,['assistant','user','assistant','user'],
-             [expected_summary(detailtitle,detailtitle),feedback.strip(),expected_summary(detailtitle,feedback),feedback2.strip()])
+             [expected_summary(detailtitle,detailtitle),feedback,expected_summary(detailtitle,feedback),feedback2])
         # Editing original instruction fields must not replace failed rework's
         # saved human feedback when the explicit retry action is invoked.
         edit(board,detailtitle)
@@ -546,24 +597,19 @@ def acceptance(browser,origin,login,log):
         assert feedback_comments(recovered)==failed_feedbacks
         recovered=assert_handoff(board,page,recovered,feedback2)
         assert_feedback_chat(board,detailtitle,['assistant','user','assistant','user','assistant'],
-             [expected_summary(detailtitle,detailtitle),feedback.strip(),expected_summary(detailtitle,feedback),feedback2.strip(),expected_summary(detailtitle,feedback2)])
+             [expected_summary(detailtitle,detailtitle),feedback,expected_summary(detailtitle,feedback),feedback2,expected_summary(detailtitle,feedback2)])
         print('PASS: actual failed feedback retry is a fresh request ID but identical saved feedback in same session, with only one human bubble per sent revision.',flush=True)
         # Reopening an already accepted card is non-dispatching. Its previous
         # finished attempt requires feedback rather than an ordinary start.
-        edit(board,first)
-        board.locator('#status').select_option('doing')
-        board.locator('#save').click()
+        board_action(board,first,label='重新打开')
         if board.locator('#confirm').is_visible():board.locator('#confirm-yes').click()
-        expect(board.locator('#editor')).not_to_be_visible()
-        close_detail(board)
+        expect(board.locator('#detail')).not_to_be_visible()
         reopened=await_field(page,first,lambda c:c['status']=='doing')
         assert reopened['execution']['id']==accepted['execution']['id']
         assert len(calls_for(log,first))==1
         raw_start=api_write(page,reopened,'start',{'version':reopened['version']})
         assert raw_start['status']==409,raw_start
-        detail(board,first)
-        expect(board.locator('#detail-execute')).to_be_visible()
-        board.locator('#detail-execute').click()
+        board_action(board,first,selector='.execute-action')
         expect(board.locator('#detail-feedback')).to_be_visible()
         assert len(calls_for(log,first))==1
         feedback3='Please adjust the tone for a concise handoff.'
@@ -575,12 +621,7 @@ def acceptance(browser,origin,login,log):
         verify_message(attestations,revived,revived_calls[0],feedback3)
         revived=assert_handoff(board,page,revived,feedback3)
         # A human accepted card still ends done, never by feedback completion.
-        edit(board,first)
-        board.locator('#status').select_option('done')
-        board.locator('#save').click()
-        if board.locator('#confirm').is_visible():board.locator('#confirm-yes').click()
-        expect(board.locator('#editor')).not_to_be_visible()
-        close_detail(board)
+        approve(board,first)
         final_accepted=await_field(page,first,lambda c:c['status']=='done')
         assert final_accepted['execution']['id']==revived['execution']['id']
         assert len(calls_body(log,feedback3))==1
@@ -630,18 +671,22 @@ def acceptance(browser,origin,login,log):
         assert len(waitcalls)==1 and waitcalls[0]['effort']=='fixture-deep'
         verify_message(attestations,pending,waitcalls[0],exact_prompt(waiting,DEFAULT_DESC))
         detail(board,waiting)
-        expect(board.locator('#detail-phase')).to_contain_text('等待',timeout=15000)
+        expect(board.locator('#detail .detail-status')).to_have_text('进行中')
+        expect(board.locator('#detail .detail-phase')).to_contain_text('等待',timeout=15000)
         assert not board.locator('#intervention-note').count()
         assert pending['execution']['phase']=='waiting' and pending['status']=='doing'
-        expect(board.locator('#detail-phase')).to_contain_text('等待')
-        expect(board.locator('#detail-cancel-execution')).to_be_visible(timeout=10000)
-        board.locator('#detail-cancel-execution').click()
+        expect(board.locator('#detail .detail-phase')).to_contain_text('等待')
+        close_detail(board)
+        board_action(board,waiting,selector='.cancel-action')
         if board.locator('#confirm').is_visible():board.locator('#confirm-yes').click()
+        expect(board.locator('#detail')).not_to_be_visible()
         canceled=await_card(page,waiting,'canceled')
         assert canceled['status']=='doing' and canceled['execution']['id']==pending['execution']['id']
         assert not canceled.get('handoffs') and len(calls_for(log,waiting))==1
         print('PASS: authentic ask-user waiting remains visible without manual intervention UI; actual own-turn cancellation ends canceled/doing, not review.',flush=True)
         close_detail(board)
+        assert not fixture_network,fixture_network
+        print('PASS: rendered true assistant Markdown with safe semantic DOM, no executable tags, local/unsafe links inert, zero remote image/link requests; human feedback remains exact plain text.',flush=True)
         return {c['id']:persisted(c) for c in state(page)['cards']},attestations
     except Exception:
         print('Frames:', [(f.name,util.scrub(f.url),f.locator('body').inner_text(timeout=1500)[:500]) for f in page.frames])
@@ -723,7 +768,10 @@ def run(tgz):
                 with boot(cli,ws,env,base,port,patch) as login:
                     context=util.context_for(browser,origin)
                     try:
-                        page=context.new_page();page.goto(login,wait_until='domcontentloaded')
+                        page=context.new_page()
+                        fixture_network=[]
+                        page.on('request',lambda req:fixture_network.append(req.url) if 'example.invalid' in req.url else None)
+                        page.goto(login,wait_until='domcontentloaded')
                         expect(page.get_by_role('button',name='任务看板',exact=True)).to_be_visible(timeout=25000)
                         util.dismiss_notices(page)
                         page.get_by_role('button',name='任务看板',exact=True).click()
@@ -745,9 +793,10 @@ def run(tgz):
                             reworked['handoffs'][1]['text'],feedback_comments(reworked)[1]['text'],reworked['handoffs'][2]['text']])
                         page.wait_for_timeout(1500)
                         assert read_calls(log)==observed_before,'Restart/poll invoked a model again'
+                        assert not fixture_network,fixture_network
                         print('PASS: full official Host restart retains accepted/review states and linked attempt IDs, no duplicate dispatch.',flush=True)
                     finally:context.close()
                 verify_official_user_messages(base,attestations)
             finally:browser.close()
 
-if __name__=='__main__':run(Path(sys.argv[1] if len(sys.argv)>1 else ROOT/'dsh-taskboard-studio-1.0.8.tgz').resolve())
+if __name__=='__main__':run(Path(sys.argv[1] if len(sys.argv)>1 else ROOT/'dsh-taskboard-studio-1.0.9.tgz').resolve())
