@@ -1,3 +1,70 @@
+# v1.0.19 等待用户回复与原生跨轮问答
+
+基线用户 GitHub main dc1ed6fc6ef4a4489f3dc8f6781e7b850063b526，与正式 v1.0.18 源码包 34/34 文件逐字核对。
+用户选定：对话中原生提问/审批，以及本轮已结束但官方原生问题未答，都留进行中显示等待用户回复；
+普通自然语言最终问句仍待验收，用户判断通过或返工。此版本不改变 DSH preset、模型和实际用户 Prompt，不额外请求模型。
+
+## 实现与安全边界
+
+- 当前轮仅依据真实配对 pauseId/官方 state.pendingInput 中 question、approval 且精确原任务轮次判等待。
+- timed 原生问题按真实 tool/call、tool/result pending、官方 userQuestions.active/settled、消息 source.kind=user-question-reply、
+  callId/message.id 和独占的相关轮次建立持久证据。PTC 子调用按根 call ID 和实际 subCallId 验证。
+  保持同原任务执行 UUID、session 和原 turn，单独记录 relatedTurns；没有任何新的看板发起请求。
+  已答一个而还存在自己的其他未答问题，或相关后续轮新提问时，仍继续等待；
+  所有自己的问题已结清且最后相关真实轮次成功、实际模型及归属核实，才能进入待验收。
+- 精确迟答与独立普通聊天区分。混入其他输入、错误 call ID、问题记录/模型/日志无法核实时不能自动验收或重派发。
+  原生等待中不允许编辑、删除、提前验收或重复启动。只在原任务仍有已证明活动的原本轮次时保留精确取消；
+  原轮结束或续答新轮次在原 DSH 会话处理。真实安全可见文本按 attempt/turn 保存，隐藏推理与原工具参数不进入交接。
+- 原 schema 保持兼容；旧未人工验收的错误 review 有真实未答证据时恢复进行中，完成的 done 原状态历史不变。
+  没有确切执行请求的旧手工卡不再仅凭同会话某轮结束自动通过，可以由所有者明确流转。
+  现有返工、人工验收、普通文本提问、模型/思考选择、删除任务不删会话、SSE/界面刷新保持。
+
+## 验收
+
+所有验证在独立 Linux x64、Node 24.24.0、官方固定 DSH 0.4.0-rc.1 与 Chromium、本地确定性合成模型、
+完全临时 DSH_HOME/profile/workspace 运行。没有真实用户项目/设置、API 密钥、外部模型调用或用户 Windows Electron 实机。
+- **100/100 Node PASS**：59 个 store、12 个纯日志原生问答 proof、29 个执行/宿主鉴权/客户端测试。
+  原 native 归属、同轮/跨轮、多个问题、精确消息及顺序、PTC 根/子 call 映射、无关/混合输入、错误身份、模型不一致、
+  缺日志/投影、失败取消、旧数据兼容、全局排他、CAS、回滚、重启、handoff 每轮不覆盖和历史原有功能回归。
+- 官方 Desktop 认证及流式转发 **4/4**；Chromium UI 全量 **PASS**：37 次历史 HTTP 写入/5 次合成派发，
+  新增 native 等待验证零写入/零模型派发，状态、真实安全题文字、已结清不显示、原生会话打开、
+  旧任务保护与多个相关轮次 handoff 及 360px 布局。Markdown **PASS**，危险 HTML/链接不执行、零外部请求。
+- **真实正式 TGZ 原生问答专项 PASS**：使用官方原生问答与测试专用 opt-in timed preset。
+  A+B 两 distinct call IDs 超时，原 turn1 completed 且 native state idle/pendingInput 空，实际看板仍为 doing/waiting、
+  两真实问题可见；完整 Host 停机→重启，cold projection 保留两个问题，无模型重新提交；原生答 A
+  得真实 message.id/turn2，仍等待 B；独立手工 turn3 不计入任务交接或关联轮次；答 B 的 turn4 再产生原生 C，
+  仍 waiting；答 C 的 turn5 完成才进入 review、nativeWait settled，relatedTurns 精确 [1,2,4,5]，
+  原 attempt ID 不变；真实最终 handoff 完全匹配，重复原生答复返回 false、刷新无重派发。
+  shipped 默认 legacy blocking ask 真实 Chromium 答题在同 turn1 内恢复，审批也经原生允许一次按钮同轮继续；
+  普通自然文字明确要求答复仍正常 review，之后独立普通会话输入不覆盖原交付。最终全 Host 重启保持真实状态、
+  已结清记录和所有 handoffs，独立官方 durable JSONL 核对准确 request UUID、answer call/message IDs 与 turn。
+  PTC 映射另由 pure replay unit 验证，未宣称真实宿主 PTC 专项。
+- **完整真实原生执行回归 EXIT0**：原 SSE/全高布局/断线恢复/草稿、验收、返工、重开、重试、取消等保持。
+  原生问答取消真实官方 aborted、任务 canceled/doing，不误 review。10 条实际原始 durable 用户消息每UUID恰一次，
+  原始标题/用户 Prompt/返工意见逐字一致，无隐藏附加指令；完整重启无重复派发。
+- **v1.0.18→v1.0.19 真实同 profile 安装升级 EXIT0**：旧正式版本实际产生带 A+B 未答问题的一张待验收和已人工验收任务，
+  完全停止后原版卸载、同名新版安装、重启，旧 unapproved review 的真正冷 projection 恢复 doing/waiting、
+  原 attempt/turn 不变；已完成任务原 execution/version/history/handoffs 完全不变，无自动模型调用。
+
+正式 TGZ 18 个运行文件与源码逐字一致：dsh-taskboard-1.0.19.tgz SHA1
+e6b42bc7114711a746cadacb0971439333898601，SHA256 a96f827660ab86961c0b4b16af9598b9e5ab78213e9ab0979975a679a23ecb1c。
+
+复验：安装固定官方运行时及 Chromium 后，运行 scripts：
+
+```sh
+node --test tests/store.test.mjs tests/native-wait.test.mjs tests/execution.test.mjs tests/host-policy.test.mjs tests/client-execution.test.mjs
+npm pack --ignore-scripts
+python tests/frontend-ui-smoke.py
+python tests/markdown-render-smoke.py
+python tests/native-questions-smoke.py ./dsh-taskboard-1.0.19.tgz
+python tests/native-questions-smoke.py --upgrade /path/to/dsh-taskboard-1.0.18.tgz ./dsh-taskboard-1.0.19.tgz
+python tests/native-execution-smoke.py ./dsh-taskboard-1.0.19.tgz
+```
+
+---
+
+## 历史版本验证记录（对应各自 Git 提交）
+
 # v1.0.18 仅删除任务
 
 用户仓库 main `65b4ddc4462e0d8df1c3a15930e0bb1d11aa1d08` 的基线 34/34 文件与正式 v1.0.17 源码包逐字一致。

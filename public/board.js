@@ -43,30 +43,40 @@ const cardKey = c => JSON.stringify([c.workspaceId,c.id]);
 let detailRef = null, detailSignature = '', suppressClickUntil = 0, suppressClickKey = '', checklistSaving = false;
 const detailCard = () => detailRef && data.cards.find(c => c.id === detailRef.id && c.workspaceId === detailRef.workspaceId);
 const deleting = c => ['pending','uncertain'].includes(c?.deletion?.phase);
-const canCancel = c => editable(c) && !deleting(c) && (['submitted','running','waiting'].includes(c.execution?.phase) ||
-  c.execution?.phase==='uncertain' && !!c.sessionId);
+const nativeWaitKinds=new Set(['live','continued','running','uncertain']);
+const nativeWait=c=>nativeWaitKinds.has(c?.execution?.nativeWait?.kind)?c.execution.nativeWait:null;
+const awaitingNative=c=>!!nativeWait(c)||c?.execution?.phase==='waiting';
+const nativeQuestions=c=>Array.isArray(nativeWait(c)?.questions)?nativeWait(c).questions.filter(q=>q&&(q.state==='open'||q.state==='continued')):[];
+const canCancel=c=> {
+  if(!editable(c)||deleting(c))return false;
+  const wait=nativeWait(c),exec=c.execution;
+  // The generic cancellation API targets the original bound task turn. A
+  // continued question between turns or a later native reply turn is not it.
+  if(wait&&(!['live','running'].includes(wait.kind)||!Number.isSafeInteger(wait.currentTurn)||wait.currentTurn!==exec.turn))return false;
+  return ['submitted','running','waiting'].includes(exec?.phase)||exec?.phase==='uncertain'&&!!c.sessionId;
+};
 let catalog = {groups:[], defaultSelection:null, unavailableReason:''}, catalogReady = false;
 let dispatching = null, bridgeError = '';
-const phaseLabels = {preparing:'正在启动',submitted:'等待执行',running:'执行中',waiting:'等待用户',failed:'执行失败',canceled:'已取消',finished:'待验收',uncertain:'需要核验'};
+const phaseLabels = {preparing:'正在启动',submitted:'等待执行',running:'执行中',waiting:'等待用户回复',failed:'执行失败',canceled:'已取消',finished:'待验收',uncertain:'需要核验'};
 function phaseLabel(c, phase) {
   if (phase === 'finished') return c.status === 'done' ? '已验收' : c.status === 'review' ? '待验收' : '上次执行结束';
   return phaseLabels[phase];
 }
 const activePhases = new Set(['preparing','submitted','running','waiting','uncertain']);
-const active = c => activePhases.has(c?.execution?.phase);
+const active = c => activePhases.has(c?.execution?.phase)||!!nativeWait(c);
 const blockedFields = c => !!c && (!editable(c) || c.status === 'done' || active(c) || deleting(c));
 const isPending = c => !!dispatching && c?.id === dispatching.cardId && c?.workspaceId === dispatching.workspaceId;
 const deleteBlockedExecution = c => active(c) || c?.status==='doing'&&!c.execution;
 const canDelete = c => editable(c) && !deleteBlockedExecution(c) && !isPending(c);
 function canRework(c) {
-  if (!editable(c) || deleting(c) || !c.sessionId || !scopedSessions(c.workspaceId).some(s=>s.id===c.sessionId)) return false;
+  if (!editable(c) || deleting(c) || nativeWait(c) || !c.sessionId || !scopedSessions(c.workspaceId).some(s=>s.id===c.sessionId)) return false;
   const phase=c.execution?.phase;
   if (phase==='finished' && c.execution.sessionId!==c.sessionId) return false;
   return c.status==='review' && (!phase||phase==='finished') ||
     ['todo','doing'].includes(c.status) && phase==='finished';
 }
 function executionAction(c) {
-  if (!editable(c) || deleting(c) || c.status !== 'todo' && c.status !== 'doing') return null;
+  if (!editable(c) || deleting(c) || nativeWait(c) || c.status !== 'todo' && c.status !== 'doing') return null;
   const phase = c.execution?.phase;
   if (!phase) return {label:'开始执行'};
   if (phase === 'finished') return {label:c.status==='todo'?'开始执行':'填写修改意见',rework:true};
@@ -418,6 +428,8 @@ function renderCard(c) {
     if (phase && phaseLabels[phase]) {
       const badge = node('span','execution-badge',phaseLabel(c,phase));
       badge.dataset.phase = phase; row.append(badge);
+      const unanswered=nativeQuestions(c).length;
+      if(unanswered)row.append(node('span','native-wait-count',unanswered+' 组待回复问题'));
     }
     body.append(row);
     if (c.execution?.error) body.append(node('p','execution-error',String(c.execution.error)));
@@ -433,8 +445,9 @@ function renderCard(c) {
   }
   const stage = stages[c.status], act = executionAction(c), actions = node('div','card-actions');
   if (insideHarness && editable(c) && !deleting(c) && c.sessionId && scopedSessions(c.workspaceId).some(s => s.id === c.sessionId)) {
-    const open = btn('','quick session-link',() => sendOpen(c),'open');
-    open.title = '打开会话'; open.setAttribute('aria-label','打开会话：'+c.title); actions.append(open);
+    const wait=awaitingNative(c), openLabel=wait?'打开会话处理':'打开会话';
+    const open = btn(wait?openLabel:'','quick session-link',() => sendOpen(c),'open');
+    open.title = openLabel; open.setAttribute('aria-label',openLabel+'：'+c.title); actions.append(open);
   }
   if (!act && c.status!=='review' && allowedTargets(c).includes(stage.next)) {
     const advance = btn(stage.action,'quick',() => move(c,stage.next));
@@ -584,7 +597,7 @@ function sessionAction() {
   }
 }
 function openEditor(c) {
-  if (changing || loading || !loaded || deleting(c) || (!c && !data.workspaces.length)) return;
+  if (changing || loading || !loaded || deleting(c) || nativeWait(c) || (!c && !data.workspaces.length)) return;
   current = c; conflict = false;
   const unavailable = !!c && !editable(c), done = c?.status === 'done';
   el('project-unavailable').hidden = !unavailable;
@@ -805,12 +818,12 @@ function controlDetail() {
   if (!dialog.open || !detailRef) return;
   const c=detailCard(), permitted=editable(c), blocked=loading||changing||!loaded||!permitted;
   el('detail-close').disabled=changing;
-  el('detail-edit').disabled=blocked||deleting(c);
+  el('detail-edit').disabled=blocked||deleting(c)||!!nativeWait(c);
   el('detail-delete').disabled=blocked||!canDelete(c);
   el('detail-delete').title=deleteBlockedExecution(c)?'尚未确认结束的执行不能删除':isPending(c)?'等待启动请求确认后再删除':'';
   el('detail-open-session').disabled=blocked||deleting(c);
   el('detail-execute').disabled=blocked||!!dispatching;
-  el('detail-feedback').disabled=!permitted||changing;
+  el('detail-feedback').disabled=!permitted||changing||!!nativeWait(c);
   el('feedback-send').disabled=blocked||!!dispatching||!canRework(c)||!el('detail-feedback').value.trim();
   el('feedback-approve').hidden=!canApprove(c);
   el('feedback-approve').disabled=blocked||!!dispatching||!checklistComplete(c);
@@ -826,6 +839,30 @@ function controlDetail() {
     : '仅在待验收时可以在这里勾选；当前显示已保存的验收清单。';
   el('feedback-form').hidden=!canRework(c)&&!el('detail-feedback').value.trim();
 }
+function renderNativeWait(c,sessionAvailable) {
+  const wait=nativeWait(c),show=awaitingNative(c),questions=nativeQuestions(c);
+  const panel=el('detail-native-wait'),count=el('detail-native-wait-count'),list=el('detail-native-questions');
+  panel.hidden=!show;
+  if(!show){list.replaceChildren();list.hidden=true;count.hidden=true;return;}
+  const kind=wait?.kind;
+  el('detail-native-wait-title').textContent=kind==='running'?'关联原生问题的执行中':kind==='uncertain'?'原生问题状态需要核验':'等待用户回复';
+  let hint=kind==='continued'
+    ? 'DSH 上一轮已结束，但仍有原生问题等待续答。请打开原会话，在 DSH 的原生问题面板回复；无需重新开始任务。'
+    :kind==='running'?'DSH 正在执行与原生问题相关的轮次。可在原会话查看进度、处理仍待回复的问题。'
+    :kind==='uncertain'?'原生问题或关联轮次状态尚未确认。请打开原会话核对，不要重新派发任务。'
+    :kind==='live'?'DSH 本轮尚未结束，正在等待原生提问回复或审批。请打开原会话，在 DSH 的原生问题或审批面板处理。'
+    :'DSH 报告本轮等待用户回复或处理。请打开原会话核对并处理实际提问或审批。';
+  if(!sessionAvailable)hint+=' 当前关联会话不可用，请在 DSH 核对。';
+  el('detail-native-wait-hint').textContent=hint;
+  count.textContent=questions.length+' 组待回复问题';count.hidden=!questions.length;
+  // Native tool calls can contain multiple question items. Show only the
+  // public question text from unresolved calls, never call/answer IDs, raw tool
+  // JSON, options/authorization controls, or the assistant's ordinary prose.
+  const texts=[];
+  for(const q of questions)for(const item of Array.isArray(q.items)?q.items:[])
+    if(typeof item?.question==='string'&&item.question.trim())texts.push(item.question);
+  list.replaceChildren(...texts.map(text=>node('li','',text)));list.hidden=!texts.length;
+}
 function renderDetail() {
   if (!el('detail').open || !detailRef) return;
   const c=detailCard();
@@ -833,7 +870,7 @@ function renderDetail() {
     el('detail-title').textContent='任务不可用'; el('detail-missing').hidden=false;
     el('detail-sections').hidden=true; el('detail-edit').hidden=true;
     el('detail-open-session').hidden=true; el('detail-execute').hidden=true;el('detail-delete').hidden=true;
-    notice('detail-deletion-status');
+    notice('detail-deletion-status');renderNativeWait(null,false);
     detailSignature=''; controlDetail(); return;
   }
   el('detail-missing').hidden=true; el('detail-sections').hidden=false;
@@ -842,12 +879,14 @@ function renderDetail() {
   el('detail-delete').hidden=!permitted;
   el('detail-delete').textContent='删除任务';
   notice('detail-deletion-status',deleting(c)?'此前版本的关联会话删除结果尚未确认；本版本不会继续删除会话或重建会话。可以仅删除任务，不会对会话进行操作。':'');
-  el('detail-open-session').hidden=!insideHarness||!permitted||deleting(c)||!c.sessionId||!scopedSessions(c.workspaceId).some(s=>s.id===c.sessionId);
+  const sessionAvailable=!!c.sessionId&&scopedSessions(c.workspaceId).some(s=>s.id===c.sessionId);
+  el('detail-open-session').hidden=!insideHarness||!permitted||deleting(c)||!sessionAvailable;
+  el('detail-open-session-label').textContent=awaitingNative(c)?'打开会话处理':'打开会话';
   const executeButton=el('detail-execute');
   executeButton.hidden=!insideHarness||!act;
   executeButton.textContent=isPending(c)?'正在处理…':act?.label||'';
   executeButton.title=act?.rework?'先填写新的修改意见，不会直接开始执行':act?.resume?'核验原有执行，不自动重发':act?.retry?'明确重试此任务':'发送任务并开始执行';
-  const signature=JSON.stringify([c.id,c.version,c.workspaceTitle,c.workspaceAvailable,modelLabel(c.modelSelection),isPending(c),permitted,eligible]);
+  const signature=JSON.stringify([c.id,c.version,c.workspaceTitle,c.workspaceAvailable,modelLabel(c.modelSelection),isPending(c),permitted,eligible,sessionAvailable]);
   if (signature===detailSignature) { controlDetail(); return; }
   detailSignature=signature;
   el('detail-title').textContent=c.title;
@@ -863,9 +902,10 @@ function renderDetail() {
     node('span','',modelLabel(c.modelSelection)),node('span','','版本 '+c.version),
     node('span','','更新 '+stateDate(c.updatedAt,true)));
   readText('detail-prompt',c.executionPrompt);
+  renderNativeWait(c,sessionAvailable);
   renderDetailChecklist(c);
   renderMessages(c);
-  el('feedback-status').textContent=deleting(c)?'此前版本的会话状态待确认；请先核对 DSH 实际会话。':eligible
+  el('feedback-status').textContent=deleting(c)?'此前版本的会话状态待确认；请先核对 DSH 实际会话。':awaitingNative(c)?'请在原 DSH 会话中处理原生问题。任务尚未结束，不可在看板发送返工意见或确认验收。':eligible
     ? (canApprove(c)?(checklistComplete(c)?'可以确认验收，或填写修改意见退回返工。':'请先勾选全部验收项，或填写修改意见退回返工。'):'') + '发送修改意见只会在原关联会话发送本次文字；不会重发标题或执行 Prompt。'
     : canApprove(c) ? (checklistComplete(c)?'如果已核对交付成果，可在这里人工验收通过。':'请先勾选全部验收项，再确认人工验收。')
     : active(c) ? '任务仍在执行或等待用户；本轮结束前不能发送新的返工意见。'
@@ -882,7 +922,10 @@ function openDetail(c) {
   el('detail-feedback').value=''; el('execution-records').open=false;
   notice('detail-error'); notice('detail-action-status');
   el('detail').showModal();renderDetail();el('detail-close').focus();
-  if (editable(c) && !deleting(c) && c.execution?.phase==='finished' && !c.handoffs?.some(h=>h.attemptId===c.execution.id)) void recoverDetail(c);
+  if(editable(c)&&!deleting(c)&&c.execution?.phase==='finished') {
+    const turn=Math.max(c.execution.turn??-1,...(c.execution.nativeWait?.relatedTurns||[]));
+    if(!c.handoffs?.some(h=>h.attemptId===c.execution.id&&(turn<0||h.turn===turn)))void recoverDetail(c);
+  }
 }
 async function recoverDetail(c) {
   // Passive owner-only retrieval can supplement previously completed tasks;
@@ -908,7 +951,7 @@ async function closeDetail(action) {
 }
 el('detail-close').addEventListener('click',()=>void closeDetail());
 el('detail').addEventListener('cancel',e=>{e.preventDefault();void closeDetail();});
-el('detail-edit').addEventListener('click',()=>{const c=detailCard();if(editable(c)&&!deleting(c))openEditor(c);});
+el('detail-edit').addEventListener('click',()=>{const c=detailCard();if(editable(c)&&!deleting(c)&&!nativeWait(c))openEditor(c);});
 el('detail-delete').addEventListener('click',()=>void deleteCard(detailCard()));
 el('detail-execute').addEventListener('click',()=>{const c=detailCard();if(c)execute(c);});
 el('detail-open-session').addEventListener('click',()=>{const c=detailCard();if(c)void closeDetail(()=>sendOpen(c));});
@@ -917,10 +960,13 @@ function renderMessages(c) {
   const list=el('detail-messages');
   const previousScroll=list.scrollTop;
   const nearBottom=list.scrollHeight-list.clientHeight-previousScroll<35;
-  const rows=[];
-  for(const handoff of c.handoffs||[]) if(typeof handoff.text==='string') rows.push({
-    role:'assistant',at:handoff.at,text:handoff.text,label:handoff.truncated?'DSH 最终回复（节选）':'DSH 最终回复'
-  });
+  const rows=[],latestTurn=new Map(),handoffs=c.handoffs||[];
+  for(const h of handoffs)if(Number.isSafeInteger(h.turn))latestTurn.set(h.attemptId,Math.max(latestTurn.get(h.attemptId)??-1,h.turn));
+  for(const handoff of handoffs) if(typeof handoff.text==='string') {
+    const intermediate=handoff.attemptId===c.execution?.id&&!!nativeWait(c)||handoff.turn<latestTurn.get(handoff.attemptId);
+    const label=intermediate?'DSH 本轮回复':'DSH 最终回复';
+    rows.push({role:'assistant',at:handoff.at,text:handoff.text,label:label+(handoff.truncated?'（节选）':'')});
+  }
   for(const comment of c.comments||[]) if(typeof comment.text==='string') rows.push({
     role:'user',at:comment.at,text:comment.text,label:comment.kind==='rework'?'修改意见':'评论'
   });

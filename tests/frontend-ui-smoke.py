@@ -330,6 +330,112 @@ def run(top,url):
     assert len(writes)==before_layout_writes and not executions
     state["A"].clear();top.set_viewport_size({"width":1200,"height":740})
     expect(last).to_have_count(0,timeout=12000)
+    # Native evidence only: a real blocking question, generic native approval,
+    # timed continuation between turns, and an actual related resumed turn.
+    # All mutations below are simulated external Host snapshots, not UI writes.
+    native_title="DSH 原生等待测试"
+    waiter=card("A","native-wait",title=native_title,status="doing",sessionId="a-session",checklist=[{"text":"交付检查","done":False}])
+    original_turn=7;attempt="native-attempt"
+    qtext="请确认参数 <img onerror=fixture>\n**保留原文**"
+    question={"callId":"PRIVATE-CALL-ID","turn":original_turn,"state":"open","items":[{"id":"PRIVATE-ITEM-ID","question":qtext,"options":["PRIVATE-OPTION"]}]}
+    waiter["execution"]={"id":attempt,"phase":"waiting","sessionId":"a-session","turn":original_turn,
+        "nativeWait":{"kind":"live","currentTurn":original_turn,"relatedTurns":[original_turn],"questions":[question]}}
+    state["A"].append(waiter);native=q('.card[data-id=native-wait]')
+    expect(native).to_have_count(1,timeout=12000);expect(native).to_have_attribute("data-expanded","false")
+    expect(native.locator(".execution-badge")).to_be_hidden()
+    view_card(native);expect(native.locator(".execution-badge")).to_have_text("等待用户回复")
+    expect(q("#detail .detail-phase")).to_have_text("等待用户回复")
+    expect(q("#detail-native-wait-title")).to_have_text("等待用户回复")
+    expect(q("#detail-native-wait-hint")).to_contain_text("本轮尚未结束")
+    expect(q("#detail-native-wait-count")).to_have_text("1 组待回复问题")
+    expect(q("#detail-native-questions li")).to_have_count(1)
+    assert q("#detail-native-questions li").text_content()==qtext
+    assert not q("#detail-native-questions img,#detail-native-questions strong,#detail-native-wait input,#detail-native-wait textarea,#detail-native-wait button").count()
+    assert "PRIVATE-CALL-ID" not in q("#detail-native-wait").inner_text() and "PRIVATE-ITEM-ID" not in q("#detail-native-wait").inner_text() and "PRIVATE-OPTION" not in q("#detail-native-wait").inner_text()
+    expect(q("#detail-open-session")).to_have_text("打开会话处理")
+    expect(q("#detail-edit")).to_be_disabled();expect(q("#detail-delete")).to_be_disabled();expect(q("#detail-execute")).to_be_hidden()
+    expect(q("#feedback-approve")).to_be_hidden();expect(q("#feedback-form")).to_be_hidden();expect(q("#detail-checklist input")).to_be_disabled()
+    expect(native.locator(".cancel-action")).to_be_visible();expect(native).to_have_attribute("draggable","false")
+    before_native=len(writes);before_opens=len(opens);before_exec=len(executions)
+    page.click("#detail-open-session");expect(q("#detail")).to_be_hidden()
+    until=time.monotonic()+5
+    while len(opens)==before_opens and time.monotonic()<until:top.wait_for_timeout(50)
+    assert len(opens)==before_opens+1 and opens[-1]=={"type":"board-open-session","id":"a-session","workspaceId":"A"}
+    assert len(writes)==before_native and len(executions)==before_exec
+    # A live approval pause may carry no public question text; display no invented
+    # content or in-board approval form. It still uses the official conversation.
+    waiter["execution"]["nativeWait"]["questions"]=[];waiter["version"]+=1
+    expect(native.locator(".native-wait-count")).to_have_count(0,timeout=12000)
+    view_card(native);expect(q("#detail-native-wait-hint")).to_contain_text("审批")
+    expect(q("#detail-native-wait-count")).to_be_hidden();expect(q("#detail-native-questions")).to_be_hidden();close_detail()
+    # A timed native question has outlived the original finished turn. Other
+    # settled calls are not shown as questions and no cancellation/retry is offered.
+    question["state"]="continued"
+    second={"callId":"native-second","turn":original_turn,"state":"continued","items":[{"id":"native-second-id","question":"请补充第二组问题"}]}
+    closed=[{"callId":"old-"+status,"turn":original_turn,"state":status,"items":[{"id":"old-item","question":"不应显示旧问题 "+status}]} for status in ("answered","resolved","closed")]
+    waiter["execution"]["nativeWait"]={"kind":"continued","currentTurn":None,"relatedTurns":[original_turn],"questions":[question,second,*closed]}
+    waiter["handoffs"].append({"attemptId":attempt,"sessionId":"a-session","turn":original_turn,"at":"2025-01-01T00:00:01Z","text":"**本轮已结束，仍等待原生续答**"})
+    waiter["version"]+=1
+    expect(native.locator(".native-wait-count")).to_have_text("2 组待回复问题",timeout=12000)
+    assert not native.locator(".cancel-action").count()
+    view_card(native);expect(q("#detail-native-wait-hint")).to_contain_text("上一轮已结束")
+    expect(q("#detail-native-questions li")).to_have_count(2)
+    assert "不应显示旧问题" not in q("#detail-native-wait").inner_text()
+    expect(q("#detail-messages [data-role=assistant]")).to_have_count(1)
+    expect(q("#detail-messages")).to_contain_text("DSH 本轮回复")
+    expect(q("#detail-messages strong")).to_have_text("本轮已结束，仍等待原生续答")
+    expect(q("#detail-edit")).to_be_disabled();expect(q("#detail-delete")).to_be_disabled();expect(q("#detail-execute")).to_be_hidden()
+    expect(q("#feedback-approve")).to_be_hidden();expect(q("#feedback-form")).to_be_hidden()
+    top.set_viewport_size({"width":360,"height":740});assert q("#detail").evaluate("el=>el.scrollWidth<=el.clientWidth+2")
+    expect(q("#detail-open-session")).to_be_visible();top.set_viewport_size({"width":1200,"height":740})
+    close_detail();native.drag_to(q('[data-status=review]'))
+    expect(q('[data-status=doing] .card[data-id=native-wait]')).to_have_count(1);expect(q("#detail")).to_be_hidden()
+    assert len(writes)==before_native and len(executions)==before_exec
+    view_card(native);page.click("#detail-open-session");expect(q("#detail")).to_be_hidden()
+    until=time.monotonic()+5
+    while len(opens)<before_opens+2 and time.monotonic()<until:top.wait_for_timeout(50)
+    assert opens[-1]=={"type":"board-open-session","id":"a-session","workspaceId":"A"} and len(opens)==before_opens+2
+    # Related turn running: preserve真实 running label, only unresolved count,
+    # never offer generic cancellation of a non-original native answer turn.
+    question["state"]="answered";question["replyTurn"]=8
+    waiter["execution"].update(phase="running",nativeWait={"kind":"running","currentTurn":8,"relatedTurns":[original_turn,8],"questions":[question,second,*closed]});waiter["version"]+=1
+    expect(native.locator(".execution-badge")).to_have_text("执行中",timeout=12000)
+    expect(native.locator(".native-wait-count")).to_have_text("1 组待回复问题")
+    assert not native.locator(".cancel-action").count();view_card(native)
+    expect(q("#detail-native-wait-hint")).to_contain_text("正在执行")
+    expect(q("#detail-native-questions li")).to_have_text("请补充第二组问题")
+    expect(q("#detail-execute")).to_be_hidden();expect(q("#detail-delete")).to_be_disabled()
+    # Host cannot prove a continuation: keep it protected, not a resend/retry.
+    waiter["execution"].update(phase="uncertain",nativeWait={"kind":"uncertain","currentTurn":None,"relatedTurns":[original_turn,8],"questions":[question,second,*closed]});waiter["version"]+=1
+    expect(q("#detail .detail-phase")).to_have_text("需要核验",timeout=12000)
+    expect(q("#detail-native-wait-hint")).to_contain_text("不要重新派发任务")
+    expect(q("#detail-execute")).to_be_hidden();expect(q("#detail-open-session")).to_have_text("打开会话处理")
+    expect(q("#detail-edit")).to_be_disabled();expect(q("#detail-delete")).to_be_disabled();assert not native.locator(".cancel-action").count()
+    # Actual final handoff after native replies. Multiple handoffs for the same
+    # attempt remain chronologically visible, and normal review returns. The
+    # final plain-text question is not treated as native waiting evidence.
+    second["state"]="resolved"
+    waiter["execution"].update(phase="finished",nativeWait={"kind":"settled","currentTurn":None,"relatedTurns":[original_turn,8],"questions":[question,second,*closed]})
+    waiter["status"]="review";waiter["version"]+=1
+    waiter["handoffs"].append({"attemptId":attempt,"sessionId":"a-session","turn":8,"at":"2025-01-01T00:00:02Z","text":"交付完成。请问是否还有其他要求？"})
+    expect(q("#detail .detail-phase")).to_have_text("待验收",timeout=12000)
+    expect(q("#detail-native-wait")).to_be_hidden();expect(q("#detail-native-questions li")).to_have_count(0)
+    expect(q("#detail-open-session")).to_have_text("打开会话")
+    expect(q("#feedback-form")).to_be_visible();expect(q("#feedback-approve")).to_be_visible()
+    expect(q("#detail-messages [data-role=assistant]")).to_have_count(2)
+    expect(q("#detail-messages [data-role=assistant]").first).to_contain_text("DSH 本轮回复")
+    expect(q("#detail-messages [data-role=assistant]").last).to_contain_text("DSH 最终回复")
+    expect(q("#detail-messages [data-role=assistant]").last).to_contain_text("请问是否还有其他要求？")
+    assert len(writes)==before_native and len(executions)==before_exec
+    close_detail();state["A"].clear();expect(native).to_have_count(0,timeout=12000)
+    # Ordinary assistant punctuation and natural-language questions without
+    # official native proof never gain a waiting badge or new answer UI.
+    plain=card("A","ordinary-question",title="普通自然语言问题",status="review",sessionId="a-session",execution={"id":"ordinary-attempt","phase":"finished","sessionId":"a-session","turn":3},handoffs=[{"attemptId":"ordinary-attempt","sessionId":"a-session","turn":3,"at":"2025-01-01T00:00:01Z","text":"请问是否希望继续？"}])
+    state["A"].append(plain);ordinary=q('.card[data-id=ordinary-question]');expect(ordinary).to_have_count(1,timeout=12000)
+    view_card(ordinary);expect(q("#detail .detail-phase")).to_have_text("待验收");expect(q("#detail-native-wait")).to_be_hidden()
+    expect(q("#feedback-form")).to_be_visible();expect(q("#feedback-approve")).to_be_visible();expect(q("#detail-messages")).to_contain_text("请问是否希望继续？")
+    close_detail();state["A"].clear();expect(ordinary).to_have_count(0,timeout=12000)
+    assert len(writes)==before_native and len(executions)==before_exec
     legacy=q(".card[data-id=old-b]")
     assert "description" not in q("#search").get_attribute("placeholder").lower()
     expect(q("#search")).to_have_attribute("placeholder","搜索标题或执行 Prompt…")
@@ -456,7 +562,7 @@ def run(top,url):
     state["A"][0]["history"].append({"at":"2025-01-01T00:00:01Z","text":"旧人工介入记录"})
     state["A"][0]["comments"].append({"id":"old-human","at":"2025-01-01T00:00:01Z","text":"<img onerror=fixture> 旧评论 **纯文本**"})
     state["A"][0]["execution"]["phase"]="waiting";state["A"][0]["version"]+=1
-    expect(q("#detail .detail-phase")).to_have_text("等待用户",timeout=8000)
+    expect(q("#detail .detail-phase")).to_have_text("等待用户回复",timeout=8000)
     expect(q("#feedback-form")).to_be_hidden()
     assert not q(".manual-badge,#intervention-note,#detail-comment").count()
     expect(q("#detail-messages [data-role=user]")).to_contain_text("<img onerror=fixture> 旧评论")
@@ -467,9 +573,9 @@ def run(top,url):
     assert "旧人工介入记录" not in q("#detail-messages").inner_text()
     close_detail();a.get_by_role("button",name="取消执行：<img onerror=test> 甲任务").click();page.click("#confirm-yes")
     expect(q("#announce")).to_contain_text("等待 DSH 确认")
-    expect(a.locator(".execution-badge")).to_have_text("等待用户")
+    expect(a.locator(".execution-badge")).to_have_text("等待用户回复")
     assert state["A"][0]["execution"]["phase"]=="waiting"
-    view_card(a);expect(q("#detail .detail-phase")).to_have_text("等待用户")
+    view_card(a);expect(q("#detail .detail-phase")).to_have_text("等待用户回复")
     state["A"][0].update(status="review",version=state["A"][0]["version"]+1)
     state["A"][0]["execution"]["phase"]="finished"
     state["A"][0]["handoffs"].append({"attemptId":"attempt-1","sessionId":"a-session","turn":1,"at":"2025-01-01T00:00:02Z","text":'## 交接标题\n\n**加粗内容** 和 *斜体内容*\n\n- 项目一\n- 项目二\n\n> 引用说明\n\n```js\nconst example = 123;\n```\n\n| 名称 | 数值 |\n| --- | --- |\n| 测项 | 42 |\n\n[本地文件](./example.txt) [正常链接](https://example.invalid/) [危险](javascript:alert%281%29)\n\n![远端图片](https://example.invalid/never.png)\n\n真实最终回复 <img onerror=fixture> <script>alert(1)</script>','truncated':True})
@@ -834,7 +940,7 @@ def run(top,url):
     projects.pop("A");expect(q("#project-count")).to_contain_text("1 个可用",timeout=12000)
     page.click("#new");expect(q("#workspace")).to_have_value("B");expect(q("#workspace")).to_be_disabled();page.click("#cancel")
     assert len(executions)==5 and len(reworks)==2 and not errors, errors
-    print(f"PASS: detail/editor task-only delete confirmation, no session-delete UI or requests, shared/unique chat retained, legacy pending and uncertain card-only cleanup, conflict/network recovery, no implicit delete or replay, simulated document visibility pause/immediate resume, live polling/failure recovery without manual controls, full-height independent lanes, scroll and draft preservation, no priority UI/body/order influence, text-only checklist editor preserves row flags/new false, interactive review checklist immediate persistence, stale/network/sync recovery, busy guard, detail-only execution/retry/recovery with busy, error and unavailable-model guards, passive reopen to todo, feedback-only restart and drag, legacy doing+finished support, title/Prompt-only UI and search, legacy description retained but hidden without fallback, chat-only approval/rework and safe drag focus, readonly detail/edit status, safe assistant Markdown and plain human text, equal empty/card row heights and inline geometry at 1200/820/760/360, compact default, keyboard/body toggle, explicit detail, retained expansion, wide read detail, real wait, chronological chat bubbles, genuine handoff, explicit rework/drag/focus, conflict and network uncertainty, cancel ack, global board, exact execution Prompt field, model and reasoning, explicit start click/drop/detail, retry/resume, review, scoped sessions, conflict and mobile. {len(writes)} writes, {len(executions)} simulated dispatches (no models).")
+    print(f"PASS: native blocking/approval/continued/running/uncertain and settled handoffs, safe question text and original-session-only navigation, ordinary final text remains review, detail/editor task-only delete confirmation, no session-delete UI or requests, shared/unique chat retained, legacy pending and uncertain card-only cleanup, conflict/network recovery, no implicit delete or replay, simulated document visibility pause/immediate resume, live polling/failure recovery without manual controls, full-height independent lanes, scroll and draft preservation, no priority UI/body/order influence, text-only checklist editor preserves row flags/new false, interactive review checklist immediate persistence, stale/network/sync recovery, busy guard, detail-only execution/retry/recovery with busy, error and unavailable-model guards, passive reopen to todo, feedback-only restart and drag, legacy doing+finished support, title/Prompt-only UI and search, legacy description retained but hidden without fallback, chat-only approval/rework and safe drag focus, readonly detail/edit status, safe assistant Markdown and plain human text, equal empty/card row heights and inline geometry at 1200/820/760/360, compact default, keyboard/body toggle, explicit detail, retained expansion, wide read detail, real wait, chronological chat bubbles, genuine handoff, explicit rework/drag/focus, conflict and network uncertainty, cancel ack, global board, exact execution Prompt field, model and reasoning, explicit start click/drop/detail, retry/resume, review, scoped sessions, conflict and mobile. {len(writes)} writes, {len(executions)} simulated dispatches (no models).")
 
 
 if __name__=="__main__":

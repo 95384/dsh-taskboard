@@ -76,6 +76,126 @@ function expectedVersion(fields) {
   return fields.version;
 }
 
+// Durable evidence supplied only by the trusted native-log reconciler. This
+// metadata never carries an instruction to the model or authorizes a prompt.
+const nativeQuestionStates = new Set(['open', 'continued', 'answered', 'resolved', 'closed']);
+const nativePendingQuestion = q => q.state === 'open' || q.state === 'continued';
+const nativeKindPhases = {
+  live: ['waiting'], continued: ['waiting'], running: ['running'],
+  uncertain: ['uncertain'], settled: ['finished', 'failed', 'canceled'],
+};
+function nativeTurn(value, name = '官方轮次') {
+  if (!Number.isSafeInteger(value) || value < 0) fail(400, `${name}必须是有效的非负整数。`);
+  return value;
+}
+function denseArray(value, limit, name, mapper) {
+  if (!Array.isArray(value) || value.length > limit || Reflect.ownKeys(value).length !== value.length + 1)
+    fail(400, `${name}最多 ${limit} 项，且必须为普通数组。`);
+  const result = [];
+  for (let i = 0; i < value.length; ++i) {
+    const prop = Object.getOwnPropertyDescriptor(value, i);
+    if (!prop || !prop.enumerable || !has(prop, 'value')) fail(400, `${name}不能有空项或访问器。`);
+    result.push(mapper(prop.value));
+  }
+  return result;
+}
+function cleanNativeWait(value, phase) {
+  const fields = objectFields(value, ['kind', 'currentTurn', 'relatedTurns', 'questions']);
+  if (typeof fields.kind !== 'string' || !has(nativeKindPhases, fields.kind) || !nativeKindPhases[fields.kind].includes(phase))
+    fail(400, '原生问答进度与执行状态不一致。');
+  const currentTurn = fields.currentTurn === null ? null : nativeTurn(fields.currentTurn);
+  const relatedTurns = denseArray(fields.relatedTurns, 200, '关联轮次', turn => nativeTurn(turn));
+  if (!relatedTurns.length || relatedTurns.some((turn, i) => i > 0 && turn <= relatedTurns[i - 1]))
+    fail(400, '关联轮次必须唯一且严格按官方顺序排列。');
+  if (currentTurn !== null && currentTurn !== relatedTurns.at(-1))
+    fail(400, '当前轮次必须是最新已核实的关联轮次。');
+  if (['live', 'running'].includes(fields.kind) && currentTurn === null ||
+      ['continued', 'settled'].includes(fields.kind) && currentTurn !== null)
+    fail(400, '原生问答当前轮次与等待类型不一致。');
+  const callIds = new Set(), replyIds = new Set();
+  let questionTextLength = 0;
+  const questions = denseArray(fields.questions, 100, '原生问答记录', raw => {
+    const q = objectFields(raw, ['callId', 'turn', 'state', 'items', 'replyMessageId', 'replyTurn']);
+    const callId = string(q.callId, '原生问答调用编号', 512, { trim: false });
+    if (callId.trim() !== callId || callIds.has(callId)) fail(400, '原生问答调用编号必须唯一且完整。');
+    callIds.add(callId);
+    const turn = nativeTurn(q.turn);
+    if (!relatedTurns.includes(turn) || !nativeQuestionStates.has(q.state)) fail(400, '原生问答所属轮次或状态无效。');
+    const question = { callId, turn, state: q.state };
+    if (has(q, 'items')) {
+      const itemIds = new Set();
+      question.items = denseArray(q.items, 20, '官方问题条目', rawItem => {
+        const item = objectFields(rawItem, ['id', 'question']);
+        const id = string(item.id, '问题编号', 512, { trim: false });
+        if (id.trim() !== id || itemIds.has(id)) fail(400, '同一问答的官方问题编号必须唯一且完整。');
+        itemIds.add(id);
+        const text = string(item.question, '官方问题文字', 2000, { multiline: true, trim: false });
+        questionTextLength += text.length;
+        if (questionTextLength > 100000) fail(400, '官方问题文字总长度超过上限。');
+        return { id, question: text };
+      });
+    }
+    if (q.state === 'answered') {
+      const replyMessageId = string(q.replyMessageId, '官方回复消息编号', 512, { trim: false });
+      const replyTurn = nativeTurn(q.replyTurn, '官方回复轮次');
+      if (replyMessageId.trim() !== replyMessageId || replyIds.has(replyMessageId) ||
+          replyTurn < turn || !relatedTurns.includes(replyTurn)) fail(400, '官方回复身份或轮次不一致。');
+      replyIds.add(replyMessageId);
+      question.replyMessageId = replyMessageId;
+      question.replyTurn = replyTurn;
+    } else if (has(q, 'replyMessageId') || has(q, 'replyTurn')) {
+      fail(400, '仅已核实的延迟答复可以记录官方回复编号和轮次。');
+    }
+    return question;
+  });
+  if (relatedTurns.slice(1).some(turn => !questions.some(q => q.state === 'answered' && q.replyTurn === turn)))
+    fail(400, '每个后续关联轮次都必须有已核实的原生答复消息。');
+  if (fields.kind === 'continued' && !questions.some(q => q.state === 'continued'))
+    fail(400, '没有真实待答的原生问答，不能记为延迟等待。');
+  if (fields.kind === 'settled' && questions.some(nativePendingQuestion))
+    fail(400, '仍有原生问答待处理，不能记为已结束。');
+  return { kind: fields.kind, currentTurn, relatedTurns, questions };
+}
+function cleanNativeHandoffs(value) {
+  const turns = new Set();
+  return denseArray(value, 200, '官方轮次交付记录', raw => {
+    const item = objectFields(raw, ['turn', 'text', 'truncated']);
+    const turn = nativeTurn(item.turn);
+    if (turns.has(turn)) fail(400, '同一提交不能含重复官方轮次交付记录。');
+    turns.add(turn);
+    const text = string(item.text, '官方执行交付文本', 12000, { multiline: true, trim: false });
+    if (has(item, 'truncated') && typeof item.truncated !== 'boolean')
+      fail(400, '交付文本截取标记必须是布尔值。');
+    return { turn, text, truncated: item.truncated === true };
+  });
+}
+function verifyNativeExtension(previous, next) {
+  if (!previous) return;
+  if (previous.relatedTurns.some((turn, i) => next.relatedTurns[i] !== turn))
+    fail(409, '此前核实的原生问答关联轮次不能删除或更改。');
+  const byCall = new Map(next.questions.map(q => [q.callId, q]));
+  for (const old of previous.questions) {
+    const q = byCall.get(old.callId);
+    if (!q || q.turn !== old.turn ||
+        (has(old, 'items') && JSON.stringify(q.items) !== JSON.stringify(old.items)))
+      fail(409, '此前核实的原生问答身份或问题文字不能删除或更改。');
+    const allowed = old.state === 'open' ? ['open', 'continued', 'answered', 'resolved', 'closed'] :
+      old.state === 'continued' ? ['continued', 'answered', 'closed'] : [old.state];
+    if (!allowed.includes(q.state) || (old.state === 'answered' &&
+        (q.replyMessageId !== old.replyMessageId || q.replyTurn !== old.replyTurn)))
+      fail(409, '此前核实的原生问答状态或回复身份不能回退或更改。');
+  }
+}
+function archivedNativeWait(card) {
+  if (!card.execution?.nativeWait) return {};
+  const history = card.nativeWaitHistory ?? [];
+  if (history.length >= 100) fail(409, '此任务已达到原生问答执行历史上限；既有记录未被删除。');
+  return { nativeWaitHistory: [...history, {
+    attemptId: card.execution.id, sessionId: card.execution.sessionId,
+    phase: card.execution.phase, turn: card.execution.turn, nativeWait: card.execution.nativeWait,
+  }] };
+}
+
 function cleanChecklist(items) {
   if (!Array.isArray(items) || items.length > 100) fail(400, '验收清单最多 100 项。');
   const result = [];
@@ -336,6 +456,30 @@ export class BoardStore {
       .map(({ id, workspace, body }) => ({ ...parseCard(body), id, workspaceId: workspace })));
   }
 
+  // Older builds considered every root turn end a review. Observe only
+  // unapproved, execution-backed review candidates without a native snapshot;
+  // never wake the Session, revise approved tasks, or read all handoff text.
+  reviewCandidates(workspaceId) {
+    const scoped = workspaceId !== undefined;
+    const key = scoped ? workspaceKey(workspaceId) : undefined;
+    return this.#tx(false, () => this.#db.prepare(`
+      SELECT id, workspace, json_extract(body, '$.version') AS version,
+        json_extract(body, '$.sessionId') AS sessionId,
+        json_extract(body, '$.execution') AS execution
+      FROM board_cards
+      WHERE ${scoped ? 'workspace = ? AND' : ''} json_extract(body, '$.status') = 'review'
+        AND json_extract(body, '$.execution.phase') = 'finished'
+        AND json_extract(body, '$.execution.nativeWait') IS NULL
+        AND json_type(body, '$.execution.turn') = 'integer'
+        AND json_type(body, '$.execution.submittedAt') = 'text'
+        AND json_type(body, '$.sessionId') = 'text'
+        AND COALESCE(json_extract(body, '$.deletion.phase'), '') NOT IN ('pending', 'uncertain')
+      ORDER BY rowid DESC
+    `).all(...(scoped ? [key] : [])).map(({ id, workspace, version, sessionId, execution }) => ({
+      id, workspaceId: workspace, status: 'review', version, sessionId, execution: JSON.parse(execution),
+    })));
+  }
+
   create(workspace, fields) {
     const key = workspaceKey(workspace);
     const changes = cleanChanges(objectFields(fields, mutable));
@@ -418,10 +562,10 @@ export class BoardStore {
     if (!sessionId) return;
     this.#assertBindableSession(sessionId);
     const busy = this.#db.prepare(`
-      SELECT id FROM board_cards WHERE workspace = ? AND id <> ?
-        AND json_extract(body, '$.sessionId') = ?
+      SELECT id FROM board_cards WHERE id <> ?
+        AND (json_extract(body, '$.sessionId') = ? OR json_extract(body, '$.execution.sessionId') = ?)
         AND json_extract(body, '$.execution.phase') IN ('preparing','submitted','running','waiting','uncertain')
-      LIMIT 1`).get(key, id, sessionId);
+      LIMIT 1`).get(id, sessionId, sessionId);
     if (busy) fail(409, '此会话正在执行另一个看板任务。');
   }
 
@@ -459,7 +603,7 @@ export class BoardStore {
       };
       const text = (input.retry ? '用户明确重试' : '用户明确启动') + '执行：' + execution.id +
         (card.execution ? '；上一次执行：' + card.execution.id + '（' + phaseLabel[card.execution.phase] + '）' : '');
-      return this.#save(key, card, { ...card, status: 'doing', execution }, text);
+      return this.#save(key, card, { ...card, ...archivedNativeWait(card), status: 'doing', execution }, text);
     });
   }
 
@@ -494,7 +638,7 @@ export class BoardStore {
       };
       const text = '人工退回返工：已保存原始反馈并登记执行：' + attemptId +
         (previous ? '；上一次执行：' + previous.id : '');
-      return this.#save(key, card, { ...card, status: 'doing', execution, comments: [...card.comments, comment] }, text, now);
+      return this.#save(key, card, { ...card, ...archivedNativeWait(card), status: 'doing', execution, comments: [...card.comments, comment] }, text, now);
     });
   }
 
@@ -508,6 +652,8 @@ export class BoardStore {
       const card = this.#find(key, id, version);
       if (card.status !== 'doing' || !['preparing', 'uncertain'].includes(card.execution?.phase))
         fail(409, '仅准备中或状态待确认的执行可以恢复。');
+      if (card.execution.nativeWait)
+        fail(409, '此执行已进入原生问答；请在原会话操作或等待官方状态核对，不会重新派发。');
       this.#ensureAvailableSession(key, id, card.sessionId);
       const execution = { ...card.execution, phase: 'preparing', updatedAt: new Date().toISOString() };
       delete execution.error;
@@ -614,6 +760,8 @@ export class BoardStore {
       const card = this.#findExecution(key, id, attemptId);
       const previous = card.execution.phase;
       if (phase === previous) return { ...card, history: this.#history(id) };
+      if (card.execution.nativeWait && card.execution.nativeWait.kind !== 'settled')
+        fail(409, '原生问答执行只能依据核实的关联轮次及问答记录更新状态。');
       if (!observedTransitions[previous]?.includes(phase)) fail(409, '过期或不允许的执行状态变化。');
       if (['running', 'waiting', 'finished'].includes(phase) && (!card.execution.submittedAt || !card.execution.sessionId))
         fail(409, '该执行尚未登记提交，不能报告执行结果。');
@@ -624,6 +772,90 @@ export class BoardStore {
       if (error && ['uncertain', 'failed', 'canceled'].includes(phase)) execution.error = error;
       return this.#save(key, card, { ...card, status: phase === 'finished' ? 'review' : 'doing', execution },
         '执行状态：' + phaseLabel[previous] + ' → ' + phaseLabel[phase]);
+    });
+  }
+
+  // Host-only compare-and-swap of the entire proven native question chain.
+  // The root request UUID, its first turn, exact prompt, session and actual
+  // model stay immutable. Related turns are observation, not dispatch.
+  applyNativeProgress(workspace, id, attemptId, version, fields) {
+    const key = workspaceKey(workspace);
+    id = cardId(id);
+    attemptId = cardId(attemptId);
+    expectedVersion({ version });
+    const input = objectFields(fields, ['phase', 'nativeWait', 'error', 'handoffs']);
+    const phase = input.phase;
+    if (typeof phase !== 'string' || !['running', 'waiting', 'uncertain', 'failed', 'canceled', 'finished'].includes(phase))
+      fail(400, '原生问答执行状态无效。');
+    const nativeWait = cleanNativeWait(input.nativeWait, phase);
+    const handoffs = has(input, 'handoffs') ? cleanNativeHandoffs(input.handoffs) : [];
+    const error = has(input, 'error') && input.error !== undefined ?
+      string(input.error, '执行错误摘要', 1000, { empty: true, multiline: true }) : '';
+    if (error && !['uncertain', 'failed', 'canceled'].includes(phase))
+      fail(400, '正常执行或等待不能记录执行错误。');
+    return this.#tx(true, () => {
+      const card = this.#find(key, id, version);
+      const execution = card.execution;
+      if (!execution || execution.id !== attemptId)
+        fail(409, '该执行已被替换或不存在。');
+      if (card.status === 'done' || !execution.submittedAt || !card.sessionId ||
+          execution.sessionId !== card.sessionId || !execution.actualModelSelection ||
+          !Number.isSafeInteger(execution.turn) || nativeWait.relatedTurns[0] !== execution.turn)
+        fail(409, '无法核实原生问答的原始执行身份，或任务已人工验收。');
+      const previous = execution.phase;
+      const legacyReview = previous === 'finished' && card.status === 'review' && !execution.nativeWait;
+      if (legacyReview) {
+        // Old versions could put a still-continued question in review after
+        // the root ended. Reopen only this unapproved card and only for actual
+        // unresolved question evidence or an active related later turn.
+        const unresolved = nativeWait.questions.some(nativePendingQuestion);
+        const laterActive = nativeWait.currentTurn !== null && nativeWait.currentTurn > execution.turn;
+        // A verified late native reply may itself end ambiguously, fail,
+        // or be canceled. Its exact reply identity, not Session proximity,
+        // proves the old review is unsafe even if no turn is currently live.
+        const verifiedLaterOutcome = ['uncertain', 'failed', 'canceled'].includes(phase) &&
+          nativeWait.relatedTurns.length > 1;
+        if (phase !== 'finished' && !verifiedLaterOutcome &&
+            !(activePhases.has(phase) && (unresolved || laterActive)))
+          fail(409, '旧待验收任务没有已核实的原生等待或继续执行证据，不能回退状态。');
+      } else if (phase !== previous && !observedTransitions[previous]?.includes(phase)) {
+        fail(409, '过期或不允许的原生问答执行状态变化。');
+      }
+      verifyNativeExtension(execution.nativeWait, nativeWait);
+      if (activePhases.has(phase)) this.#ensureAvailableSession(key, id, card.sessionId);
+      const now = new Date().toISOString();
+      const nextHandoffs = [...card.handoffs];
+      let additions = 0;
+      for (const handoff of handoffs) {
+        if (!nativeWait.relatedTurns.includes(handoff.turn) || handoff.turn === nativeWait.currentTurn)
+          fail(409, '交付文本不是已结束的关联官方轮次。');
+        const existing = nextHandoffs.find(item => item.attemptId === attemptId && item.turn === handoff.turn);
+        if (existing) {
+          if (existing.sessionId !== card.sessionId || existing.text !== handoff.text ||
+              (existing.truncated === true) !== handoff.truncated)
+            fail(409, '该官方轮次的交付文本已保存，不允许覆盖。');
+          continue;
+        }
+        if (nextHandoffs.length >= 2000) fail(409, '此任务已达到 2000 条官方交付记录上限；既有记录未被删除。');
+        nextHandoffs.push({ attemptId, sessionId: card.sessionId, turn: handoff.turn, at: now,
+          text: handoff.text, ...(handoff.truncated ? { truncated: true } : {}) });
+        additions++;
+      }
+      const status = phase === 'finished' ? 'review' : 'doing';
+      const changed = phase !== previous || status !== card.status ||
+        JSON.stringify(execution.nativeWait) !== JSON.stringify(nativeWait) ||
+        (execution.error ?? '') !== error || additions !== 0;
+      if (!changed) return { ...card, history: this.#history(id) };
+      if (!legacyReview && !activePhases.has(previous))
+        fail(409, '该原生问答执行已结束，不允许修改已核实的结果。');
+      const nextExecution = { ...execution, phase, nativeWait, updatedAt: now };
+      delete nextExecution.error;
+      if (error) nextExecution.error = error;
+      const event = (legacyReview && phase !== 'finished' ? '已核实旧待验收任务的原生问答仍需处理；' : '') +
+        '原生问答进度：' + phaseLabel[phase] + '；已核实关联轮次 ' + nativeWait.relatedTurns.length +
+        '；待处理问题 ' + nativeWait.questions.filter(nativePendingQuestion).length +
+        (additions ? '；已保存官方轮次交付文本 ' + additions + ' 条' : '');
+      return this.#save(key, card, { ...card, status, execution: nextExecution, handoffs: nextHandoffs }, event, now);
     });
   }
 
@@ -641,7 +873,7 @@ export class BoardStore {
       const { phase, sessionId, turn } = card.execution;
       if (phase !== 'finished' || !sessionId || !Number.isSafeInteger(turn) || turn < 0)
         fail(409, '仅可保存已核实并正常结束的官方执行轮次交付文本。');
-      const previous = card.handoffs.find(item => item.attemptId === attemptId);
+      const previous = card.handoffs.find(item => item.attemptId === attemptId && item.turn === turn);
       if (previous) {
         if (previous.sessionId !== sessionId || previous.turn !== turn || previous.text !== text ||
             (previous.truncated === true) !== truncated)

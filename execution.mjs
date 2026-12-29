@@ -1,4 +1,5 @@
 import { buildExecutionPrompt } from './store.mjs';
+import { nativeQuestionProof } from './native-wait.mjs';
 // Task execution against the real, pinned DSH Session Controller. No provider
 // credentials, alternate dispatch engine, or DOM simulation are used.
 const PENDING = new Set(['preparing','submitted','running','waiting','uncertain']);
@@ -27,7 +28,15 @@ function routeSelection(value){
 function queueOf(agent){return [...(agent?.inbox?.nextTurn??[]),...(agent?.inbox?.nextStep??[])];}
 export function sessionInWorkspace(ctx,workspaceId,sessionId){
   const w=ctx.workspaceRegistry.get(workspaceId);
-  return Boolean(w&&!ctx.workspaceRegistry.archivedSessionIds.includes(sessionId)&&w.getSessionHeaders().some(h=>h.id===sessionId&&h.origin!=='subagent'));
+  if(!w||ctx.workspaceRegistry.archivedSessionIds.includes(sessionId)||
+    !w.getSessionHeaders().some(h=>h.id===sessionId&&h.origin!=='subagent'))return false;
+  // A session must have one actual workspace account. Old synthetic test
+  // adapters can expose just get(), but the real registry exposes list().
+  if(typeof ctx.workspaceRegistry.list==='function'){
+    const accounts=ctx.workspaceRegistry.list().filter(x=>x.sessionIds?.includes(sessionId)||x.getSessionHeaders().some(h=>h.id===sessionId));
+    if(accounts.length!==1||accounts[0].id!==workspaceId)return false;
+  }
+  return true;
 }
 // Historical v1.0.17 unresolved deletion records remain read-only;
 // this release never resumes a native session deletion. Old clients with
@@ -150,9 +159,26 @@ function actualHandoff(events,execution,proof){
   if(!excerpt.isWellFormed())excerpt=excerpt.slice(0,-1); // preserve Unicode boundary
   return excerpt.trim()?{text:excerpt,truncated}:null;
 }
-function proofOf(events,execution){
+function proofOf(events,execution,observation={}){
   const proof=executionProof(events,execution);
-  return {...proof,handoff:actualHandoff(events,execution,proof)};
+  const anchored=proof.turn===null?execution:{...execution,turn:proof.turn};
+  const native=proof.accepted&&proof.turn!==null?nativeQuestionProof(events,anchored,observation):null;
+  // Ordinary, non-native final text has no waiting semantics. But successful
+  // review still requires an exclusive exact turn; a mixed user/queued turn
+  // must never supply another person's task result.
+  if(!native&&proof.terminal==='finished'&&
+     !exclusiveTaskTurn(events,anchored).finished){
+    proof.terminal='uncertain';proof.error='无法确认该执行轮次只属于此任务，请打开关联会话核对。';
+  }
+  return {...proof,native,handoff:actualHandoff(events,execution,proof)};
+}
+function reviewCandidate(c){return c?.status==='review'&&c.execution?.phase==='finished'&&!c.execution.nativeWait;}
+function nativePending(c){return c?.execution?.nativeWait&&c.execution.nativeWait.kind!=='settled';}
+function snapshotQuestionView(snapshot,lastSeq){
+  if(!snapshot||snapshot.kind==='migration-required'||snapshot.error||snapshot.meta?.userQuestions?.error||
+    (Number.isSafeInteger(lastSeq)&&Number(snapshot.asOfSeq)<lastSeq))return undefined;
+  const value=snapshot.values?.userQuestions;
+  return value&&Array.isArray(value.active)&&Array.isArray(value.settled)?value:undefined;
 }
 function assertReworkRequest(input){
   if(!input||typeof input!=='object'||Array.isArray(input)||
@@ -172,12 +198,16 @@ export class BoardExecution {
   constructor(ctx,store){
     this.ctx=ctx;this.store=store;
     this.running=new Map();this.pauses=new Map();this.lifetime=new AbortController();
-    this.lastSync=new Map();this.inflightSync=new Map();this.cancelRequested=new Set();
+    this.lastSync=new Map();this.inflightSync=new Map();this.cancelRequested=new Set();this.reviewChecked=new Map();
   }
   close(){this.lifetime.abort();}
   key(w,id){return JSON.stringify([w,id]);}
   card(w,id){const c=this.store.list(w).find(c=>c.id===id);if(!c)throw fail(404,'任务不存在。');return c;}
-  attemptCards(sessionId){return this.store.pendingExecutions().filter(c=>c.sessionId===sessionId);}
+  attemptCards(sessionId){
+    const active=this.store.pendingExecutions().filter(c=>c.sessionId===sessionId);
+    const reviews=this.store.reviewCandidates().filter(c=>c.sessionId===sessionId);
+    return [...active,...reviews.filter(c=>!active.some(a=>a.id===c.id))];
+  }
   phase(c,phase,error){
     if(!c.execution||!PENDING.has(c.execution.phase))return c;
     try{return this.store.setExecutionPhase(c.workspaceId,c.id,c.execution.id,phase,error);}
@@ -189,10 +219,30 @@ export class BoardExecution {
       this.store.recordExecutionTurn(c.workspaceId,c.id,c.execution.id,proof.turn);
       c={...this.card(c.workspaceId,c.id),workspaceId:c.workspaceId};
     }
+    if(proof.native&&Number.isSafeInteger(c.execution.turn)){
+      const n=proof.native;
+      // Already-finished older ordinary/answered single-turn review cards
+      // remain unchanged. Only actual outstanding native questions or a
+      // provably related follow-up turn warrant recovering old false review.
+      if(reviewCandidate(c)&&n.phase==='finished'&&n.nativeWait.relatedTurns.length===1)return c;
+      if(!PENDING.has(c.execution.phase)&&!reviewCandidate(c))return c;
+      const next={phase:n.phase,nativeWait:n.nativeWait,...(n.error?{error:n.error}:{}),
+                  ...(n.handoffs?.length?{handoffs:n.handoffs}:{})};
+      try{
+        const updated=this.store.applyNativeProgress(c.workspaceId,c.id,c.execution.id,c.version,next);
+        if(n.nativeWait.currentTurn===null||!PENDING.has(n.phase))this.pauses.delete(c.execution.id);
+        if(!PENDING.has(n.phase))this.cancelRequested.delete(c.execution.id);
+        return updated;
+      }catch(e){if(e?.status===409)return this.card(c.workspaceId,c.id);throw e;}
+    }
+    // Once claimed native-question continuation exists, the legacy first
+    // turn's success must never skip its unanswered/related later work.
+    if(c.execution.nativeWait)return c;
     if(proof.terminal){
       if(proof.terminal==='finished'&&c.execution.turn==null)return c;
+      if(reviewCandidate(c))return c;
       const updated=this.phase(c,proof.terminal,proof.error);
-      this.cancelRequested.delete(c.execution.id);
+      this.pauses.delete(c.execution.id);this.cancelRequested.delete(c.execution.id);
       if(proof.terminal==='finished'&&proof.handoff&&updated.execution?.id===c.execution.id&&updated.execution.phase==='finished'){
         try{return this.store.recordExecutionSummary(c.workspaceId,c.id,c.execution.id,proof.handoff.text,proof.handoff.truncated);}
         catch{/* stale attempts/invalid text never affect proven execution state */}
@@ -202,20 +252,29 @@ export class BoardExecution {
     if(proof.active&&c.execution.phase!=='running'&&c.execution.phase!=='waiting')return this.phase(c,'running');
     return c;
   }
-  liveEvents(session){
-    return session.snapshotEvents().filter(e=>Number(e.seq)>=Number(session.inheritedEventCount??0));
-  }
-  liveProof(c,session){
-    return proofOf(this.liveEvents(session),c.execution);
+  liveEvents(session){return session.snapshotEvents().filter(e=>Number(e.seq)>=Number(session.inheritedEventCount??0));}
+  liveProof(c,session,{pending=false}={}){
+    const events=this.liveEvents(session),last=Number(events.at(-1)?.seq),agent=this.ctx.agents.get(session.id);
+    let projection;
+    try{projection=snapshotQuestionView(this.ctx.sessionProjections?.getProjections(session,['userQuestions']),last);}catch{}
+    const running=Boolean(agent&&agent.status==='running'&&(!agent.session||agent.session===session));
+    const paused=Boolean(running&&this.pauses.get(c.execution.id)?.size);
+    return proofOf(events,c.execution,{projection,liveRunning:running,livePending:running&&(pending||paused)});
   }
   onSessionEvent(session,event){
-    if(!['user/message','request/header','agent/inbox/spliced','turn/end'].includes(event?.type))return;
+    if(!['turn/start','user/message','request/header','agent/inbox/spliced','tool/call','tool/result','tool/ptc-dispatch','turn/end'].includes(event?.type))return;
+    // Only these coarse lifecycle edges, not token deltas. Native late
+    // answers are not the original rpcId; the pure proof checks their callId,
+    // message identity and exclusive claimed turn, never session proximity.
     for(const c of this.attemptCards(session.id)){
       if(!c.execution.submittedAt)continue;
-      // Avoid scanning historical logs for unrelated per-token or tool events.
-      if(event.type==='user/message'&&msgRequest(event.data)!==c.execution.id)continue;
-      if(event.type==='agent/inbox/spliced'&&!event.data?.inserted?.some(m=>msgRequest(m)===c.execution.id)&&event.data?.outcome!=='canceled')continue;
-      if(event.type==='turn/end'&&c.execution.turn!=null&&event.data.turn!==c.execution.turn)continue;
+      if(!sessionInWorkspace(this.ctx,c.workspaceId,session.id))continue;
+      const before=c.execution.nativeWait;
+      // Normal cards with no native continuation can cheaply skip unrelated
+      // ordinary user-message traffic; tool/result/turn/end still observe any
+      // newly durable question or late answer.
+      if(!before&&!reviewCandidate(c)&&event.type==='user/message'&&
+         msgRequest(event.data)!==c.execution.id&&event.data?.source?.kind!=='user-question-reply')continue;
       try{this.applyProof(c,this.liveProof(c,session));}catch{/* stale events never override a later user action */}
     }
   }
@@ -226,43 +285,79 @@ export class BoardExecution {
   }
   onDiscard({agent,message}){
     for(const c of this.attemptCards(agent.id))if(c.execution.id===msgRequest(message)&&c.execution.submittedAt){
-      this.phase(c,'canceled','DSH 已取消任务队列中的输入。');
+      if(!c.execution.nativeWait)this.phase(c,'canceled','DSH 已取消任务队列中的输入。');
     }
+    // A native reply removed from its queue is not an answer. The durable
+    // inbox splice and question projection restore the unanswered state.
   }
   onPause({agent,id}){
+    const session=this.ctx.sessions.get(agent.id);
+    if(!session||this.ctx.agents.get(agent.id)!==agent||(agent.session&&agent.session!==session)||agent.status!=='running')return;
     for(const c of this.attemptCards(agent.id)){
-      if(!['running','waiting'].includes(c.execution.phase)||c.execution.turn==null)continue;
+      if(!c.execution.submittedAt||!Number.isSafeInteger(c.execution.turn)||
+         !sessionInWorkspace(this.ctx,c.workspaceId,agent.id))continue;
+      // Official pause IDs are paired, may overlap, and have no turn field.
+      // Attribute only if the durable replay proves this task's current
+      // exclusive turn (including a related native late-reply turn).
+      const proof=this.liveProof(c,session,{pending:true});
+      if(proof.native?.nativeWait.kind!=='live'||proof.native.nativeWait.currentTurn==null)continue;
       let waits=this.pauses.get(c.execution.id);if(!waits){waits=new Set();this.pauses.set(c.execution.id,waits);}
       waits.add(id);
-      this.phase(c,'waiting');
+      try{this.applyProof(c,proof);}catch{}
     }
   }
   onResume({agent,id}){
+    const session=this.ctx.sessions.get(agent.id);
+    if(!session||this.ctx.agents.get(agent.id)!==agent||(agent.session&&agent.session!==session))return;
     for(const c of this.attemptCards(agent.id)){
-      const waits=this.pauses.get(c.execution.id);if(!waits)continue;
-      waits.delete(id);if(waits.size===0){this.pauses.delete(c.execution.id);if(c.execution.phase==='waiting')this.phase(c,'running');}
+      const waits=this.pauses.get(c.execution.id);if(!waits?.has(id))continue;
+      waits.delete(id);if(!waits.size)this.pauses.delete(c.execution.id);
+      try{this.applyProof(c,this.liveProof(c,session));}catch{}
     }
   }
   async proofFor(c){
-    if(!c.sessionId)return {accepted:false,queued:false,active:false,turn:null,terminal:null};
+    if(!c.sessionId)return {accepted:false,queued:false,active:false,turn:null,terminal:null,native:null};
     const live=this.ctx.sessions.get(c.sessionId);
-    if(live)return this.liveProof(c,live);
-    // Cold log query is read-only; unlike resolveAgent, it does not wake a model.
+    if(live){
+      let pending=false;
+      try{
+        // Official state is passive. It recovers a missed live pause event
+        // (question/approval), never opens a cold Agent or sends input.
+        const actual=await this.ctx.sessionController.state?.({sessionId:c.sessionId},this.lifetime.signal);
+        pending=actual?.running===true&&actual.pendingInput?.some(kind=>kind==='question'||kind==='approval');
+      }catch{}
+      const fresh=this.ctx.sessions.get(c.sessionId);
+      if(fresh)return this.liveProof(c,fresh,{pending});
+    }
+    // Cold event/projection reads never resolve or resume an Agent.
     const cold=await this.ctx.sessionQuery.readSession(c.sessionId);
-    return proofOf(cold.events.filter(e=>Number(e.seq)>=Number(cold.inheritedEventCount??0)),c.execution);
+    const events=cold.events.filter(e=>Number(e.seq)>=Number(cold.inheritedEventCount??0));
+    let projection;
+    try{
+      const p=await this.ctx.sessionController.projections?.({sessionId:c.sessionId},this.lifetime.signal);
+      projection=snapshotQuestionView(p,Number(events.at(-1)?.seq));
+    }catch{}
+    const fresh=this.ctx.sessions.get(c.sessionId);
+    if(fresh)return this.liveProof(c,fresh);
+    return proofOf(events,c.execution,{projection,liveRunning:false,livePending:false});
   }
-  async syncCard(c){
-    const key=this.key(c.workspaceId,c.id);
-    if(!c.execution||!PENDING.has(c.execution.phase)||this.running.has(key))return;
-    if(Date.now()-(this.lastSync.get(key)??0)<1800)return;
+  async syncCard(c,{force=false}={}){
+    const key=this.key(c.workspaceId,c.id),review=reviewCandidate(c);
+    if(!c.execution||!PENDING.has(c.execution.phase)&&!review||this.running.has(key))return;
+    if(review&&!force&&this.reviewChecked.get(key)===c.version)return;
+    if(!force&&Date.now()-(this.lastSync.get(key)??0)<1800)return;
     const prior=this.inflightSync.get(key);if(prior)return prior;
     const run=(async()=>{
       try{
-        // Pure passive observation. Never invoke create, resumeQueue or prompt.
+        if(!c.sessionId||!sessionInWorkspace(this.ctx,c.workspaceId,c.sessionId))return;
         const proof=await this.proofFor(c);
         const fresh={...this.card(c.workspaceId,c.id),workspaceId:c.workspaceId};
-        if(this.running.has(key)||fresh.execution?.id!==c.execution.id||!PENDING.has(fresh.execution.phase))return;
+        if(this.running.has(key)||fresh.execution?.id!==c.execution.id||
+           !PENDING.has(fresh.execution.phase)&&!reviewCandidate(fresh))return;
+        // CAS is performed by the store; no passive path submits prompts.
         const updated=this.applyProof(fresh,proof);
+        if(review&&reviewCandidate(updated))this.reviewChecked.set(key,updated.version);
+        if(proof.native||updated.execution.nativeWait)return;
         const agent=updated.sessionId?this.ctx.agents.get(updated.sessionId):undefined;
         if(PENDING.has(updated.execution.phase)&&!proof.terminal&&
           (!agent||agent.status==='idle')&&updated.execution.phase!=='uncertain'){
@@ -272,28 +367,50 @@ export class BoardExecution {
       }catch{/* unavailable logs are not evidence of completion or safe resubmission */}
       finally{this.lastSync.set(key,Date.now());this.inflightSync.delete(key);}
     })();
-    this.inflightSync.set(key,run);
-    return run;
+    this.inflightSync.set(key,run);return run;
   }
   async synchronize(workspaceId){
-    const rows=this.store.pendingExecutions(workspaceId||undefined);
-    // Keep the aggregate read bounded and avoid unbounded concurrent cold log reads.
+    const wid=workspaceId||undefined;
+    const rows=[...this.store.pendingExecutions(wid),...this.store.reviewCandidates(wid)];
+    // Review rows are checked once per host/version, plus real session
+    // events and explicit detail/approval. Never bulk-rewrite completed tasks.
     for(let i=0;i<rows.length;i+=4)await Promise.all(rows.slice(i,i+4).map(c=>this.syncCard(c)));
+  }
+  async refreshReview(workspaceId,id){
+    const card={...this.card(workspaceId,id),workspaceId};
+    if(!reviewCandidate(card)||!card.sessionId||!sessionInWorkspace(this.ctx,workspaceId,card.sessionId))
+      return this.card(workspaceId,id);
+    // A pending native question in an older falsely-reviewed card must
+    // block an explicit accept/delete/rework even if another active task
+    // prevents the observer from reserving the shared Session.
+    let proof;
+    try{proof=await this.proofFor(card);}catch{return this.card(workspaceId,id);}
+    if(proof.native){
+      this.applyProof(card,proof);
+      const current=this.card(workspaceId,id);
+      if(proof.native.phase!=='finished'&&current.status==='review')
+        throw fail(409,'关联会话的原生问题或续答尚未核实结束，请先打开原会话处理。');
+      return current;
+    }
+    return this.card(workspaceId,id);
   }
   async detail(workspaceId,id){
     const fresh=()=>({...this.card(workspaceId,id),workspaceId});
-    const before=fresh(),exec=before.execution;
+    let before=fresh();
+    if(reviewCandidate(before)||nativePending(before)){
+      await this.syncCard(before,{force:true});before=fresh();
+    }
+    const exec=before.execution;
     // Legacy finished cards may not have saved a handoff. Read only this
     // explicitly opened, still-authorized session; never activate it.
     if(exec?.phase==='finished'&&exec.turn!=null&&before.sessionId&&
        !before.handoffs?.some(item=>item.attemptId===exec.id)&&
        sessionInWorkspace(this.ctx,workspaceId,before.sessionId)){
       try{
-        const proof=await this.proofFor(before);
-        const now=fresh();
+        const proof=await this.proofFor(before),now=fresh();
         if(now.execution?.id===exec.id&&now.execution.phase==='finished'&&
            proof.terminal==='finished'&&proof.turn===exec.turn&&proof.handoff&&
-           sessionInWorkspace(this.ctx,workspaceId,now.sessionId)){
+           !nativePending(now)&&sessionInWorkspace(this.ctx,workspaceId,now.sessionId)){
           this.store.recordExecutionSummary(workspaceId,id,exec.id,proof.handoff.text,proof.handoff.truncated);
         }
       }catch{/* no safe source or stale attempt: leave the official session as the source */}
@@ -304,11 +421,14 @@ export class BoardExecution {
     assertDeleteRequest(input);
     const key=this.key(workspaceId,id);
     if(this.running.has(key))throw fail(409,'此任务正在执行或核验，请稍候。');
-    // This is a synchronous SQLite CAS transaction. No DSH session services,
-    // archives, persistence/network I/O or model calls are used. The legacy
+    // Older incorrectly-reviewed cards are passively checked for real native
+    // unanswered questions before an explicit removal. Normal task-only
+    // removal never calls any DSH session mutation or provider. The legacy
     // false option remains accepted for cached earlier clients; true is
     // refused above. A historical unresolved deletion may only be closed by
     // this new explicit card-only operation, recording its abandonment.
+    const original=this.card(workspaceId,id);
+    if(reviewCandidate(original))await this.refreshReview(workspaceId,id);
     this.store.remove(workspaceId,id,{version:input.version});
     return {deleted:true,sessionDeleted:false};
   }
@@ -330,7 +450,10 @@ export class BoardExecution {
       // request. Before native cancellation, all checks are synchronous, and
       // no other turn can begin in the interval between check and call.
       if(!agent||!session)throw fail(409,'关联会话未处于实时状态，请打开 DSH 会话核对。');
-      const events=this.liveEvents(session),proof=proofOf(events,exec);
+      if(nativePending(c)&&(!['live','running'].includes(exec.nativeWait.kind)||
+         exec.nativeWait.currentTurn!==exec.turn))
+        throw fail(409,'原始轮次已结束或由原生答复继续，请打开原关联会话处理当前问答及取消操作。');
+      const events=this.liveEvents(session),proof=this.liveProof(c,session);
       if(proof.terminal){
         this.applyProof(c,proof);
         throw fail(409,'该次执行已结束，未取消其他会话工作。');
@@ -396,6 +519,14 @@ export class BoardExecution {
       const before=fresh();
       if(deleting(before))throw fail(409,'任务正在等待删除核验，不能开始其他执行。');
       if(before.version!==input.version)throw fail(409,'任务已更新，请刷新后再试。');
+      if(nativePending(before))
+        throw fail(409,'任务仍有原生问题或续答待处理，请打开原关联会话，不会重新派发。');
+      if(reviewCandidate(before)&&rework&&before.sessionId&&sessionInWorkspace(this.ctx,workspaceId,before.sessionId)){
+        // A stale review from an older plugin may still have a real pending
+        // native question. Inspect before accepting a new explicit rework.
+        await this.refreshReview(workspaceId,id);
+        if(fresh().version!==before.version)throw fail(409,'任务状态已更新，请在原会话核对原生问题后再操作。');
+      }
       if(rework){
         // Review feedback is an explicit user-authorized new request in the
         // *same* previous session. Never create another session or mutate the
@@ -411,7 +542,7 @@ export class BoardExecution {
         catch{throw fail(409,'无法读取关联会话日志，请先打开原会话核对，未重新发送。');}
         if(proof.accepted){
           card=this.applyProof(before,proof);
-          if(proof.terminal||proof.active)return card;
+          if(proof.native||proof.terminal||proof.active)return card;
           // Accepted input already lives in the official queue: only an explicit
           // recovery of that exact sole pending message may wake it, never append.
           if(proof.queued&&card.sessionId&&sessionInWorkspace(this.ctx,workspaceId,card.sessionId)){

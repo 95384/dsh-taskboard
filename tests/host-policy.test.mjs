@@ -24,23 +24,18 @@ function setup(t){
  t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});
  return store;
 }
-test('actual plugin event mapping: ambiguity, noncompleted turns, repeat event; no auto acceptance',t=>{
-  const store=setup(t),w='wa', sid='sa';
+test('legacy linked card without exact request is never auto-promoted by ordinary or native turn/end',t=>{
+  const store=setup(t),w='wa',sid='sa';
   const a=store.create(w,{title:'Review',sessionId:sid});
-  store.update(w,a.id,{version:a.version,status:'doing'});
-  for(const kind of ['error','blocked','aborted','forked'])assert.equal(linkedEvent(store,w,sid,{type:'turn/end',data:{reason:{kind}}}),false);
-  const complete={type:'turn/end',data:{reason:{kind:'completed'}}};
-  assert.equal(linkedEvent(store,'other',sid,complete),false);
-  assert.equal(linkedEvent(store,w,sid,complete),true);
-  let saved=store.list(w)[0];
-  assert.equal(saved.status,'review');
-  assert.equal(linkedEvent(store,w,sid,complete),false);
-  assert.throws(()=>store.update(w,a.id,{version:saved.version,status:'doing'}),{status:409});
-  const b=store.create(w,{title:'Different',sessionId:sid});
-  const c=store.create(w,{title:'Another',sessionId:sid});
-  store.update(w,b.id,{version:b.version,status:'doing'});
-  store.update(w,c.id,{version:c.version,status:'doing'});
-  assert.equal(linkedEvent(store,w,sid,complete),false);
+  const doing=store.update(w,a.id,{version:a.version,status:'doing'});
+  for(const kind of ['error','blocked','aborted','forked','completed']){
+    assert.equal(linkedEvent(store,w,sid,{type:'turn/end',data:{reason:{kind}}}),false);
+    assert.equal(store.list(w)[0].status,'doing');
+  }
+  // Existing clear owner transition remains available for a manual legacy task.
+  const review=store.update(w,a.id,{version:doing.version,status:'review'});
+  assert.equal(review.status,'review');
+  assert.equal(linkedEvent(store,w,sid,{type:'turn/end',data:{reason:{kind:'completed'}}}),false);
 });
 test('host route policy: owner, local binding, exact origin, workspace membership, CAS',async t=>{
   const store=setup(t);

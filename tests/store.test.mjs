@@ -1887,3 +1887,372 @@ test('concurrent independent task-only deletion attempts on the same old reserva
   } finally {raw.close();}
   blocked(409,()=>db.create('other',{title:'No unsafe rebind after concurrent abandonment',sessionId:'race-s'}));
 });
+
+// All native progress inputs represent observations from the pinned DSH
+// runtime; these store tests perform no actual prompt or model request.
+const waitShape=(kind,currentTurn,relatedTurns,questions=[])=>({kind,currentTurn,relatedTurns,questions});
+const nativeProgress=(db,c,phaseName,nativeWait,extra={},workspace='w')=>
+  db.applyNativeProgress(workspace,c.id,c.execution.id,c.version,{phase:phaseName,nativeWait,...extra});
+const nativeQuestion=(callId,turn,state,extra={})=>({callId,turn,state,...extra});
+const questionItems=[{id:'native-q',question:'  Actual official question\nwith formatting  '}];
+const question=(state,extra={})=>nativeQuestion('call-id-1',100,state,{items:questionItems,...extra});
+const rootHandoff={turn:100,text:'Actual first response: waiting for native answer.\n'};
+function nativeTask(db,turn=100,workspace='w',sessionId='native-session'){
+  let c=db.create(workspace,{title:'Official native task',description:'Never sent',executionPrompt:'  Exact owner prompt  ',
+    sessionId,modelSelection:model,checklist:[{text:'Review final output',done:false}]});
+  c=db.beginExecution(workspace,c.id,{version:c.version});
+  c=db.recordExecutionModel(workspace,c.id,c.execution.id,model);
+  c=db.claimSubmission(workspace,c.id,c.execution.id);
+  return db.recordExecutionTurn(workspace,c.id,c.execution.id,turn);
+}
+
+test('native blocking question stays doing/waiting, then same official round settles without a new request',t=>{
+  const {db,open}=setup(t);
+  const original=nativeTask(db);
+  const id=original.execution.id;
+  const root=original.execution.turn;
+  const prompt=original.execution.prompt;
+  const live=waitShape('live',root,[root],[question('open')]);
+  const waiting=nativeProgress(db,original,'waiting',live);
+  assert.equal(waiting.version,original.version+1);
+  assert.equal(waiting.status,'doing');
+  assert.equal(waiting.execution.phase,'waiting');
+  assert.deepEqual(waiting.execution.nativeWait,live);
+  assert.deepEqual(waiting.handoffs,[]);
+  assert.deepEqual(nativeProgress(db,waiting,'waiting',live),waiting); // no duplicate write
+  assert.equal(waiting.comments.length,0);
+  blocked(409,()=>db.setExecutionPhase('w',waiting.id,id,'finished'));
+  blocked(409,()=>db.setExecutionPhase('w',waiting.id,id,'running'));
+  blocked(409,()=>db.remove('w',waiting.id,{version:waiting.version}));
+  blocked(409,()=>db.beginRework('w',waiting.id,{version:waiting.version,feedback:'Not a new task'}));
+  blocked(409,()=>db.beginExecution('w',waiting.id,{version:waiting.version}));
+  blocked(409,()=>db.update('w',waiting.id,{version:waiting.version,status:'review'}));
+  blocked(409,()=>db.update('w',waiting.id,{version:waiting.version,title:'Changed while waiting'}));
+  blocked(409,()=>db.update('w',waiting.id,{version:waiting.version,sessionId:'other-session'}));
+  blocked(409,()=>db.applyNativeProgress('w',waiting.id,id,original.version,{phase:'waiting',nativeWait:live}));
+  const concurrent=open();
+  const snapshot=concurrent.list('w')[0];
+  assert.deepEqual(snapshot,waiting);
+  const running=nativeProgress(concurrent,snapshot,'running',
+    waitShape('running',root,[root],[question('resolved')]));
+  blocked(409,()=>db.applyNativeProgress('w',waiting.id,id,waiting.version,{phase:'waiting',nativeWait:live}));
+  const final=waitShape('settled',null,[root],[question('resolved')]);
+  const reviewed=nativeProgress(db,running,'finished',final,{handoffs:[{turn:root,text:'Actual answer and delivery.'}]});
+  assert.equal(reviewed.execution.id,id);
+  assert.equal(reviewed.execution.turn,root);
+  assert.equal(reviewed.execution.prompt,prompt);
+  assert.deepEqual(reviewed.execution.actualModelSelection,original.execution.actualModelSelection);
+  assert.deepEqual(reviewed.checklist,original.checklist);
+  assert.deepEqual(reviewed.comments,original.comments);
+  assert.equal(reviewed.status,'review');
+  assert.deepEqual(reviewed.handoffs,[{attemptId:id,sessionId:'native-session',turn:root,at:reviewed.updatedAt,text:'Actual answer and delivery.'}]);
+  assert.deepEqual(nativeProgress(db,reviewed,'finished',final,{handoffs:[{turn:root,text:'Actual answer and delivery.'}]}),reviewed);
+  blocked(409,()=>db.update('w',reviewed.id,{version:reviewed.version,status:'done'}));
+  const checked=db.update('w',reviewed.id,{version:reviewed.version,checklist:[{text:'Review final output',done:true}]});
+  const approved=move(db,checked,'done');
+  blocked(409,()=>nativeProgress(db,approved,'finished',final)); // never revise human-approved tasks
+  assert.deepEqual(db.list('w'),[approved]);
+});
+
+test('timed native question root completes but task remains pending through multiple exact reply rounds, persisted across restart',t=>{
+  const {db,dir,open}=setup(t);
+  const original=nativeTask(db);
+  const id=original.execution.id;
+  const initialHistory=original.history;
+  const continuedSnapshot=waitShape('continued',null,[100],[question('continued')]);
+  let c=nativeProgress(db,original,'waiting',continuedSnapshot,{handoffs:[rootHandoff]});
+  assert.equal(c.status,'doing');
+  assert.equal(c.execution.phase,'waiting');
+  assert.equal(c.execution.turn,100);
+  assert.deepEqual(c.execution.nativeWait,continuedSnapshot);
+  assert.deepEqual(c.history.slice(0,-1),initialHistory);
+  assert.equal(c.handoffs.length,1);
+  assert.equal(c.handoffs[0].turn,100);
+  assert.equal(c.handoffs[0].text,rootHandoff.text);
+  assert.equal(db.pendingExecutions().find(row=>row.id===c.id).execution.nativeWait.kind,'continued');
+  assert.deepEqual(db.reviewCandidates(),[]);
+  blocked(409,()=>db.recordExecutionSummary('w',c.id,id,'Cannot force terminal summary'));
+  blocked(409,()=>db.applyNativeProgress('w',c.id,id,c.version,{phase:'running',
+    nativeWait:waitShape('running',100,[100],[question('open')])})); // state cannot regress
+  blocked(409,()=>db.remove('w',c.id,{version:c.version}));
+  blocked(409,()=>db.beginExecution('w',c.id,{version:c.version}));
+  blocked(409,()=>db.beginExecution('w',c.id,{version:c.version,retry:true}));
+  blocked(409,()=>db.beginRework('w',c.id,{version:c.version,feedback:'Wrong new request'}));
+  const other=db.create('other-workspace',{title:'Same official session',sessionId:'native-session'});
+  blocked(409,()=>db.beginExecution('other-workspace',other.id,{version:other.version})); // global active reservation
+  const stored=c;
+  const raw=new DatabaseSync(join(dir,'board.sqlite'));
+  try {
+    const originalBody=raw.prepare('SELECT body FROM board_cards WHERE id=?').get(c.id).body;
+    const originalEvents=raw.prepare('SELECT * FROM board_events WHERE card_id=? ORDER BY seq').all(c.id);
+    db.close();
+    const restored=open();
+    assert.deepEqual(restored.list('w'),[stored]);
+    assert.equal(raw.prepare('SELECT body FROM board_cards WHERE id=?').get(c.id).body,originalBody);
+    assert.deepEqual(raw.prepare('SELECT * FROM board_events WHERE card_id=? ORDER BY seq').all(c.id),originalEvents);
+    assert.equal(raw.prepare('PRAGMA user_version').get().user_version,2);
+    const uncertainShape=waitShape('uncertain',null,[100],[question('continued')]);
+    c=nativeProgress(restored,c,'uncertain',uncertainShape,{error:'待核实真实原生答复'});
+    blocked(409,()=>restored.resumeExecution('w',c.id,{version:c.version}));
+    blocked(409,()=>restored.claimSubmission('w',c.id,id));
+    blocked(409,()=>restored.setExecutionPhase('w',c.id,id,'finished'));
+    const answered=question('answered',{replyMessageId:'reply-native-1',replyTurn:103});
+    const second=nativeQuestion('call-id-2',103,'open',{items:[{id:'second-q',question:'Follow-on actual question'}]});
+    c=nativeProgress(restored,c,'running',waitShape('running',103,[100,103],[answered]));
+    assert.equal(c.execution.turn,100); // first/root turn never changes
+    assert.equal(c.execution.error,undefined);
+    assert.equal(c.execution.id,id);
+    c=nativeProgress(restored,c,'waiting',waitShape('live',103,[100,103],[answered,second]));
+    c=nativeProgress(restored,c,'waiting',waitShape('continued',null,[100,103],[answered,{...second,state:'continued'}]),
+      {handoffs:[rootHandoff,{turn:103,text:'Actual second response.'}]});
+    assert.equal(c.handoffs.length,2);
+    blocked(409,()=>nativeProgress(restored,c,'waiting',waitShape('continued',null,[100,103],[answered,{...second,state:'continued'}]),
+      {handoffs:[{...rootHandoff,text:'Altered previous text'}]}));
+    const secondAnswered={...second,state:'answered',replyMessageId:'reply-native-2',replyTurn:104};
+    const settled=waitShape('settled',null,[100,103,104],[answered,secondAnswered]);
+    c=nativeProgress(restored,c,'finished',settled,{handoffs:[rootHandoff,{turn:104,text:'Actual final delivery',truncated:true}]});
+    assert.equal(c.status,'review');
+    assert.equal(c.execution.phase,'finished');
+    assert.equal(c.execution.id,id);
+    assert.equal(c.execution.turn,100);
+    assert.equal(c.execution.prompt,original.execution.prompt);
+    assert.equal(c.execution.submittedAt,original.execution.submittedAt);
+    assert.equal(c.execution.sessionId,original.execution.sessionId);
+    assert.deepEqual(c.execution.modelSelection,original.execution.modelSelection);
+    assert.deepEqual(c.execution.actualModelSelection,original.execution.actualModelSelection);
+    assert.deepEqual(c.comments,original.comments);
+    assert.deepEqual(c.handoffs.map(h=>[h.attemptId,h.turn,h.text,h.truncated??false]),[
+      [id,100,rootHandoff.text,false],[id,103,'Actual second response.',false],[id,104,'Actual final delivery',true]]);
+    assert.equal(restored.pendingExecutions().length,0);
+    assert.deepEqual(restored.reviewCandidates(),[]);
+    assert.deepEqual(restored.recordExecutionSummary('w',c.id,id,rootHandoff.text),c); // legacy root API still deduplicates exact root
+    const old=c;
+    const next=restored.beginRework('w',c.id,{version:c.version,feedback:'Own explicit feedback'});
+    assert.notEqual(next.execution.id,id);
+    assert.equal(next.execution.prompt,'Own explicit feedback');
+    assert.deepEqual(next.handoffs,old.handoffs);
+    assert.deepEqual(next.nativeWaitHistory,[{attemptId:id,sessionId:'native-session',phase:'finished',turn:100,nativeWait:settled}]);
+    assert.equal(next.execution.nativeWait,undefined);
+    assert.equal(next.comments.length,1);
+    assert.equal(next.comments[0].text,'Own explicit feedback');
+    restored.close();
+    assert.deepEqual(open().list('w'),[next]);
+  } finally {raw.close();}
+});
+
+test('native progress rejects spoofed or inconsistent data, missing exact reply identities, stale versions, and non-owned rounds',t=>{
+  const {db}=setup(t);
+  const base=db.create('w',{title:'Not submitted',sessionId:'other-s'});
+  let preparing=start(db,base);
+  const runningShape=waitShape('running',100,[100],[]);
+  blocked(409,()=>nativeProgress(db,preparing,'running',runningShape));
+  const c=nativeTask(db);
+  const id=c.execution.id;
+  const call=(fields,workspace='w',version=c.version)=>db.applyNativeProgress(workspace,c.id,id,version,fields);
+  const shape=waitShape('continued',null,[100],[question('continued')]);
+  const valid={phase:'waiting',nativeWait:shape};
+  const invalid=[
+    {...valid,sessionId:'forged'},{...valid,nativeWait:null},{...valid,phase:'done'},
+    {...valid,phase:'finished'},
+    {...valid,nativeWait:{...shape,kind:'live'}},
+    {...valid,nativeWait:{...shape,questions:[]}},
+    {...valid,nativeWait:{...shape,currentTurn:100}},
+    {...valid,nativeWait:{...shape,relatedTurns:[100,100]}},
+    {...valid,nativeWait:{...shape,relatedTurns:[100,99]}},
+    {...valid,nativeWait:{...shape,relatedTurns:[100,101]}}, // no exact reply for later turn
+    {...valid,nativeWait:{...shape,questions:[question('continued'),question('continued')]}},
+    {...valid,nativeWait:{...shape,questions:[question('continued',{turn:99})]}},
+    {...valid,nativeWait:{...shape,questions:[question('continued',{state:'bogus'})]}},
+    {...valid,nativeWait:{...shape,questions:[question('continued',{replyMessageId:'invented'})]}},
+    {...valid,nativeWait:{...shape,questions:[question('continued',{items:[{id:'i',question:'x'.repeat(2001)}]})]}},
+    {...valid,nativeWait:{...shape,questions:[question('continued',{items:[{id:'i',question:'q'},{id:'i',question:'q'}]})]}},
+    {...valid,nativeWait:{...shape,questions:[question('continued',{items:[{id:'i',question:'q',answer:'forged'}]})]}},
+    {...valid,nativeWait:{...shape,questions:new Array(1)}},
+    {...valid,error:'Not an error phase'},
+    {...valid,handoffs:[rootHandoff,rootHandoff]},
+    {...valid,handoffs:[{turn:100,text:'\u0000'}]},
+    {...valid,handoffs:[{turn:100,text:'text',truncated:'true'}]},
+    {phase:'finished',nativeWait:waitShape('settled',null,[100],[question('continued')])},
+    {phase:'running',nativeWait:waitShape('running',101,[100,101],[question('answered',{replyTurn:101})])},
+    {phase:'running',nativeWait:waitShape('running',101,[100,101],[question('answered',{replyMessageId:'reply',replyTurn:99})])},
+    {phase:'running',nativeWait:waitShape('running',101,[100,101],[question('answered',{replyMessageId:'reply',replyTurn:101}),
+      nativeQuestion('call2',100,'answered',{replyMessageId:'reply',replyTurn:101})])},
+    JSON.parse('{"phase":"waiting","nativeWait":{"kind":"continued","currentTurn":null,"relatedTurns":[100],"questions":[],"__proto__":{}}}'),
+  ];
+  for(const fields of invalid)blocked(400,()=>call(fields));
+  blocked(409,()=>call({phase:'running',nativeWait:waitShape('running',99,[99],[])}));
+  blocked(409,()=>call({...valid,handoffs:[{turn:111,text:'Unrelated'}]}));
+  blocked(409,()=>call({phase:'running',nativeWait:runningShape,handoffs:[rootHandoff]})); // active turn not ended
+  blocked(404,()=>call(valid,'other-workspace'));
+  blocked(409,()=>call(valid,'w',c.version-1));
+  blocked(409,()=>db.applyNativeProgress('w',c.id,'incorrect-attempt',c.version,valid));
+  for(const fields of [{nativeWait:shape},{execution:{nativeWait:shape}},{nativeWaitHistory:[]}]) {
+    blocked(400,()=>db.create('w',{title:'Forged metadata',...fields}));
+    blocked(400,()=>db.update('w',c.id,{version:c.version,...fields}));
+  }
+  assert.deepEqual(db.list('w')[0],c);
+  const waiting=call(valid);
+  blocked(409,()=>nativeProgress(db,waiting,'waiting',waitShape('continued',null,[100],
+    [question('continued',{items:[{id:'native-q',question:'Altered prior question'}]})])));
+  blocked(409,()=>nativeProgress(db,waiting,'waiting',waitShape('continued',null,[100],
+    [nativeQuestion('unrelated-call',100,'continued')])));
+  const answered=question('answered',{replyMessageId:'exact-reply',replyTurn:101});
+  const active=nativeProgress(db,waiting,'running',waitShape('running',101,[100,101],[answered]));
+  blocked(409,()=>nativeProgress(db,active,'running',waitShape('running',101,[100,101],
+    [{...answered,replyMessageId:'different-reply'}])));
+  blocked(409,()=>nativeProgress(db,active,'running',waitShape('running',100,[100],
+    [question('answered',{replyMessageId:'exact-reply',replyTurn:100})])));
+  blocked(409,()=>nativeProgress(db,active,'running',waitShape('running',101,[100,101],
+    [question('continued'),nativeQuestion('other',100,'answered',{replyMessageId:'reply-2',replyTurn:101})])));
+  // Terminal failure is allowed only when the trusted native proof settles all
+  // questions; an unresolved reply plus failure is represented as uncertain.
+  const failed=nativeProgress(db,active,'failed',waitShape('settled',null,[100,101],[answered]),{error:'Native turn failed'});
+  assert.equal(failed.status,'doing');
+  assert.equal(failed.execution.phase,'failed');
+  assert.equal(failed.execution.error,'Native turn failed');
+  blocked(409,()=>nativeProgress(db,failed,'finished',waitShape('settled',null,[100,101],[answered])));
+});
+
+test('legacy v118 unapproved false review can recover proven continued ask; approved or unrelated rows never change and historical handoff persists',t=>{
+  const {db,dir,open}=setup(t);
+  const old=nativeTask(db);
+  let legacy=phase(db,old,'finished');
+  legacy=db.recordExecutionSummary('w',legacy.id,legacy.execution.id,rootHandoff.text);
+  let approved=nativeTask(db,50,'w','manually-approved-session');
+  approved=phase(db,approved,'finished');
+  approved=db.update('w',approved.id,{version:approved.version,checklist:[{text:'Review final output',done:true}]});
+  approved=move(db,approved,'done');
+  let plain=nativeTask(db,60,'other','plain-session');
+  plain=db.setExecutionPhase('other',plain.id,plain.execution.id,'finished');
+  let locked=nativeTask(db,70,'w','legacy-deletion-session');
+  locked=phase(db,locked,'finished');
+  locked=seedLegacyDeletion(dir,locked); // unresolved old session-deletion task must never be scanned
+  const raw=new DatabaseSync(join(dir,'board.sqlite'));
+  try {
+    const before=raw.prepare('SELECT * FROM board_cards ORDER BY rowid').all();
+    db.close();
+    const restored=open();
+    assert.deepEqual(raw.prepare('SELECT * FROM board_cards ORDER BY rowid').all(),before);
+    const candidates=restored.reviewCandidates();
+    assert.deepEqual(candidates.map(c=>c.id),[plain.id,legacy.id]);
+    assert.deepEqual(restored.reviewCandidates('w').map(c=>c.id),[legacy.id]);
+    assert.deepEqual(restored.reviewCandidates('other').map(c=>c.id),[plain.id]);
+    assert.deepEqual(restored.reviewCandidates('missing'),[]);
+    blocked(400,()=>restored.reviewCandidates(''));
+    for(const candidate of candidates) assert.deepEqual(Object.keys(candidate).sort(),
+      ['id','workspaceId','status','version','sessionId','execution'].sort());
+    blocked(409,()=>nativeProgress(restored,legacy,'running',waitShape('running',100,[100],[])));
+    blocked(409,()=>nativeProgress(restored,legacy,'uncertain',waitShape('uncertain',null,[100],[])));
+    blocked(409,()=>nativeProgress(restored,approved,'waiting',waitShape('continued',null,[50],[nativeQuestion('q',50,'continued')])));
+    blocked(409,()=>nativeProgress(restored,locked,'waiting',waitShape('continued',null,[70],[nativeQuestion('q',70,'continued')])));
+    const conflicting=nativeTask(restored,102,'other','native-session');
+    blocked(409,()=>nativeProgress(restored,legacy,'waiting',waitShape('continued',null,[100],[question('continued')]),
+      {handoffs:[rootHandoff]})); // do not seize another task's active global session
+    restored.setExecutionPhase('other',conflicting.id,conflicting.execution.id,'finished');
+    const recovered=nativeProgress(restored,legacy,'waiting',waitShape('continued',null,[100],[question('continued')]),
+      {handoffs:[rootHandoff]});
+    assert.equal(recovered.status,'doing');
+    assert.equal(recovered.execution.id,legacy.execution.id);
+    assert.equal(recovered.execution.prompt,legacy.execution.prompt);
+    assert.equal(recovered.execution.turn,legacy.execution.turn);
+    assert.deepEqual(recovered.handoffs,legacy.handoffs);
+    assert.deepEqual(recovered.history.slice(0,-1),legacy.history);
+    assert.match(recovered.history.at(-1).text,/旧待验收/);
+    assert.equal(restored.reviewCandidates('w').length,0);
+    const plainChecked=nativeProgress(restored,plain,'finished',waitShape('settled',null,[60],[]),{},'other');
+    assert.equal(plainChecked.status,'review');
+    assert.equal(plainChecked.execution.turn,plain.execution.turn);
+    assert.deepEqual(restored.list('w').find(c=>c.id===approved.id),approved);
+    assert.deepEqual(restored.list('w').find(c=>c.id===locked.id),locked);
+  } finally {raw.close();}
+});
+
+test('native snapshot can recover directly on an already active or already settled proven later reply of an old review',t=>{
+  const {db}=setup(t);
+  let prior=phase(db,nativeTask(db,200,'w','old-session-a'),'finished');
+  const replied=nativeQuestion('prior-call',200,'answered',{replyMessageId:'actual-native-reply',replyTurn:202});
+  const reopened=nativeProgress(db,prior,'running',waitShape('running',202,[200,202],[replied]),
+    {handoffs:[{turn:200,text:'First actual response'}]});
+  assert.equal(reopened.status,'doing');
+  assert.equal(reopened.execution.turn,200);
+  assert.equal(reopened.execution.id,prior.execution.id);
+  const completed=nativeProgress(db,reopened,'finished',waitShape('settled',null,[200,202],[replied]),
+    {handoffs:[{turn:202,text:'Late answer actual final response'}]});
+  assert.equal(completed.status,'review');
+  assert.deepEqual(completed.handoffs.map(h=>h.turn),[200,202]);
+  prior=phase(db,nativeTask(db,300,'w','old-session-b'),'finished');
+  const directlyFinished=nativeProgress(db,prior,'finished',waitShape('settled',null,[300,301],
+    [nativeQuestion('prior-call-2',300,'answered',{replyMessageId:'actual-native-reply-2',replyTurn:301})]),
+    {handoffs:[{turn:300,text:'Original actual response'},{turn:301,text:'Final actual response'}]});
+  assert.equal(directlyFinished.status,'review');
+  assert.equal(directlyFinished.execution.id,prior.execution.id);
+  assert.deepEqual(directlyFinished.handoffs.map(h=>h.turn),[300,301]);
+  prior=phase(db,nativeTask(db,400,'w','old-session-c'),'finished');
+  const uncertain=nativeProgress(db,prior,'uncertain',waitShape('uncertain',null,[400,406],
+    [nativeQuestion('prior-call-3',400,'answered',{replyMessageId:'exact-late-uncertain',replyTurn:406})]),
+    {error:'Exact native related turn model mismatch'});
+  assert.equal(uncertain.status,'doing');
+  assert.equal(uncertain.execution.phase,'uncertain');
+  assert.equal(uncertain.execution.turn,400);
+  assert.equal(uncertain.execution.id,prior.execution.id);
+  blocked(409,()=>db.update('w',uncertain.id,{version:uncertain.version,status:'done'}));
+  blocked(409,()=>db.resumeExecution('w',uncertain.id,{version:uncertain.version}));
+  for(const [root,terminal] of [[500,'failed'],[600,'canceled']]){
+    prior=phase(db,nativeTask(db,root,'w','legacy-'+terminal),'finished');
+    blocked(409,()=>nativeProgress(db,prior,terminal,waitShape('settled',null,[root],[])));
+    const ended=nativeProgress(db,prior,terminal,waitShape('settled',null,[root,root+3],
+      [nativeQuestion('call-'+terminal,root,'answered',{replyMessageId:'exact-'+terminal,replyTurn:root+3})]),
+      {error:'Exact related native turn '+terminal});
+    assert.equal(ended.status,'doing');
+    assert.equal(ended.execution.phase,terminal);
+    assert.equal(ended.execution.id,prior.execution.id);
+    assert.equal(ended.execution.turn,root);
+    blocked(409,()=>db.update('w',ended.id,{version:ended.version,status:'done'}));
+  }
+});
+
+test('native progress handoffs and status are one transaction; rollback or racing independent CAS cannot publish partial state',async t=>{
+  const {db,dir}=setup(t);
+  const c=nativeTask(db);
+  const fields={phase:'waiting',nativeWait:waitShape('continued',null,[100],[question('continued')]),handoffs:[rootHandoff]};
+  const seen=[];
+  db.subscribeChanges(()=>seen.push(db.revisionRows()));
+  const raw=new DatabaseSync(join(dir,'board.sqlite'));
+  try {
+    raw.exec("CREATE TRIGGER native_rollback BEFORE INSERT ON board_events BEGIN SELECT RAISE(ABORT,'native rollback'); END");
+    assert.throws(()=>db.applyNativeProgress('w',c.id,c.execution.id,c.version,fields),/native rollback/);
+    assert.deepEqual(db.list('w'),[c]);
+    assert.deepEqual(seen,[]);
+    raw.exec('DROP TRIGGER native_rollback');
+    const moduleURL=new URL('../store.mjs',import.meta.url).href;
+    const run=()=>new Promise((resolve,reject)=>{
+      const worker=new Worker(`
+        const {workerData:d,parentPort}=require('node:worker_threads');
+        (async()=>{
+          const {BoardStore}=await import(d.moduleURL);
+          const db=new BoardStore(d.dir);
+          try {
+            db.applyNativeProgress('w',d.id,d.attemptId,d.version,d.fields);
+            parentPort.postMessage(200);
+          } catch(e){if(!e.status)throw e;parentPort.postMessage(e.status);}
+          finally {db.close();}
+        })().catch(e=>{throw e;});
+      `,{eval:true,workerData:{moduleURL,dir,id:c.id,attemptId:c.execution.id,version:c.version,fields}});
+      let result;
+      worker.once('message',value=>result=value);
+      worker.once('error',reject);
+      worker.once('exit',code=>code===0?resolve(result):reject(Error('Worker code '+code)));
+    });
+    assert.deepEqual((await Promise.all([run(),run()])).sort(),[200,409]);
+    const current=db.list('w')[0];
+    assert.equal(current.version,c.version+1);
+    assert.equal(current.history.length,c.history.length+1);
+    assert.equal(current.handoffs.length,1);
+    assert.deepEqual(current.execution.nativeWait,fields.nativeWait);
+    assert.equal(current.status,'doing');
+    assert.deepEqual(seen,[]); // independent writers do not emit local notification
+    assert.deepEqual(db.revisionRows(),[['w',c.id,current.version]]);
+    assert.deepEqual(db.applyNativeProgress('w',current.id,current.execution.id,current.version,fields),current);
+    assert.deepEqual(seen,[]);
+  } finally {raw.close();}
+});

@@ -82,13 +82,12 @@ function sessionRows(ctx,w){
   const archived=new Set(ctx.workspaceRegistry.archivedSessionIds);
   return w.getSessionHeaders().filter(h=>h.origin!=='subagent'&&!archived.has(h.id)).map(h=>({id:h.id,title:titleOf(ctx,h)}));
 }
-export function linkedEvent(store,workspaceId,sessionId,event){
-  if(event?.type!=='turn/end'||event.data?.reason?.kind!=='completed')return false;
-  const matches=store.list(workspaceId).filter(c=>c.sessionId===sessionId&&c.status==='doing'&&!c.execution);
-  // More than one active card makes intent ambiguous; explicit agent tool or human is required.
-  if(matches.length!==1)return false;
-  const c=matches[0];
-  store.submitForReview(workspaceId,c.id,{version:c.version,note:'关联会话本轮正常结束，请人工核对结果。'});return true;
+export function linkedEvent(_store,_workspaceId,_sessionId,_event){
+  // Legacy cards without an exact submitted request/turn cannot identify
+  // whether a native conversation completion is for this card, a pending
+  // question or an unrelated manual message. Keep their existing data and
+  // explicit human controls; never auto-promote them from session proximity.
+  return false;
 }
 // The same authenticated route serves both Web and Desktop. The watch stream
 // contains only a fixed invalidation word, never task or session data. Actual
@@ -199,7 +198,13 @@ export function boardHandler(ctx,store,execution=new BoardExecution(ctx,store),w
       if(p==='/studio-taskboard-api/cards'&&req.method==='POST')return json(res,201,decorate(store.create(w.id,body),w.id));
       const m=/^\/studio-taskboard-api\/cards\/([\w-]+)$/.exec(p);
       if(!m)throw error(404,'未找到该接口');
-      if(req.method==='PATCH')return json(res,200,decorate(store.update(w.id,m[1],body),w.id));
+      if(req.method==='PATCH'){
+        // Recheck a prior-plugin review before approval. If a genuine native
+        // continued question is found, its CAS changes the version, so the
+        // stale owner's approval cannot skip unresolved work.
+        if(body.status==='done'&&typeof execution.refreshReview==='function')await execution.refreshReview(w.id,m[1]);
+        return json(res,200,decorate(store.update(w.id,m[1],body),w.id));
+      }
       if(req.method==='DELETE')return json(res,200,await execution.deleteTask(w.id,m[1],body));
       throw error(405,'不支持此操作');
     }catch(e){const s=Number(e.status)||500;json(res,s,s===500?{error:'看板服务暂不可用，请查看本机终端。'}:{error:e.message});if(s===500)ctx.logger.warn('Board request failed: '+e.message);}
@@ -272,8 +277,6 @@ export async function apply(ctx){
   }}),'studio: board page');
   ctx.on('session/event',(session,event)=>{
     try{execution.onSessionEvent(session,event);}catch{/* a stale observer must not interrupt DSH */}
-    if(event.type!=='turn/end'||event.data?.reason?.kind!=='completed')return;
-    try {const w=locate(ctx,session.id);if(w)linkedEvent(store,w.id,session.id,event);}catch(e){ctx.logger.warn('Board did not move a linked card: '+e.message);}
   },{global:true});
   ctx.on('agent/inbox/claimed',payload=>{try{execution.onClaim(payload);}catch{}},{global:true});
   ctx.on('agent/inbox/discarded',payload=>{try{execution.onDiscard(payload);}catch{}},{global:true});

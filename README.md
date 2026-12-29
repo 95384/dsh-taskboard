@@ -1,4 +1,4 @@
-# DSH 任务看板插件 · v1.0.18
+# DSH 任务看板插件 · v1.0.19
 
 `dsh-taskboard` 是一个标准 DeepSeek Harness bundle。保留 DSH 自带聊天、模型、工作区和设置；在已有界面的左侧栏新增中文任务看板，点击后使用 DSH 原生中间主工作区，不再弹出独立窗口、弹层或浏览器标签页。默认汇总显示全部工作区的任务。不需要再安装另一套 Harness。
 
@@ -13,8 +13,8 @@
 ## Windows 安装（也可使用本地 TGZ）
 
 1. 检查 DSH「关于」或 CLI `dsh --version`。本版插件明确锁定 **DSH 0.4.0-rc.1**（CLI 要求 Node.js 24.22.3+ 的 24.x 或 >=26.13.1；桌面版自带运行时），其他版本请先适配，不要强行豁免版本检查。
-2. 如需本地包，先克隆源码，在源码目录执行 `npm pack --ignore-scripts`，得到 `dsh-taskboard-1.0.18.tgz`。**不必再解压 TGZ**，将安装包保留在固定位置。
-3. 打开 DSH 中「设置 → 插件管理」→ 添加插件，在输入框粘贴 **TGZ 文件的完整本机路径**（例如 `D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.18.tgz`），执行安装并启用。若没有立即显示，完全退出并重新开启 DSH。安装操作需你主动发起。
+2. 如需本地包，先克隆源码，在源码目录执行 `npm pack --ignore-scripts`，得到 `dsh-taskboard-1.0.19.tgz`。**不必再解压 TGZ**，将安装包保留在固定位置。
+3. 打开 DSH 中「设置 → 插件管理」→ 添加插件，在输入框粘贴 **TGZ 文件的完整本机路径**（例如 `D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.19.tgz`），执行安装并启用。若没有立即显示，完全退出并重新开启 DSH。安装操作需你主动发起。
 4. 展开 DSH 左侧栏，在原生全局导航列表中找「任务看板」（图标与其它 DSH 面板一样，可由 DSH 自己管理显示）。若 DSH 还没有工作区，先用 DSH 本身的功能添加/选择一个文件夹。
 
 本插件提供预构建 JavaScript，不要求 npm/pnpm 安装脚本授权，不包含 install/prepare、自动下载私有执行文件或联网业务。**DSH 插件代码在宿主权限下运行，不受 Agent 沙箱约束**，应只安装你信任的源码。这里不使用版本豁免或额外授权。
@@ -25,7 +25,7 @@
 
 ```powershell
 dsh --version
-dsh plugin --profile web add "D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.18.tgz"
+dsh plugin --profile web add "D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.19.tgz"
 dsh --profile web --dump-config
 dsh web
 ```
@@ -40,20 +40,20 @@ v1.0.16 **实际包名从 `dsh-taskboard-studio` 变为 `dsh-taskboard`**，仍�
 
 1. 尽可能等待当前执行结束，完全退出所有使用同一 profile 的 DSH 宿主；备份同一 profile 下整个 `taskboard-studio-data`（连同可能存在的 WAL/SHM），不改写或移动该文件夹。
 2. 在插件管理中核实旧包名 `dsh-taskboard-studio` 并卸载；**不要选择清除数据，也不要重置 profile**。若 DSH 提示需停止或重启，按提示操作。
-3. 在同一个 profile 添加本仓库的 `github:95384/dsh-taskboard#main`（建议使用明确提交 SHA），或本项目新版 `dsh-taskboard-1.0.18.tgz`，安装并启用，再完全退出并重启 DSH。
+3. 在同一个 profile 添加本仓库的 `github:95384/dsh-taskboard#main`（建议使用明确提交 SHA），或本项目新版 `dsh-taskboard-1.0.19.tgz`，安装并启用，再完全退出并重启 DSH。
 4. 打开「任务看板」，原任务和关联会话会直接出现；待核验的原执行只允许原编号核对，不会因改名自动再次运行。
 
 CLI 用户（以普通 web profile 为例，先停止该 profile 的全部宿主进程）：
 
 ```powershell
 dsh plugin --profile web remove dsh-taskboard-studio
-dsh plugin --profile web add "D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.18.tgz"
+dsh plugin --profile web add "D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.19.tgz"
 dsh web
 ```
 
 **同名第三方插件：** [cloader/dsh-taskboard](https://github.com/cloader/dsh-taskboard) 的 npm 包也叫 `dsh-taskboard`；DSH 的单一 profile 不能以同一包名同时管理两个不同来源。若插件管理已有 `dsh-taskboard`，先核对其来源，**不要把本项目误覆盖到第三方插件上**。只有在你明确选择本项目、备份第三方数据并自行卸载对应第三方包或改用另一 profile 后，才安装本项目。新包不会读取、迁移或删除第三方插件的账本/目录。
 
-**v1.0.18 同名升级**：已安装本项目 v1.0.16/v1.0.17 时，直接更新同名包并完整重启，无需重新改名或迁移会话。保留 schema v2 及旧版历史删除记录；v1.0.16 及更早版本不会打开 schema v2。不要手动降低数据库版本号或删历史审计表；不要让旧版本与新版同时使用同一 profile。
+**v1.0.19 同名升级**：已安装本项目 v1.0.16/v1.0.17/v1.0.18 时，直接更新同名包并完整重启，无需重新改名或迁移会话。保留 schema v2 及旧版历史删除记录；v1.0.16 及更早版本不会打开 schema v2。不要手动降低数据库版本号或删历史审计表；不要让旧版本与新版同时使用同一 profile。
 
 ## 删除任务（v1.0.18）
 
@@ -62,6 +62,14 @@ dsh web
 正在执行、等待用户、排队、执行结果未确认和旧版状态尚未结束的任务不能直接删除。待验收、已完成、待办及明确已取消/失败的任务可以在满足状态规则时显式确认删除。不会自动取消工作、删除会话、归档、重新派发或重建历史会话。
 
 从 v1.0.17 升级时，若极少数旧版操作曾留下结果不明的会话删除记录，原任务与旧记录原样保留，不会继续会话删除或恢复旧操作。该任务仍可由所有者明确确认仅删除任务；单独记录旧删除意图已放弃核验，不声称旧会话已删除或已恢复。历史会话标识在状态不明时保守禁止重新关联；其他任务、会话不受影响。
+
+## 原生问答与用户回复（v1.0.19）
+
+- DSH 原生提问或审批导致当前任务轮次阻塞时，看板仍在「进行中」，显示「等待用户回复」；点击「打开会话处理」在 DSH 原有问答/审批界面回答，不创建新会话或新的任务派发。
+- 如果 DSH 的原生超时问题在本轮正常结束后仍未回答，任务继续留在进行中。插件按该任务的官方问题 call ID（包括可验证的 PTC 子调用归属）、迟答消息 ID 和关联轮次追踪；一个问题回答后还有本任务的其他未答问题时继续等待。仅本任务的问题全部解决且最后相关官方轮次正常完成、实际模型和会话归属可核实，才转待验收。
+- 插件不会擅自修改 DSH 模型、Agent Preset 或原生提问模式，也不分析最终普通自然语言问句。普通文字提问若本轮正常完成，仍进入「待验收」，由你选择验收或原有人工意见返工。原任务初次 Prompt 与返工文本规则不变。
+- 原生问答等待期间不能编辑、删除、重新派发或提前验收。已结束的原轮次无法用任务取消按钮停止，续答轮次请在原会话中处理；当前仍属原任务的阻塞轮次沿用原有精确取消能力。无法证明原生答复属于本任务、混入其他普通消息、模型变化或日志证据不完整时显示需要核验，不重新派发。独立的普通会话轮次不算任务交付。真实最终可见回复保留在交接记录，禁止复制隐藏推理或工具参数。
+- 重启后被动核对官方日志和问题投影，不自动回答、恢复或创建模型请求。尚未验收的旧任务若确有本任务的原生未答问题，可恢复到进行中；已有「已完成」任务不会批量改写。对于历史未记录精确请求/轮次的手工任务，不再仅凭同会话普通结束自动推入待验收，可由所有者明确流转。
 
 ## 功能
 
@@ -146,7 +154,7 @@ $env:PNPM_HOME = "$lab\pnpm-home"
 Remove-Item Env:\DEEPSEEK_API_KEY,Env:\OPENAI_API_KEY,Env:\ANTHROPIC_API_KEY -ErrorAction SilentlyContinue
 Set-Location "$lab\work"
 dsh --profile board-acceptance --from-default-profile web --help
-dsh plugin --profile board-acceptance add "D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.18.tgz"
+dsh plugin --profile board-acceptance add "D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.19.tgz"
 dsh --profile board-acceptance --host 127.0.0.1 --port 4317 --no-open
 ```
 

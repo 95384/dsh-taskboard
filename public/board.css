@@ -191,3 +191,13 @@ dialog::backdrop{background:#12191370}#editor{width:min(600px,calc(100vw - 28px)
 #detail-delete.danger:hover:enabled{color:var(--danger);background:var(--danger-bg);border-color:var(--danger)}
 #confirm-yes.confirm-danger{background:var(--danger);color:var(--paper)}
 #confirm-yes.confirm-danger:hover:enabled{background:color-mix(in srgb,var(--danger),var(--ink) 15%)}
+
+/* Read-only evidence from the existing DSH native question/approval surface. */
+.execution-row{flex-wrap:wrap}
+.native-wait-count{font-size:11px;color:var(--review);overflow-wrap:anywhere}
+.native-wait{border:1px solid color-mix(in srgb,var(--review),var(--line) 70%);background:color-mix(in srgb,var(--review) 6%,var(--paper));border-radius:8px;padding:10px 12px;margin:0 0 10px;min-width:0;overflow-wrap:anywhere}
+.native-wait-head{display:flex;align-items:baseline;flex-wrap:wrap;justify-content:space-between;gap:6px;margin-bottom:4px}
+.native-wait .native-wait-head h4{margin:0;color:var(--body);font-size:13px}
+#detail-native-wait-hint{color:var(--muted);font-size:12px;line-height:1.55}
+#detail-native-questions{margin:8px 0 0;padding-left:19px;color:var(--body);font-size:12px;line-height:1.55;max-height:220px;overflow:auto;overscroll-behavior:contain}
+#detail-native-questions li{white-space:pre-wrap;overflow-wrap:anywhere;margin:4px 0}

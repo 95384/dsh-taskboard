@@ -97,3 +97,15 @@ v1.0.10 同时将用户人工验收与反馈返工入口收拢到详情交接区
 SQLite 任务删除事务，不调用 DSH 会话删除、归档、取消或持久化服务；旧客户端显式要求删除会话的请求拒绝。
 兼容 schema v2，保留旧会话删除历史。显式删除此前结果未明的旧任务时增量记录旧意图已放弃，
 不重试会话操作，不修改或重建 DSH 会话。
+
+## v1.0.19 原生问题持续等待与迟答归属
+
+固定官方 RC1 @deepseek-ai/dsh-user-questions：agent/paused 与 agent/resumed 使用配对 pauseId；
+userQuestions 官方投影包含 active/settled，timed ask_user_question 以 tool/result 的
+pending:true、原 callId 表示本轮已释放但问题仍待答；迟答的原生 userQuestions/answer
+形成 source.kind:user-question-reply、callId 与独立消息 ID，由原会话继续处理。
+@deepseek-ai/dsh-tool-ask-user 官方说明 shipped presets 默认 legacy 阻塞，timed 是 opt-in；
+插件不改该模式。@deepseek-ai/dsh-api-session-controller 官方 state 与 projections、
+dsh-session-query 被动事件读取用于真实核验，PTC 事件 tool/ptc-dispatch 由 rootCallId 证明归属。
+官方 turn/end 没有普通自然语言提问的特殊结束原因；按用户选定规则仍走正常人工验收。
+独立测试仅使用隔离真实 Host 中的确定性合成模型和测试专用 preset，不使用真实模型或用户配置。

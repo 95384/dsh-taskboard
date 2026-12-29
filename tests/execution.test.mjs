@@ -13,8 +13,8 @@ const ev=(type,data)=>({type,data});
 const log=(id,kind='completed',route=selected)=>[
  ev('agent/inbox/spliced',{target:'next-turn',start:0,removedCount:0,inserted:[msg(id)]}),
  ev('turn/start',{turn:7}),ev('agent/inbox/spliced',{target:'next-turn',start:0,removedCount:1,inserted:[]}),
- ev('user/message',msg(id)),ev('request/header',{header:{config:route}}),
- ev('assistant/message',{turn:7,step:0,message:{}}),ev('turn/end',{turn:7,reason:{kind}}),
+ {...ev('user/message',msg(id)),surfaceOp:'append'},ev('request/header',{header:{config:route}}),
+ {...ev('assistant/message',{turn:7,step:0,message:{role:'assistant',source:{kind:'model',provider:route.provider,model:route.model},content:[{type:'text',text:'Fixture result'}]}}),surfaceOp:'append'},ev('turn/end',{turn:7,reason:{kind}}),
 ];
 test('only the exact request plus actual selected-model response and successful turn proves review',()=>{
  const e={id:'a',actualModelSelection:selected};
