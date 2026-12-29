@@ -2,7 +2,7 @@
 No real provider/model calls; the one-off test profile disables built-in network
 adapters and enables only a local test adapter. Install real DSH 0.4.0-rc.1,
 playwright/Chromium; set DSH_TEST_CLI and CHROMIUM_PATH, then run:
-  python tests/native-execution-smoke.py /path/to/dsh-taskboard-studio-1.0.6.tgz
+  python tests/native-execution-smoke.py /path/to/dsh-taskboard-studio-1.0.7.tgz
 """
 import os, sys, re, socket, time, json, signal, subprocess, tempfile, uuid, shutil, hashlib
 from pathlib import Path
@@ -133,6 +133,10 @@ def create(board,page,title,model,effort='fixture-deep',session=None,description
     if session:board.locator('#session').select_option(value=session)
     board.locator('#save').click()
     expect(board.get_by_role('button',name=title,exact=True)).to_be_visible()
+    tile=task_card(board,title)
+    expect(tile).to_have_attribute('data-expanded','false')
+    expect(tile.locator('.card-body')).not_to_be_visible()
+    expect(tile.locator('.card-detail')).not_to_be_visible()
     record=next(c for c in state(page)['cards'] if c['title']==title)
     assert record['status']=='todo' and record.get('execution') is None
     assert record['modelSelection']=={'provider':provider,'model':model,'reasoningEffort':effort}
@@ -148,16 +152,99 @@ def close_detail(board):
         board.locator('#detail-close').click()
         expect(board.locator('#detail')).not_to_be_visible()
 
-def detail(board,title,body_click=False):
+def task_card(board,title):
+    return board.locator('article.card').filter(has=board.get_by_role('button',name=title,exact=True))
+
+def assert_collapsed(board,tile):
+    expect(tile).to_have_attribute('data-expanded','false')
+    expect(tile.locator('.card-title')).to_have_attribute('aria-expanded','false')
+    assert tile.locator('.card-title').get_attribute('aria-controls')==tile.locator('.card-body').get_attribute('id')
+    expect(tile.locator('.card-title')).to_be_visible()
+    expect(tile.locator('.card-project')).to_be_visible()
+    expect(tile.locator('.card-body')).not_to_be_visible()
+    expect(tile.locator('.card-detail')).not_to_be_visible()
+    expect(tile.locator('.card-meta')).not_to_be_visible()
+    expect(tile.locator('.model-label')).not_to_be_visible()
+    expect(tile.locator('.card-desc')).not_to_be_visible()
+    expect(tile.locator('.card-actions')).not_to_be_visible()
+    expect(board.locator('#detail')).not_to_be_visible()
+    expect(board.locator('#editor')).not_to_be_visible()
+
+def assert_expanded(board,tile):
+    expect(tile).to_have_attribute('data-expanded','true')
+    expect(tile.locator('.card-title')).to_have_attribute('aria-expanded','true')
+    expect(tile.locator('.card-body')).to_be_visible()
+    expect(tile.locator('.card-detail')).to_be_visible()
+    expect(board.locator('#detail')).not_to_be_visible()
+    expect(board.locator('#editor')).not_to_be_visible()
+
+def expand(board,title):
+    tile=task_card(board,title)
+    if tile.get_attribute('data-expanded')!='true':tile.locator('.card-title').click()
+    assert_expanded(board,tile)
+    return tile
+
+def detail(board,title):
+    # A title/body click is only an expand/collapse gesture; to enter the
+    # ordinary detail use the explicit expanded-card action, never title.
     close_detail(board)
-    if body_click:
-        tile=board.locator('article.card').filter(has=board.get_by_role('button',name=title,exact=True))
-        tile.locator('.card-desc').click()
-    else:board.get_by_role('button',name=title,exact=True).click()
+    tile=expand(board,title)
+    tile.get_by_role('button',name='查看详情：'+title,exact=True).click()
     expect(board.locator('#detail')).to_be_visible()
     expect(board.locator('#detail-title')).to_have_text(title)
     expect(board.locator('#editor')).not_to_be_visible()
     return board.locator('#detail')
+
+def expansion_acceptance(board,page,record,log):
+    title=record['title'];tile=task_card(board,title)
+    calls=read_calls(log)
+    writes=[]
+    def capture(request):
+        if '/studio-taskboard-api/' in request.url and request.method!='GET':
+            writes.append((request.method,request.url.split('/studio-taskboard-api/')[1].split('?')[0]))
+    page.on('request',capture)
+    try:
+        assert_collapsed(board,tile)
+        # Click a non-button part of the collapsed card: reveal body and
+        # actions, not a modal. Click body desc to collapse again.
+        tile.locator('.card-project').click()
+        assert_expanded(board,tile)
+        expect(tile.locator('.card-desc')).to_contain_text('Second line of task description.')
+        expect(tile.locator('.card-meta')).to_be_visible()
+        expect(tile.locator('.model-label')).to_be_visible()
+        tile.locator('.card-desc').click()
+        assert_collapsed(board,tile)
+        # Native button keyboard semantics are preserved through each rerender.
+        tile.locator('.card-title').focus()
+        tile.locator('.card-title').press('Enter')
+        assert_expanded(board,tile)
+        expect(tile.locator('.card-title')).to_be_focused()
+        tile.locator('.card-title').press('Space')
+        assert_collapsed(board,tile)
+        expect(tile.locator('.card-title')).to_be_focused()
+        tile.locator('.card-title').click()
+        assert_expanded(board,tile)
+        with page.expect_response(lambda r:'/studio-taskboard-api/state' in r.url and r.request.method=='GET') as sync:
+            board.locator('#refresh').click()
+        assert sync.value.status==200
+        expect(board.locator('#new')).to_be_enabled()
+        assert_expanded(board,tile)
+        # Filtering out the card and back must not lose its retained expansion.
+        board.locator('#search').fill('unmatched synthetic filter 123')
+        expect(tile).to_have_count(0)
+        board.locator('#search').fill('')
+        assert_expanded(board,tile)
+        # Only the explicit button now opens task detail.
+        detail(board,title)
+        expect(board.locator('#detail-description')).to_contain_text('Second line of task description.')
+        assert not board.locator('#intervention-required').count()
+        close_detail(board)
+        assert_expanded(board,tile)
+        current=card_of(page,title)
+        assert current['version']==record['version'] and current['execution'] is None and current['status']=='todo'
+        assert not writes,writes
+        assert read_calls(log)==calls,'Expansion/collapse produced a model request'
+    finally:page.remove_listener('request',capture)
 
 def edit(board,title):
     detail(board,title)
@@ -214,19 +301,20 @@ def acceptance(browser,origin,login,log):
         before=read_calls(log)
         card=create(board,page,first,'fixture-success',checklist=True)
         assert read_calls(log)==before,'Creating a task issued a model request'
-        # Click the description area (not title/actions) to open card body detail.
-        detail(board,first,body_click=True)
-        expect(board.locator('#detail-description')).to_contain_text('Second line of task description.')
-        assert not board.locator('#intervention-required').count(), 'Removed intervention controls rendered again'
-        assert card['status']=='todo' and card.get('execution') is None and read_calls(log)==before
-        close_detail(board)
-        print('PASS: card body opens read-only detail; deprecated intervention controls absent; no dispatch.',flush=True)
+        expansion_acceptance(board,page,card,log)
+        print('PASS: card defaults to title/project only; non-button and keyboard toggles never open detail or dispatch; refresh/filter retains expansion, explicit 查看详情 opens read-only detail; no write requests.',flush=True)
         # Artificial same-origin parent source is not the iframe and is ignored.
         page.evaluate("(msg)=>window.postMessage(msg,location.origin)",{'type':'board-execute','workspaceId':card['workspaceId'],'cardId':card['id'],'version':card['version']})
         page.wait_for_timeout(250)
         assert read_calls(log)==before,'Untrusted bridge event issued a request'
-        start(board,first)
+        # Expanded-card quick action must issue exactly the intended start,
+        # without bubbling to a toggle or opening the detail dialog.
+        first_tile=expand(board,first)
+        first_tile.locator('.execute-action').click()
+        expect(board.locator('#detail')).not_to_be_visible()
         done=await_card(page,first,'finished')
+        expect(first_tile.locator('.execution-badge')).to_have_text('待验收',timeout=15000)
+        assert_expanded(board,first_tile)
         assert done['status']=='review' and done['sessionId']
         calls=calls_for(log,first)
         assert len(calls)==1,calls
@@ -250,14 +338,21 @@ def acceptance(browser,origin,login,log):
         dragprompt='  Use the supplied task facts only.\nPreserve line breaks.  '
         dragged=create(board,page,dragtitle,'fixture-success',effort='fixture-quick',session=done['sessionId'],description='',prompt=dragprompt)
         assert not calls_for(log,dragtitle)
-        board.locator('article[data-id="'+dragged['id']+'"]').drag_to(board.locator('.lane[data-status="doing"]'))
+        dragged_tile=task_card(board,dragtitle)
+        # Expansion is individual and survives a refresh/create of a different
+        # card, which itself still defaults to collapsed.
+        assert_expanded(board,first_tile)
+        assert_collapsed(board,dragged_tile)
+        dragged_tile.drag_to(board.locator('.lane[data-status="doing"]'))
         dragged_done=await_card(page,dragtitle,'finished')
+        expect(board.locator('.lane[data-status="review"]').locator('article[data-id="'+dragged['id']+'"]')).to_be_visible(timeout=15000)
+        assert_collapsed(board,dragged_tile)
         assert dragged_done['sessionId']==done['sessionId'] and dragged_done['status']=='review'
         dragcalls=calls_for(log,dragtitle)
         assert len(dragcalls)==1 and dragcalls[0]['effort']=='fixture-quick'
         verify_message(attestations,dragged_done,dragcalls[0],exact_prompt(dragtitle,'',dragprompt))
         dragged_done=assert_handoff(board,page,dragged_done,exact_prompt(dragtitle,'',dragprompt))
-        print('PASS: actual drag dispatches once, explicitly linked existing session reused, exact changed reasoning used.',flush=True)
+        print('PASS: collapsed-card drag dispatches once without opening a modal or expanding; explicitly linked existing session reused, exact changed reasoning used.',flush=True)
         # Detail status change uses the same dispatch pathway.
         detailtitle='Fixture detail '+uuid.uuid4().hex[:5]
         board.locator('#refresh').click()
@@ -308,7 +403,8 @@ def acceptance(browser,origin,login,log):
         # Dragging review→doing opens feedback; the underlying card, original
         # session, old attempt and status do not change before a send.
         board.locator('#refresh').click()
-        board.locator('article[data-id="'+detaildone['id']+'"]').drag_to(board.locator('.lane[data-status="doing"]'))
+        expanded_drag=expand(board,detailtitle)
+        expanded_drag.drag_to(board.locator('.lane[data-status="doing"]'))
         expect(board.locator('#detail')).to_be_visible()
         expect(board.locator('#detail-feedback')).to_be_visible()
         assert card_of(page,detailtitle)['status']=='review'
@@ -561,6 +657,10 @@ def run(tgz):
                         for c in state(page)['cards']:
                             if c['id'] in expected:assert expected[c['id']]==persisted(c)
                         assert set(expected).issubset({c['id'] for c in state(page)['cards']})
+                        # A fresh board visit after the full host restart again
+                        # defaults every task to only its project and title.
+                        expect(board.locator('article.card[data-expanded="true"]')).to_have_count(0)
+                        for c in state(page)['cards']:assert_collapsed(board,task_card(board,c['title']))
                         # Re-open a reworked card after a fresh browser context.
                         # Chronological feedback and handoff bubbles must still
                         # derive from the saved data, not transient UI state.
@@ -575,4 +675,4 @@ def run(tgz):
                 verify_official_user_messages(base,attestations)
             finally:browser.close()
 
-if __name__=='__main__':run(Path(sys.argv[1] if len(sys.argv)>1 else ROOT/'dsh-taskboard-studio-1.0.6.tgz').resolve())
+if __name__=='__main__':run(Path(sys.argv[1] if len(sys.argv)>1 else ROOT/'dsh-taskboard-studio-1.0.7.tgz').resolve())

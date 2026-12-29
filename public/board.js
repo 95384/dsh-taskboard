@@ -35,7 +35,9 @@ const insideHarness = window.parent !== window;
 let data = {cards:[],sessions:[],workspaces:[]};
 let loading = true, loaded = false, changing = false, current = null, initial = '', conflict = false;
 let drag = null, refreshTicket = 0;
-let detailRef = null, detailSignature = '', suppressClickUntil = 0;
+const expandedCards = new Set();
+const cardKey = c => JSON.stringify([c.workspaceId,c.id]);
+let detailRef = null, detailSignature = '', suppressClickUntil = 0, suppressClickKey = '';
 const detailCard = () => detailRef && data.cards.find(c => c.id === detailRef.id && c.workspaceId === detailRef.workspaceId);
 const canCancel = c => editable(c) && (['submitted','running','waiting'].includes(c.execution?.phase) ||
   c.execution?.phase==='uncertain' && !!c.sessionId);
@@ -261,15 +263,28 @@ function renderCard(c) {
   if (c.updatedAt) date.dateTime = c.updatedAt;
   date.title = '更新于 ' + stateDate(c.updatedAt,true);
   meta.append(pill,date);
-  const title = btn(c.title,'card-title',() => openDetail(c));
+  const key=cardKey(c), body=node('div','card-body');
+  body.id='card-body-'+encodeURIComponent(key);
+  const title = btn('','card-title',e => {
+    if(e.detail===0||suppressClickKey!==key||performance.now()>=suppressClickUntil)toggle();
+  });
+  title.append(node('span','card-title-text',c.title));
+  title.setAttribute('aria-controls',body.id);
+  function setExpanded(expanded) {
+    if(expanded)expandedCards.add(key);else expandedCards.delete(key);
+    a.dataset.expanded=String(expanded);body.hidden=!expanded;
+    title.setAttribute('aria-expanded',String(expanded));
+  }
+  function toggle() { setExpanded(!expandedCards.has(key)); }
+  setExpanded(expandedCards.has(key));
   const projectLabel = workspaceTitle(c) + (editable(c) ? '' : '（不可用）');
   const project = node('div','card-project');
   project.title = projectLabel;
   project.append(icon('workspace'),node('span','',projectLabel));
-  a.append(meta,title,project);
-  if (c.description) a.append(node('p','card-desc',c.description));
+  a.append(project,title,body);body.append(meta);
+  if (c.description) body.append(node('p','card-desc',c.description));
   const model = node('div','model-label'), label = modelLabel(c.modelSelection);
-  model.title = label; model.append(node('span','',label)); a.append(model);
+  model.title = label; model.append(node('span','',label)); body.append(model);
   const phase = isPending(c) && !c.execution?.phase ? 'preparing' : c.execution?.phase;
   if (phase && phaseLabels[phase]) {
     const row = node('div','execution-row');
@@ -277,8 +292,8 @@ function renderCard(c) {
       const badge = node('span','execution-badge',phaseLabel(c,phase));
       badge.dataset.phase = phase; row.append(badge);
     }
-    a.append(row);
-    if (c.execution?.error) a.append(node('p','execution-error',String(c.execution.error)));
+    body.append(row);
+    if (c.execution?.error) body.append(node('p','execution-error',String(c.execution.error)));
   }
   const foot = node('div','card-foot'), indicators = node('div','indicators');
   if (c.checklist?.length) {
@@ -302,25 +317,48 @@ function renderCard(c) {
     advance.append(icon(c.status === 'review' ? 'check' : 'arrow'));
     advance.setAttribute('aria-label',stage.action+'：'+c.title); actions.append(advance);
   }
-  foot.append(indicators,actions);
-  a.append(foot);
+  const detail=btn('查看详情','quick card-detail',()=>openDetail(c));
+  detail.setAttribute('aria-label','查看详情：'+c.title); actions.append(detail);
+  foot.append(indicators,actions); body.append(foot);
+  // Dragging starts on the card/title only, never on an action button or link.
+  let actionOrigin=null, actionDrag=false;
+  a.addEventListener('pointerdown',e=>{
+    actionOrigin=e.target.closest('button:not(.card-title),a,input,textarea,select,label')
+      ? {x:e.clientX,y:e.clientY} : null;
+    actionDrag=false;
+  });
+  a.addEventListener('pointermove',e=>{
+    if(actionOrigin&&e.buttons&&Math.hypot(e.clientX-actionOrigin.x,e.clientY-actionOrigin.y)>5)actionDrag=true;
+  });
+  a.addEventListener('click',e=>{
+    if(e.detail!==0&&actionDrag&&e.target.closest('button:not(.card-title),a,input,textarea,select,label')) {
+      e.preventDefault();e.stopImmediatePropagation();
+    }
+  },true);
   a.addEventListener('dragstart', e => {
+    if(actionOrigin){ actionDrag=true;e.preventDefault();return; }
     if (!editable(c) || !allowedTargets(c).length || !loaded || changing || !e.dataTransfer) { e.preventDefault(); return; }
     drag = c;
     e.dataTransfer.effectAllowed = 'move';
     e.dataTransfer.setData('text/plain',c.id);
     a.classList.add('dragging');
   });
-  a.addEventListener('dragend', () => { suppressClickUntil = performance.now()+200; drag = null; a.classList.remove('dragging'); clearOver(); });
+  a.addEventListener('dragend', () => { suppressClickUntil = performance.now()+200; suppressClickKey=key; drag = null; a.classList.remove('dragging'); clearOver(); });
   a.addEventListener('click', e => {
-    if (e.defaultPrevented || performance.now()<suppressClickUntil || e.target.closest('button,a,input,textarea,select,label') ||
+    if (e.defaultPrevented || suppressClickKey===key&&performance.now()<suppressClickUntil || e.target.closest('button,a,input,textarea,select,label') ||
         window.getSelection()?.toString()) return;
-    openDetail(c);
+    toggle();
   });
   return a;
 }
 function clearOver() { document.querySelectorAll('.lane.over').forEach(n => n.classList.remove('over')); }
 function render() {
+  if(loaded) {
+    const present=new Set(data.cards.map(cardKey));
+    for(const key of expandedCards)if(!present.has(key))expandedCards.delete(key);
+  }
+  const focused=document.activeElement?.closest('.card-title');
+  const focusCard=focused?.closest('.card')?.dataset;
   const term = el('search').value.trim().toLowerCase(), priority = el('priority-filter').value;
   const filtered = !!(term || priority);
   const visible = data.cards.filter(c => (!priority || c.priority === priority) &&
@@ -359,6 +397,7 @@ function render() {
   });
   el('lanes').replaceChildren(...lanes);
   renderDetail(); controlState();
+  if(focusCard&&!el('detail').open&&!el('editor').open&&!el('confirm').open)titleFocus(focusCard.id,focusCard.workspace);
 }
 function updateChecks() {
   const rows = [...el('checklist').children];

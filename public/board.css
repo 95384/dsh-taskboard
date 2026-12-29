@@ -138,3 +138,15 @@ dialog::backdrop{background:#12191370}#editor{width:min(600px,calc(100vw - 28px)
 .feedback-actions{justify-content:flex-end}
 #execution-records{margin-top:12px}
 @media(max-width:450px){.chat-message{max-width:93%}.chat-stream{max-height:330px}}
+
+/* Cards read compactly by default; only their own expanded section reveals controls. */
+.card .card-project{margin-top:0}
+.card .card-title{display:flex;align-items:flex-start;gap:8px;justify-content:space-between;margin:3px 0 0;line-height:1.45;overflow:visible}
+.card-title-text{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden;overflow-wrap:anywhere;min-width:0}
+.card .card-title::after{content:"";flex:none;width:6px;height:6px;border-right:1.5px solid var(--muted);border-bottom:1.5px solid var(--muted);transform:rotate(45deg);margin:5px 2px 0 0;transition:transform .15s}
+.card[data-expanded=true] .card-title::after{transform:rotate(225deg);margin-top:8px}
+.card[data-expanded=false]{padding-top:9px;padding-bottom:9px}
+.card-body{margin-top:9px;border-top:1px solid var(--soft-line);padding-top:8px}
+.card-body .card-meta{margin-bottom:5px}
+.card-detail{border:1px solid var(--line);padding:3px 6px;white-space:nowrap}
+.card[data-unavailable=true]{cursor:pointer}

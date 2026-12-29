@@ -121,12 +121,20 @@ def run(top,url):
     expect(top.frame_locator("iframe").locator("#new")).to_be_enabled()
     page=next(f for f in top.frames if "/index.html" in f.url)
     q=page.locator
+    def expand(tile):
+        if tile.get_attribute("data-expanded")!="true":
+            tile.locator(".card-title").click()
+        expect(tile.locator(".card-title")).to_have_attribute("aria-expanded","true")
+        expect(tile.locator(".card-body")).to_be_visible()
+    def view_card(tile):
+        expand(tile);tile.locator(".card-detail").click()
+        expect(q("#detail")).to_be_visible();expect(q("#editor")).to_be_hidden()
     def edit_card(title):
-        title.click(); expect(q("#detail")).to_be_visible(); expect(q("#editor")).to_be_hidden()
-        page.click("#detail-edit"); expect(q("#editor")).to_be_visible()
+        view_card(title.locator("xpath=ancestor::article"))
+        page.click("#detail-edit");expect(q("#editor")).to_be_visible()
     def close_detail():
         page.click("#detail-close"); expect(q("#detail")).to_be_hidden()
-    expect(q(".lane")).to_have_count(4);expect(q(".card")).to_have_count(2)
+    expect(q(".lane")).to_have_count(4);expect(q(".card")).to_have_count(2);expect(q(".card[data-expanded=false]")).to_have_count(2)
     expect(q("#project-count")).to_contain_text("全部项目")
     assert q(".intro").count()==0 and q("#summary").count()==0
     assert q(".foot").inner_text().startswith("已同步")
@@ -154,13 +162,35 @@ def run(top,url):
     assert writes[-1][2]["modelSelection"]=={"provider":"fixture-provider","model":"thinker","reasoningEffort":"high"}
     assert executions==[], "Saving a new todo must not execute"
 
-    # Entire card body opens wide, independent read view; keyboard title also opens it.
-    a.locator(".card-project").click(); expect(q("#detail")).to_be_visible();expect(q("#editor")).to_be_hidden()
+    # Newly created and pre-existing cards show only project/title by default.
+    expect(a).to_have_attribute("data-expanded","false")
+    expect(a.locator(".card-body")).to_be_hidden();expect(a.locator(".card-detail")).to_be_hidden()
+    expect(a.locator(".card-title")).to_have_attribute("aria-expanded","false")
+    compact_height=a.bounding_box()["height"]
+    a.locator(".card-project").click();expect(a).to_have_attribute("data-expanded","true")
+    expect(q("#detail")).to_be_hidden();expect(a.locator(".card-detail")).to_be_visible()
+    assert a.bounding_box()["height"]>compact_height+20
+    a.locator(".card-project").click();expect(a).to_have_attribute("data-expanded","false")
+    title=a.locator(".card-title");title.focus();title.press("Enter")
+    expect(title).to_have_attribute("aria-expanded","true")
+    title.press("Space");expect(title).to_have_attribute("aria-expanded","false")
+    expect(q("#detail")).to_be_hidden();assert not executions and len(writes)==1
+    # Expansion survives global refresh and hiding via a filter.
+    expand(a);page.click("#refresh");expect(a).to_have_attribute("data-expanded","true")
+    expect(b).to_have_attribute("data-expanded","false")
+    page.fill("#search","乙");expect(a).to_have_count(0);page.click("#reset")
+    expect(a).to_have_attribute("data-expanded","true")
+    # Only the explicit detail action opens the independent read view.
+    view_card(a)
     expect(q("#detail-description")).to_have_text("说明")
     expect(q("#detail-prompt")).to_contain_text("第二段")
     assert q("#detail").bounding_box()["width"]>750 and not q("#detail img").count()
-    close_detail()
-    a.locator(".card-title").focus();a.locator(".card-title").press("Enter");expect(q("#detail")).to_be_visible();close_detail()
+    close_detail();expect(a).to_have_attribute("data-expanded","true")
+    # Attempting to drag a real action button must not run it or open/collapse a card.
+    a.locator(".execute-action").drag_to(q("[data-status=doing]"))
+    expect(q("[data-status=todo] .card[data-workspace=A]")).to_have_count(1)
+    expect(q("#detail")).to_be_hidden();expect(a).to_have_attribute("data-expanded","true")
+    assert not executions and len(writes)==1
     a.locator(".execute-action").click();expect(a.locator(".execution-badge")).to_have_text("执行中")
     expect(q("#detail")).to_be_hidden()
     assert len(executions)==1 and executions[0]["workspaceId"]=="A" and len(writes)==1
@@ -249,7 +279,10 @@ def run(top,url):
     expect(q("#detail-phase")).to_have_text("待验收",timeout=8000);close_detail()
 
     # Drag an unrelated pending task into doing, and explicitly retry/verify.
-    b.drag_to(q("[data-status=doing]"));expect(b.locator(".execution-badge")).to_have_text("执行中");expect(q("#detail")).to_be_hidden()
+    expect(b).to_have_attribute("data-expanded","false")
+    b.locator(".card-title").drag_to(q("[data-status=doing]"));expect(q("[data-status=doing] .card[data-id=old-b]")).to_have_count(1)
+    expect(b).to_have_attribute("data-expanded","false");expect(q("#detail")).to_be_hidden()
+    b.locator(".card-title").focus();b.locator(".card-title").press("Enter");expect(b.locator(".execution-badge")).to_have_text("执行中")
     assert len(executions)==2 and executions[-1]["workspaceId"]=="B"
     state["B"][0]["execution"]["phase"]="failed";state["B"][0]["version"]+=1;page.click("#refresh")
     expect(b.locator(".execution-badge")).to_have_text("执行失败");assert len(executions)==2
@@ -259,7 +292,7 @@ def run(top,url):
     expect(b.locator(".execution-badge")).to_have_text("需要核验")
     b.locator(".execute-action").click();expect(b.locator(".execution-badge")).to_have_text("执行中")
     assert len(executions)==4 and executions[-1]["resume"] and not executions[-1].get("retry")
-    b.locator(".session-link").click();expect(q("#detail")).to_be_hidden()
+    b.locator(".session-link").click();expect(q("#detail")).to_be_hidden();expect(b).to_have_attribute("data-expanded","true")
     # Detail status change persists edits first, then starts exact new version.
     page.click("#new");page.select_option("#workspace","B");page.fill("#title","详情开始");page.click("#save")
     detail=page.get_by_role("button",name="详情开始",exact=True);expect(detail).to_be_visible();assert len(executions)==4
@@ -275,10 +308,15 @@ def run(top,url):
     expect(q(".card")).to_have_count(4)
     top.set_viewport_size({"width":360,"height":740})
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    expect(a).to_have_attribute("data-expanded","true");expect(b).to_have_attribute("data-expanded","true")
+    b.locator(".card-title").click();expect(b.locator(".card-body")).to_be_hidden()
+    b.locator(".card-title").click();expect(b.locator(".card-body")).to_be_visible()
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     for control in ("#search","#priority-filter","#new","#refresh","#sync-indicator"):
         expect(q(control)).to_be_visible()
-    orphan=q(".card[data-workspace=O]"); assert not orphan.locator(".quick").count()
-    orphan.locator(".card-title").click();expect(q("#detail")).to_be_visible()
+    orphan=q(".card[data-workspace=O]"); assert not orphan.locator(".execute-action,.session-link").count()
+    expect(orphan).to_have_attribute("data-expanded","false")
+    view_card(orphan)
     expect(q("#detail-edit")).to_be_hidden();expect(q("#feedback-send")).to_be_disabled()
     assert q("#detail").evaluate("el => el.scrollWidth <= el.clientWidth+2");close_detail()
     edit_card(a.locator(".card-title"));page.fill("#execution-prompt","待复制的修改");state["A"][0]["version"]+=1;page.click("#save")
@@ -288,7 +326,7 @@ def run(top,url):
     projects.pop("A");page.click("#refresh");expect(q("#project-count")).to_contain_text("1 个可用")
     page.click("#new");expect(q("#workspace")).to_have_value("B");expect(q("#workspace")).to_be_disabled();page.click("#cancel")
     assert len(executions)==5 and len(reworks)==2 and not errors, errors
-    print(f"PASS: wide read detail, keyboard/full card, real wait, chronological chat bubbles, genuine handoff, explicit rework/drag/focus, conflict and network uncertainty, cancel ack, global board, exact execution Prompt field, model and reasoning, explicit start click/drop/detail, retry/resume, review, scoped sessions, conflict and mobile. {len(writes)} writes, {len(executions)} simulated dispatches (no models).")
+    print(f"PASS: compact default, keyboard/body toggle, explicit detail, retained expansion, wide read detail, real wait, chronological chat bubbles, genuine handoff, explicit rework/drag/focus, conflict and network uncertainty, cancel ack, global board, exact execution Prompt field, model and reasoning, explicit start click/drop/detail, retry/resume, review, scoped sessions, conflict and mobile. {len(writes)} writes, {len(executions)} simulated dispatches (no models).")
 
 
 if __name__=="__main__":
