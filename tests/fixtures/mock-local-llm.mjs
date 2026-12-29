@@ -1,6 +1,6 @@
 // Isolated integration fixture for official DSH 0.4.0-rc.1. This adapter has
 // no credentials, no network methods, no external model or provider requests.
-// It records only the synthetic model, effort and task title/request marker
+// It records only the synthetic model, effort and exact synthetic user text
 // from this disposable test, then emits official DSH StreamChunk frames.
 import { appendFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
@@ -19,13 +19,19 @@ class LocalFixture extends LlmAdapter {
   }
   async *stream(options){
     options.signal?.throwIfAborted();
-    const task=options.messages.flatMap(m=>Array.isArray(m.content)?m.content:[])
-      .filter(p=>p?.type==='text' && p.text?.includes('任务编号：')).map(p=>p.text).at(-1);
-    const title=task?.match(/任务标题：([^\n]+)/)?.[1] ?? null;
-    const card=task?.match(/任务编号：([^\n]+)/)?.[1] ?? null;
+    // Use only actual user-role input, never the system prompt or assistant
+    // history. Titles are deliberately unique synthetic strings; find the last
+    // matching user message even when a shared session contains earlier tasks.
+    const task=options.messages.filter(m=>m.role==='user' && Array.isArray(m.content))
+      .map(m=>({source:m.source,parts:m.content.filter(p=>p?.type==='text').map(p=>p.text),
+        blockCount:m.content.length}))
+      .map(m=>({...m,text:m.parts.join('')}))
+      .filter(m=>/Fixture (?:success|drag|detail|failure|waits) [a-f0-9]{5}/u.test(m.text)).at(-1);
+    const title=task?.text.match(/Fixture (?:success|drag|detail|failure|waits) [a-f0-9]{5}/u)?.[0] ?? null;
     appendFileSync(process.env.STUDIO_TEST_CALL_LOG,JSON.stringify({
       provider:options.provider,model:options.model,effort:options.reasoningEffort,sessionId:options.sessionId,
-      purpose:options.purpose??null,card,title,
+      purpose:options.purpose??null,title,userText:task?.text??null,textBlocks:task?.parts??[],
+      blockCount:task?.blockCount??0,rpcId:task?.source?.rpcId??null,
     })+'\n');
     if(options.model==='fixture-failure'){
       yield {type:'finish',reason:{kind:'error',failure:{code:'INVALID_REQUEST',message:'Synthetic request failure'}}};return;

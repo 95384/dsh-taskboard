@@ -2,7 +2,7 @@
 No real provider/model calls; the one-off test profile disables built-in network
 adapters and enables only a local test adapter. Install real DSH 0.4.0-rc.1,
 playwright/Chromium; set DSH_TEST_CLI and CHROMIUM_PATH, then run:
-  python tests/native-execution-smoke.py /path/to/dsh-taskboard-studio-1.0.3.tgz
+  python tests/native-execution-smoke.py /path/to/dsh-taskboard-studio-1.0.4.tgz
 """
 import os, sys, re, socket, time, json, signal, subprocess, tempfile, uuid, shutil
 from pathlib import Path
@@ -57,10 +57,31 @@ def await_card(page,title,phase,timeout=25000):
         page.wait_for_timeout(200)
     raise AssertionError(f'Expected {title} phase {phase}; latest: {latest}')
 
-def create(board,page,title,model,effort='fixture-deep',session=None):
+DEFAULT_DESC='Synthetic acceptance test, no external provider calls.\nSecond line of task description.'
+def exact_prompt(title,description='',prompt=''):
+    return '\n\n'.join(x for x in [title,description,prompt] if x.strip())
+
+def calls_for(log,title):
+    return [x for x in read_calls(log) if x['title']==title and x['purpose'] is None]
+
+def verify_message(attestations,record,call,expected):
+    # Provider receives one exact user text block. The persisted attempt's
+    # canonical prompt must be exactly the same string, not labelled/rewritten.
+    assert record['execution']['prompt']==expected,(record['execution']['prompt'],expected)
+    assert call['userText']==expected and call['textBlocks']==[expected] and call['blockCount']==1,(call,expected)
+    assert call['sessionId']==record['sessionId']
+    if call['rpcId'] is not None: assert call['rpcId']==record['execution']['id']
+    attestations[record['execution']['id']]={'sessionId':record['sessionId'],'text':expected}
+
+def create(board,page,title,model,effort='fixture-deep',session=None,description=DEFAULT_DESC,prompt='',checklist=False):
     board.locator('#new').click()
     board.locator('#title').fill(title)
-    board.locator('#description').fill('Synthetic acceptance test, no external provider calls.')
+    board.locator('#description').fill(description)
+    board.locator('#execution-prompt').fill(prompt)
+    if checklist:
+        board.locator('#add-check').click()
+        board.locator('#checklist input[type=text]').fill('CHECKLIST MUST NOT BE SENT')
+        board.locator('#checklist input[type=checkbox]').check()
     option=json.dumps([provider,model],separators=(',',':'))
     board.locator('#model').select_option(value=option,timeout=15000)
     board.locator('#reasoning').select_option(value=effort)
@@ -70,6 +91,7 @@ def create(board,page,title,model,effort='fixture-deep',session=None):
     record=next(c for c in state(page)['cards'] if c['title']==title)
     assert record['status']=='todo' and record.get('execution') is None
     assert record['modelSelection']=={'provider':provider,'model':model,'reasoningEffort':effort}
+    assert record['description']==description and record.get('executionPrompt','')==prompt
     return record
 
 def start(board,title):
@@ -81,6 +103,7 @@ def acceptance(browser,origin,login,log):
     context=util.context_for(browser,origin)
     page=context.new_page();page.set_default_timeout(12000);faults=[]
     page.on('pageerror',lambda x:faults.append(util.scrub(x)))
+    attestations={}
     try:
         page.goto(login,wait_until='domcontentloaded')
         launcher=page.get_by_role('button',name='任务看板',exact=True)
@@ -93,7 +116,7 @@ def acceptance(browser,origin,login,log):
         expect(board.locator('#new')).to_be_enabled()
         first='Fixture success '+uuid.uuid4().hex[:5]
         before=read_calls(log)
-        card=create(board,page,first,'fixture-success')
+        card=create(board,page,first,'fixture-success',checklist=True)
         assert read_calls(log)==before,'Creating a task issued a model request'
         # Artificial same-origin parent source is not the iframe and is ignored.
         page.evaluate("(msg)=>window.postMessage(msg,location.origin)",{'type':'board-execute','workspaceId':card['workspaceId'],'cardId':card['id'],'version':card['version']})
@@ -102,10 +125,10 @@ def acceptance(browser,origin,login,log):
         start(board,first)
         done=await_card(page,first,'finished')
         assert done['status']=='review' and done['sessionId']
-        calls=[x for x in read_calls(log) if x['card']==card['id'] and x['purpose'] is None]
+        calls=calls_for(log,first)
         assert len(calls)==1,calls
         assert calls[0]['provider']==provider and calls[0]['model']=='fixture-success' and calls[0]['effort']=='fixture-deep'
-        assert calls[0]['sessionId']==done['sessionId']
+        verify_message(attestations,done,calls[0],exact_prompt(first,DEFAULT_DESC))
         expect(panel).to_be_visible() # explicit execute does not change native panel
         print('PASS: native catalog, actual selected reasoning, no call on create, exactly one ordinary local-adapter request and finished→review.',flush=True)
         # Repeating the stale start cannot enqueue another request.
@@ -113,29 +136,32 @@ def acceptance(browser,origin,login,log):
           {method:'POST',headers:{'Content-Type':'application/json','X-Board-Request':'local'},body:JSON.stringify({version:arg.version})}).then(r=>r.status)""",
           {'id':card['id'],'ws':card['workspaceId'],'version':card['version']})
         assert retry==409
-        assert len([x for x in read_calls(log) if x['card']==card['id'] and x['purpose'] is None])==1
+        assert len(calls_for(log,first))==1
         # Start by drag from todo to doing. Reuse the real existing session
         # explicitly selected for a new card, and apply its different effort.
         dragtitle='Fixture drag '+uuid.uuid4().hex[:5]
         board.locator('#refresh').click()
-        dragged=create(board,page,dragtitle,'fixture-success',effort='fixture-quick',session=done['sessionId'])
-        assert not any(x['card']==dragged['id'] for x in read_calls(log))
+        dragprompt='  Use the supplied task facts only.\nPreserve line breaks.  '
+        dragged=create(board,page,dragtitle,'fixture-success',effort='fixture-quick',session=done['sessionId'],description='',prompt=dragprompt)
+        assert not calls_for(log,dragtitle)
         board.locator('article[data-id="'+dragged['id']+'"]').drag_to(board.locator('.lane[data-status="doing"]'))
         dragged_done=await_card(page,dragtitle,'finished')
         assert dragged_done['sessionId']==done['sessionId'] and dragged_done['status']=='review'
-        dragcalls=[x for x in read_calls(log) if x['card']==dragged['id'] and x['purpose'] is None]
+        dragcalls=calls_for(log,dragtitle)
         assert len(dragcalls)==1 and dragcalls[0]['effort']=='fixture-quick'
+        verify_message(attestations,dragged_done,dragcalls[0],exact_prompt(dragtitle,'',dragprompt))
         print('PASS: actual drag dispatches once, explicitly linked existing session reused, exact changed reasoning used.',flush=True)
         # Detail status change uses the same dispatch pathway.
         detailtitle='Fixture detail '+uuid.uuid4().hex[:5]
         board.locator('#refresh').click()
-        detailed=create(board,page,detailtitle,'fixture-success')
+        detailed=create(board,page,detailtitle,'fixture-success',description=' \n ',prompt='  ')
         board.get_by_role('button',name=detailtitle,exact=True).click()
         board.locator('#status').select_option('doing')
         board.locator('#save').click()
         detaildone=await_card(page,detailtitle,'finished')
-        detailcalls=[x for x in read_calls(log) if x['card']==detailed['id'] and x['purpose'] is None]
+        detailcalls=calls_for(log,detailtitle)
         assert detaildone['status']=='review' and len(detailcalls)==1
+        verify_message(attestations,detaildone,detailcalls[0],detailtitle)
         print('PASS: detail status change todo→doing dispatches once.',flush=True)
         # Complete one card only through the human review confirmation.
         board.locator('#refresh').click()
@@ -147,15 +173,19 @@ def acceptance(browser,origin,login,log):
         page.wait_for_timeout(180)
         accepted=next(c for c in state(page)['cards'] if c['title']==first)
         assert accepted['status']=='done' and accepted['execution']['id']==done['execution']['id']
-        assert len([x for x in read_calls(log) if x['card']==card['id'] and x['purpose'] is None])==1
+        assert len(calls_for(log,first))==1
         # Reject a second result back to doing: no model until explicit rework.
         board.get_by_role('button',name=detailtitle,exact=True).click()
         board.locator('#status').select_option('doing')
+        reworkdesc='Updated detail description only.'
+        reworkprompt='Use this revised execution prompt.\nSecond instruction.'
+        board.locator('#description').fill(reworkdesc)
+        board.locator('#execution-prompt').fill(reworkprompt)
         board.locator('#save').click()
         expect(board.get_by_role('button',name=detailtitle,exact=True)).to_be_visible()
         reopened=next(c for c in state(page)['cards'] if c['title']==detailtitle)
         assert reopened['status']=='doing' and reopened['execution']['id']==detaildone['execution']['id']
-        assert len([x for x in read_calls(log) if x['card']==detailed['id'] and x['purpose'] is None])==1
+        assert len(calls_for(log,detailtitle))==1
         start(board,detailtitle)
         deadline=time.monotonic()+25
         while time.monotonic()<deadline:
@@ -164,16 +194,19 @@ def acceptance(browser,origin,login,log):
             page.wait_for_timeout(200)
         else:raise AssertionError('Explicit rework did not finish')
         assert reworked['sessionId']==detaildone['sessionId']
-        assert len([x for x in read_calls(log) if x['card']==detailed['id'] and x['purpose'] is None])==2
+        assert len(calls_for(log,detailtitle))==2
+        verify_message(attestations,reworked,calls_for(log,detailtitle)[-1],exact_prompt(detailtitle,reworkdesc,reworkprompt))
         print('PASS: human confirmation moves only approved card to done; rejection alone does not execute; explicit rework creates new attempt in same session.',flush=True)
         failed='Fixture failure '+uuid.uuid4().hex[:5]
         board.locator('#refresh').click()
-        create(board,page,failed,'fixture-failure')
+        initial_failure_prompt='Initial custom execution prompt.'
+        create(board,page,failed,'fixture-failure',prompt=initial_failure_prompt)
         start(board,failed)
         unsuccessful=await_card(page,failed,'failed')
         assert unsuccessful['status']=='doing'
-        failed_calls=[x for x in read_calls(log) if x['card']==unsuccessful['id'] and x['purpose'] is None]
+        failed_calls=calls_for(log,failed)
         assert len(failed_calls)==1 and failed_calls[0]['effort']=='fixture-deep'
+        verify_message(attestations,unsuccessful,failed_calls[0],exact_prompt(failed,DEFAULT_DESC,initial_failure_prompt))
         print('PASS: actual official failed turn, not false review; one model request.',flush=True)
         # Explicit retry may select another model. It must create a new
         # durable attempt, retain the same linked session, and never replay
@@ -182,14 +215,19 @@ def acceptance(browser,origin,login,log):
         board.get_by_role('button',name=failed,exact=True).click()
         board.locator('#model').select_option(json.dumps([provider,'fixture-success'],separators=(',',':')))
         board.locator('#reasoning').select_option('fixture-quick')
+        retrydesc='Edited failure description.'
+        retryprompt='New custom retry prompt.\nDo not invent instructions.'
+        board.locator('#description').fill(retrydesc)
+        board.locator('#execution-prompt').fill(retryprompt)
         board.locator('#save').click()
         expect(board.get_by_role('button',name=failed,exact=True)).to_be_visible()
-        assert len([x for x in read_calls(log) if x['card']==unsuccessful['id'] and x['purpose'] is None])==1
+        assert len(calls_for(log,failed))==1
         start(board,failed)
         retried=await_card(page,failed,'finished')
-        retrycalls=[x for x in read_calls(log) if x['card']==unsuccessful['id'] and x['purpose'] is None]
+        retrycalls=calls_for(log,failed)
         assert retried['sessionId']==unsuccessful['sessionId'] and retried['execution']['id']!=unsuccessful['execution']['id']
         assert len(retrycalls)==2 and retrycalls[-1]['model']=='fixture-success' and retrycalls[-1]['effort']=='fixture-quick'
+        verify_message(attestations,retried,retrycalls[-1],exact_prompt(failed,retrydesc,retryprompt))
         print('PASS: explicit retry is a new attempt in same linked session and uses newly selected exact model.',flush=True)
         waiting='Fixture waits '+uuid.uuid4().hex[:5]
         board.locator('#refresh').click()
@@ -197,16 +235,49 @@ def acceptance(browser,origin,login,log):
         start(board,waiting)
         pending=await_card(page,waiting,'waiting')
         assert pending['status']=='doing' and pending['sessionId']
-        waitcalls=[x for x in read_calls(log) if x['card']==pending['id'] and x['purpose'] is None]
+        waitcalls=calls_for(log,waiting)
         assert len(waitcalls)==1 and waitcalls[0]['effort']=='fixture-deep'
+        verify_message(attestations,pending,waitcalls[0],exact_prompt(waiting,DEFAULT_DESC))
         print('PASS: official ask-user waiting state; task not automatically accepted.',flush=True)
-        return {c['id']:(c['status'],c.get('sessionId'),(c.get('execution') or {}).get('id')) for c in state(page)['cards'] if c['status'] in ('done','review')}
+        return {c['id']:(c['status'],c.get('sessionId'),(c.get('execution') or {}).get('id')) for c in state(page)['cards'] if c['status'] in ('done','review')},attestations
     except Exception:
         print('Frames:', [(f.name,util.scrub(f.url),f.locator('body').inner_text(timeout=1500)[:500]) for f in page.frames])
         print('Native execution diagnostics:',page.locator('body').inner_text()[:1200],faults[-8:])
         print('Synthetic provider call records:',read_calls(log))
         raise
     finally:context.close()
+
+def verify_official_user_messages(base,attestations):
+    """Read actual official DSH logical user messages from this disposable
+    profile's durable JSONL, independently of the model adapter and board."""
+    groups={}
+    for path in (base/'dsh'/'sessions').rglob('session*.jsonl*'):
+        match=re.fullmatch(r'session(?:\.v(\d+))?\.jsonl(?:\.zstd)?',path.name)
+        if not match:continue
+        version=int(match.group(1) or 0)
+        if path.parent not in groups or version>groups[path.parent][0]:
+            groups[path.parent]=(version,path)
+    received={}
+    for _,path in groups.values():
+        if path.suffix=='.zstd':
+            import zstandard
+            with path.open('rb') as src,zstandard.ZstdDecompressor().stream_reader(src,read_across_frames=True) as reader:
+                raw=reader.read()
+        else:raw=path.read_bytes()
+        rows=[json.loads(line) for line in raw.splitlines() if line.strip()]
+        session=rows[0]['id']
+        for row in rows[1:]:
+            if row.get('type')!='user/message':continue
+            msg=row.get('data',{})
+            request_id=msg.get('source',{}).get('rpcId')
+            if request_id not in attestations:continue
+            expected=attestations[request_id]
+            assert session==expected['sessionId']
+            assert msg.get('content')==[{'type':'text','text':expected['text']}],(msg.get('content'),expected)
+            received[request_id]=received.get(request_id,0)+1
+    assert set(received)==set(attestations),(set(attestations)-set(received),received)
+    assert all(n==1 for n in received.values()),received
+    print(f'PASS: {len(received)} official DSH durable user messages match exact title/description/custom Prompt, one per execution UUID, no labels, checklist, card IDs or invented rework instructions.',flush=True)
 
 def run(tgz):
     cli=util.executable()
@@ -228,7 +299,8 @@ def run(tgz):
         with sync_playwright() as pw:
             browser=pw.chromium.launch(executable_path=os.getenv('CHROMIUM_PATH') or None,args=['--no-proxy-server','--disable-background-networking'])
             try:
-                with boot(cli,ws,env,base,port,patch) as login:expected=acceptance(browser,origin,login,log)
+                with boot(cli,ws,env,base,port,patch) as login:expected,attestations=acceptance(browser,origin,login,log)
+                verify_official_user_messages(base,attestations)
                 observed_before=read_calls(log)
                 with boot(cli,ws,env,base,port,patch) as login:
                     context=util.context_for(browser,origin)
@@ -246,6 +318,7 @@ def run(tgz):
                         assert read_calls(log)==observed_before,'Restart/poll invoked a model again'
                         print('PASS: full official Host restart retains accepted/review states and linked attempt IDs, no duplicate dispatch.',flush=True)
                     finally:context.close()
+                verify_official_user_messages(base,attestations)
             finally:browser.close()
 
-if __name__=='__main__':run(Path(sys.argv[1] if len(sys.argv)>1 else ROOT/'dsh-taskboard-studio-1.0.3.tgz').resolve())
+if __name__=='__main__':run(Path(sys.argv[1] if len(sys.argv)>1 else ROOT/'dsh-taskboard-studio-1.0.4.tgz').resolve())

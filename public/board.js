@@ -302,13 +302,7 @@ function render() {
   const filtered = !!(term || priority);
   const visible = data.cards.filter(c => (!priority || c.priority === priority) &&
     (!term || (c.title + '\n' + (c.description || '')).toLowerCase().includes(term)));
-  const inProgress = data.cards.filter(c => c.status === 'doing').length;
-  const waiting = data.cards.filter(c => c.status === 'review').length;
   el('project-count').textContent = loaded ? '全部项目 · ' + data.workspaces.length + ' 个可用' : '全部项目';
-  el('summary').textContent = !loaded ? '未取得全部项目的最新任务。' : filtered
-    ? '共 ' + data.cards.length + ' 项任务，当前显示 ' + visible.length + ' 项。'
-    : data.cards.length ? '共 ' + data.cards.length + ' 项任务 · ' + inProgress + ' 项进行中 · ' + waiting + ' 项待验收'
-    : data.workspaces.length ? '所有项目的任务都在这里。从新建待办开始。' : '请先在 DSH 中创建项目，再新建任务。';
   el('reset').hidden = !filtered;
   const lanes = Object.entries(stages).map(([id,stage]) => {
     const cards = visible.filter(c => c.status === id);
@@ -363,7 +357,7 @@ function addCheck(text = '', done = false, focus = false) {
 }
 function fields() {
   return {
-    title:el('title').value.trim(), description:el('description').value, priority:el('priority').value,
+    title:el('title').value.trim(), description:el('description').value, executionPrompt:el('execution-prompt').value, priority:el('priority').value,
     ...(current ? {status:el('status').value} : {}), sessionId:el('session').value || null, modelSelection:selectedModel(),
     checklist:[...el('checklist').children].map(r => ({text:r.querySelector('[type=text]').value.trim(),done:r.querySelector('[type=checkbox]').checked}))
   };
@@ -402,9 +396,10 @@ function openEditor(c) {
   notice('form-error');
   el('editor-heading').textContent = c ? '任务详情' : '新建任务';
   el('title').value = c?.title || ''; el('description').value = c?.description || '';
+  el('execution-prompt').value = c?.executionPrompt || '';
   el('priority').value = c?.priority || 'normal'; el('status').value = c?.status || 'todo'; el('status').disabled = !c || unavailable || !allowedTargets(c).length;
   for (const opt of el('status').options) opt.disabled = !!c && opt.value !== c.status && !allowedTargets(c).includes(opt.value);
-  for (const id of ['title','description']) el(id).disabled = blockedFields(c);
+  for (const id of ['title','description','execution-prompt']) el(id).disabled = blockedFields(c);
   el('priority').disabled = done || unavailable;
   renderModels(c?.modelSelection || null); renderSessions(c?.sessionId);
   el('checklist').replaceChildren(); (c?.checklist || []).forEach(item => addCheck(item.text,item.done)); updateChecks();
@@ -542,7 +537,7 @@ el('card-form').addEventListener('submit',async e => {
     if (!(await approve(c))) return;
   }
   const changes = c ? Object.fromEntries(Object.entries(value).filter(([key,v]) =>
-    JSON.stringify(v) !== JSON.stringify(key === 'modelSelection' ? c[key] || null : c[key]))) : value;
+    JSON.stringify(v) !== JSON.stringify(key === 'modelSelection' ? c[key] || null : key === 'executionPrompt' ? c[key] || '' : c[key]))) : value;
   const startAfterSave = c?.status === 'todo' && value.status === 'doing';
   if (startAfterSave) {
     if (dispatching) { notice('form-error','正在启动其他任务，请稍后重试。'); return; }

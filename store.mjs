@@ -14,7 +14,7 @@ export class BoardError extends Error {
 }
 
 const fail = (status, message) => { throw new BoardError(status, message); };
-const mutable = ['title', 'description', 'status', 'priority', 'checklist', 'sessionId', 'modelSelection'];
+const mutable = ['title', 'description', 'executionPrompt', 'status', 'priority', 'checklist', 'sessionId', 'modelSelection'];
 const transitions = {
   todo: ['doing'], doing: ['todo', 'review'], review: ['doing', 'done'], done: ['doing'],
 };
@@ -38,7 +38,9 @@ const phaseLabel = {
   preparing: '准备中', submitted: '已登记提交', running: '执行中', waiting: '等待输入或操作',
   failed: '执行失败', canceled: '已取消', finished: '执行结束，待人工验收', uncertain: '待确认执行状态',
 };
-const parseCard = body => ({ modelSelection: null, execution: null, ...JSON.parse(body) });
+// Older v1 rows have no executionPrompt. Normalize only the editable field;
+// the already-frozen execution.prompt and official request ID are never rewritten.
+const parseCard = body => ({ modelSelection: null, execution: null, executionPrompt: '', ...JSON.parse(body) });
 
 function objectFields(value, allowed) {
   if (!value || typeof value !== 'object' ||
@@ -99,22 +101,20 @@ function cleanModelSelection(value) {
     selection.reasoningEffort = modelIdentifier(fields.reasoningEffort, '思考强度', 64);
   return selection;
 }
-function executionPrompt(card) {
-  return [
-    '请执行用户通过任务看板明确启动的任务。完成本轮后说明所做工作、验证结果、仍未解决的问题，交由用户人工验收。',
-    ...(card.execution?.phase === 'finished' ? ['用户明确启动返工或续做，请结合此前交付与下列最新任务要求处理。'] : []),
-    '任务编号：' + card.id,
-    '任务标题：' + card.title,
-    '任务说明：',
-    card.description || '（无额外说明）',
-    '验收清单：',
-    ...(card.checklist.length ? card.checklist.map(item => '- [' + (item.done ? 'x' : ' ') + '] ' + item.text) : ['（无指定项目）']),
-  ].join('\n');
+function buildExecutionPrompt(card) {
+  // Send exactly the text the user entered. Trim only to detect empty sections;
+  // preserve intentional whitespace/newlines in each nonempty field. Do not
+  // add identifiers, labels, checklists, instructions or rework preambles.
+  return [card.title, card.description, card.executionPrompt]
+    .filter(value => typeof value === 'string' && value.trim() !== '')
+    .join('\n\n');
 }
+
 function cleanChanges(fields) {
   const changes = {};
   if (has(fields, 'title')) changes.title = string(fields.title, '标题', 200);
   if (has(fields, 'description')) changes.description = string(fields.description, '说明', 12000, { empty: true, multiline: true, trim: false });
+  if (has(fields, 'executionPrompt')) changes.executionPrompt = string(fields.executionPrompt, '执行 Prompt', 12000, { empty: true, multiline: true, trim: false });
   if (has(fields, 'status')) {
     if (typeof fields.status !== 'string' || !has(transitions, fields.status)) fail(400, '未知的任务状态。');
     changes.status = fields.status;
@@ -140,6 +140,7 @@ function humanEvent(card, next, changed) {
         : `${statusLabel[card.status]} → ${statusLabel[next.status]}`);
   if (changed.includes('title')) parts.push('修改了标题');
   if (changed.includes('description')) parts.push('修改了说明');
+  if (changed.includes('executionPrompt')) parts.push('修改了执行 Prompt');
   if (changed.includes('priority')) parts.push(`优先级改为${priorityLabel[next.priority]}`);
   if (changed.includes('checklist')) parts.push(`更新验收清单（${next.checklist.filter(i => i.done).length}/${next.checklist.length}）`);
   if (changed.includes('sessionId')) parts.push(next.sessionId ? '关联了会话' : '取消了会话关联');
@@ -248,7 +249,7 @@ export class BoardStore {
     if (changes.status && changes.status !== 'todo') fail(400, '新建任务只能从待办开始。');
     return this.#tx(true, () => {
       const now = new Date().toISOString();
-      const card = { id: randomUUID(), description: '', status: 'todo', priority: 'normal', checklist: [], sessionId: null,
+      const card = { id: randomUUID(), description: '', executionPrompt: '', status: 'todo', priority: 'normal', checklist: [], sessionId: null,
                      modelSelection: null, execution: null, ...changes, version: 1, createdAt: now, updatedAt: now };
       this.#db.prepare('INSERT INTO board_cards(id, workspace, body) VALUES (?, ?, ?)').run(card.id, key, JSON.stringify(card));
       const text = '创建任务：待办';
@@ -327,7 +328,7 @@ export class BoardStore {
       this.#ensureAvailableSession(key, id, card.sessionId);
       const now = new Date().toISOString();
       const execution = {
-        id: randomUUID(), phase: 'preparing', prompt: executionPrompt(card),
+        id: randomUUID(), phase: 'preparing', prompt: buildExecutionPrompt(card),
         modelSelection: structuredClone(card.modelSelection), sessionId: card.sessionId,
         createdAt: now, updatedAt: now,
       };

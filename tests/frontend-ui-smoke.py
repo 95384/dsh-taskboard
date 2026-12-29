@@ -100,12 +100,19 @@ def run(top,url):
     q=page.locator
     expect(q(".lane")).to_have_count(4);expect(q(".card")).to_have_count(2)
     expect(q("#project-count")).to_contain_text("全部项目")
+    assert q(".intro").count()==0 and q("#summary").count()==0
+    assert q(".foot").inner_text().startswith("已同步")
+    assert q(".filters #new").count()==1 and q(".filters #refresh").count()==1
+    boxes=[q(x).bounding_box() for x in ("#search","#priority-filter","#new","#refresh")]
+    assert max(b["y"] for b in boxes)-min(b["y"] for b in boxes)<8, boxes
+    assert boxes[2]["x"] < boxes[3]["x"]
+    assert q("#lanes").bounding_box()["y"] < 140, "Removed hero must not leave excess blank space"
     expect(q("#app select#workspace")).to_have_count(0)
     page.click("#new");expect(q("#workspace")).to_have_value("");expect(q("#save")).to_be_disabled()
     page.select_option("#workspace","B");page.select_option("#session","b-session")
     page.select_option("#workspace","A");expect(q("#session")).to_have_value("")
     assert q("#session option").evaluate_all("(opts)=>opts.map(o=>o.value)")==["","a-session"]
-    page.fill("#title","<img onerror=test> 甲任务");page.fill("#description","说明");page.select_option("#priority","high")
+    page.fill("#title","<img onerror=test> 甲任务");page.fill("#description","说明");page.fill("#execution-prompt","执行原文\n\n第二段  ");page.select_option("#priority","high")
     wanted=json.dumps(["fixture-provider","thinker"],separators=(",",":"))
     simple=json.dumps(["fixture-provider","simple"],separators=(",",":"))
     page.select_option("#model",wanted);expect(q("#effort-field")).to_be_visible();page.select_option("#reasoning","high")
@@ -115,6 +122,7 @@ def run(top,url):
     a=q(".card[data-workspace=A]"); b=q(".card[data-id=old-b]")
     expect(a.locator(".card-title")).to_have_text("<img onerror=test> 甲任务")
     expect(a.locator(".card-project")).to_have_text("甲项目"); assert not a.locator("img").count()
+    assert writes[-1][2]["executionPrompt"]=="执行原文\n\n第二段  "
     assert writes[-1][2]["modelSelection"]=={"provider":"fixture-provider","model":"thinker","reasoningEffort":"high"}
     assert executions==[], "Saving a new todo must not execute"
 
@@ -122,7 +130,8 @@ def run(top,url):
     assert len(executions)==1 and executions[0]["workspaceId"]=="A" and len(writes)==1
     assert a.get_attribute("draggable")=="false"
     a.locator(".card-title").click()
-    for name in ("#title","#description","#model","#reasoning","#status","#session","#add-check","#delete"):
+    expect(q("#execution-prompt")).to_have_value("执行原文\n\n第二段  ")
+    for name in ("#title","#description","#execution-prompt","#model","#reasoning","#status","#session","#add-check","#delete"):
         expect(q(name)).to_be_disabled()
     page.click("#cancel")
     # Host ends a matched execution; approval remains strictly manual.
@@ -153,29 +162,32 @@ def run(top,url):
     # Detail status change persists edits first, then starts exact new version.
     page.click("#new");page.select_option("#workspace","B");page.fill("#title","详情开始");page.click("#save")
     detail=page.get_by_role("button",name="详情开始",exact=True);expect(detail).to_be_visible();assert len(executions)==4
-    detail.click();page.select_option("#model",wanted);page.select_option("#reasoning","medium");page.select_option("#status","doing");page.click("#save")
+    detail.click();expect(q("#execution-prompt")).to_have_value("");page.fill("#execution-prompt","更新的 Prompt\n保持换行");page.select_option("#model",wanted);page.select_option("#reasoning","medium");page.select_option("#status","doing");page.click("#save")
     tile=detail.locator("xpath=ancestor::article");expect(tile.locator(".execution-badge")).to_have_text("执行中")
     assert len(executions)==5 and executions[-1]["version"]==2
     assert writes[-1][1]=="PATCH" and "status" not in writes[-1][2]
     assert writes[-1][2]["modelSelection"]["reasoningEffort"]=="medium"
+    assert writes[-1][2]["executionPrompt"]=="更新的 Prompt\n保持换行"
 
     page.select_option("#priority-filter","low");expect(q(".card")).to_have_count(0);page.click("#reset")
     page.fill("#search","乙");expect(q(".card")).to_have_count(1);page.click("#reset")
     expect(q(".card")).to_have_count(4)
     top.set_viewport_size({"width":360,"height":740})
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    for control in ("#search","#priority-filter","#new","#refresh","#sync-indicator"):
+        expect(q(control)).to_be_visible()
     orphan=q(".card[data-workspace=O]"); assert not orphan.locator(".quick").count()
     orphan.locator(".card-title").click();expect(q("#project-unavailable")).to_be_visible();expect(q("#title")).to_be_disabled()
     for name in ("#save","#delete","#open-session","#compose-section"):expect(q(name)).to_be_hidden()
     page.click("#cancel")
-    a.locator(".card-title").click();page.fill("#description","待复制的修改");state["A"][0]["version"]+=1;page.click("#save")
-    expect(q("#form-error")).to_contain_text("重新打开");expect(q("#description")).to_have_value("待复制的修改")
+    a.locator(".card-title").click();page.fill("#execution-prompt","待复制的修改");state["A"][0]["version"]+=1;page.click("#save")
+    expect(q("#form-error")).to_contain_text("重新打开");expect(q("#execution-prompt")).to_have_value("待复制的修改")
     page.click("#cancel");page.click("#confirm-yes")
     a.locator(".card-title").click();page.click("#delete");page.click("#confirm-yes");expect(a).to_have_count(0)
     projects.pop("A");page.click("#refresh");expect(q("#project-count")).to_contain_text("1 个可用")
     page.click("#new");expect(q("#workspace")).to_have_value("B");expect(q("#workspace")).to_be_disabled();page.click("#cancel")
     assert len(executions)==5 and not errors, errors
-    print(f"PASS: global board, model and reasoning, explicit start click/drop/detail, retry/resume, review, scoped sessions, conflict and mobile. {len(writes)} writes, {len(executions)} simulated dispatches (no models).")
+    print(f"PASS: global board, exact execution Prompt field, model and reasoning, explicit start click/drop/detail, retry/resume, review, scoped sessions, conflict and mobile. {len(writes)} writes, {len(executions)} simulated dispatches (no models).")
 
 
 if __name__=="__main__":

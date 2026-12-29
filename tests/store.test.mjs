@@ -29,7 +29,7 @@ test('newest-first listing, defaults, Unicode, independent returned values and p
   assert.equal(two.version, 1);
   assert.equal(two.createdAt, two.updatedAt);
   assert.ok(Number.isFinite(Date.parse(two.createdAt)));
-  assert.deepEqual([two.status, two.description, two.priority, two.checklist, two.sessionId], ['todo', '', 'normal', [], null]);
+  assert.deepEqual([two.status, two.description, two.executionPrompt, two.priority, two.checklist, two.sessionId], ['todo', '', '', 'normal', [], null]);
   const saved = structuredClone(one);
   checklist[0].done = true;
   one.checklist[0].text = '外部篡改';
@@ -253,7 +253,7 @@ test('reads existing v1 DB in place; global workspace identity is from SQL and o
 
   db = new BoardStore(dir);
   const [orphan, known] = db.listAll();
-  assert.deepEqual(known, { ...legacyOne, modelSelection: null, execution: null, workspaceId: 'known-project',
+  assert.deepEqual(known, { ...legacyOne, modelSelection: null, execution: null, executionPrompt: '', workspaceId: 'known-project',
     history: [{ at, text: '创建任务：待办' }, { at, text: '待办 → 进行中' }] });
   assert.equal(orphan.workspaceId, 'removed-project');
   assert.equal(orphan.id, legacyTwo.id);
@@ -266,7 +266,7 @@ test('reads existing v1 DB in place; global workspace identity is from SQL and o
   const started = db.beginExecution('known-project', legacyOne.id, { version: legacyOne.version });
   assert.equal(started.execution.modelSelection, null);
   assert.equal(started.execution.sessionId, legacyOne.sessionId);
-  assert.match(started.execution.prompt, /Old v1 card/);
+  assert.equal(started.execution.prompt, 'Old v1 card\n\nData from prior version');
   assert.deepEqual(started.history.slice(0, -1), known.history);
   assert.equal(legacy.prepare('PRAGMA user_version').get().user_version, 1);
 });
@@ -359,7 +359,7 @@ test('model selection is strict; owner cannot forge execution metadata or bypass
 
 test('execution snapshots canonical task, model and actual route; owner edits cannot change active content; only actual completion reaches review', t => {
   const { db,open } = setup(t);
-  let c = db.create('w', {title:'Task title',description:'Multiline instruction\nCheck output',
+  let c = db.create('w', {title:'Task title',description:'Multiline instruction\nCheck output',executionPrompt:'User-only prompt  \nSecond line',
     checklist:[{text:'First criterion',done:true},{text:'Second criterion',done:false}],sessionId:'s',modelSelection:model});
   c = move(db,c,'doing');
   assert.equal(c.execution,null); // passive/manual legacy state never starts execution
@@ -369,13 +369,12 @@ test('execution snapshots canonical task, model and actual route; owner edits ca
   assert.match(attempt.id,/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/);
   assert.equal(attempt.phase,'preparing');
   assert.deepEqual(attempt.modelSelection,model);
-  for (const value of [c.id,c.title,c.description,'- [x] First criterion','- [ ] Second criterion','人工验收'])
-    assert.ok(attempt.prompt.includes(value),value);
+  assert.equal(attempt.prompt, 'Task title\n\nMultiline instruction\nCheck output\n\nUser-only prompt  \nSecond line');
   blocked(409,()=>start(db,c));
   blocked(409,()=>start(db,c,{retry:true}));
   blocked(409,()=>db.remove('w',c.id,{version:c.version}));
   blocked(409,()=>db.submitForReview('w',c.id,{version:c.version}));
-  for (const patch of [{status:'review'},{title:'new'},{description:'new'},{sessionId:'new'},{checklist:[]},{modelSelection:null}])
+  for (const patch of [{status:'review'},{title:'new'},{description:'new'},{executionPrompt:'changed mid-flight'},{sessionId:'new'},{checklist:[]},{modelSelection:null}])
     blocked(409,()=>db.update('w',c.id,{version:c.version,...patch}));
   c = db.update('w',c.id,{version:c.version,priority:'high',modelSelection:model,title:c.title});
   assert.deepEqual(c.execution,attempt);
@@ -408,10 +407,11 @@ test('execution snapshots canonical task, model and actual route; owner edits ca
   assert.match(c.history.at(-1).text,/人工验收通过/);
   blocked(409,()=>start(reopened,c));
   c = move(reopened,c,'doing');
+  c=reopened.update('w',c.id,{version:c.version,executionPrompt:'New rework prompt'});
   const rework=start(reopened,c);
   assert.notEqual(rework.execution.id,attempt.id);
-  assert.match(rework.execution.prompt,/返工或续做/);
-  assert.match(rework.history.at(-2).text,/人工重新打开/);
+  assert.equal(rework.execution.prompt, 'Task title\n\nMultiline instruction\nCheck output\n\nNew rework prompt');
+  assert.match(rework.history.at(-3).text,/人工重新打开/);
 });
 
 test('execution binds an immutable session, stays workspace-scoped and excludes simultaneous board jobs in same session', t => {
@@ -458,14 +458,14 @@ test('definite failure and cancellation stay doing; explicit retry creates fresh
   blocked(409,()=>db.update('w',c.id,{version:c.version,status:'review'}));
   blocked(409,()=>db.update('w',c.id,{version:c.version,sessionId:'other'}));
   blocked(409,()=>phase(db,c,'finished'));
-  c=db.update('w',c.id,{version:c.version,title:'Corrected',modelSelection:null});
+  c=db.update('w',c.id,{version:c.version,title:'Corrected',executionPrompt:'Retry exactly this',modelSelection:null});
   assert.deepEqual(c.execution.modelSelection,model);
   const retried=start(db,c,{retry:true});
   assert.notEqual(retried.execution.id,old);
   assert.equal(retried.execution.modelSelection,null);
   assert.equal(retried.execution.actualModelSelection,undefined);
   assert.equal(retried.execution.turn,undefined);
-  assert.match(retried.execution.prompt,/Corrected/);
+  assert.equal(retried.execution.prompt,'Corrected\n\nRetry exactly this');
   assert.ok(retried.history.some(event=>event.text.includes(old)));
   blocked(409,()=>db.setExecutionPhase('w',c.id,old,'finished'));
   blocked(409,()=>db.claimSubmission('w',c.id,old));
@@ -580,4 +580,76 @@ test('two independent writers racing start and claim cannot both win',async t=>{
   assert.equal(winner.execution.id,identity);
   assert.equal(winner.version,4);
   assert.equal(winner.history.length,4);
+});
+
+
+test('execution Prompt is optional; send only the nonempty user text fields separated by one blank line', t => {
+  const {db}=setup(t);
+  const title='Check project', cases=[
+    [{}, title],
+    [{description:'description'}, title+'\n\ndescription'],
+    [{executionPrompt:'instructions'}, title+'\n\ninstructions'],
+    [{description:'description',executionPrompt:'instructions'}, title+'\n\ndescription\n\ninstructions'],
+    [{description:' \t\n',executionPrompt:' \n'}, title],
+    [{description:'  keep edges  ',executionPrompt:'line 1\nline 2  '},title+'\n\n  keep edges  \n\nline 1\nline 2  '],
+    [{description:' \n',executionPrompt:'只读检查'},title+'\n\n只读检查'],
+  ];
+  for(const [fields,expected] of cases){
+    let c=db.create('w',{title,...fields,checklist:[{text:'Never send this checklist',done:false}]});
+    assert.equal(c.execution,null);
+    assert.equal(c.executionPrompt,fields.executionPrompt??'');
+    c=start(db,c);
+    assert.equal(c.execution.prompt,expected);
+    assert.equal(c.checklist[0].text,'Never send this checklist');
+  }
+  const c=db.create('w',{title,executionPrompt:'exact input  \n'});
+  for(const bad of [null,true,{},[],12,'x'.repeat(12001),'bad\u0000']){
+    blocked(400,()=>db.create('w',{title,executionPrompt:bad}));
+    blocked(400,()=>db.update('w',c.id,{version:c.version,executionPrompt:bad}));
+  }
+  assert.deepEqual(db.update('w',c.id,{version:c.version,executionPrompt:c.executionPrompt}),c);
+  const updated=db.update('w',c.id,{version:c.version,executionPrompt:''});
+  assert.equal(updated.executionPrompt,'');
+  assert.match(updated.history.at(-1).text,/修改了执行 Prompt/);
+  assert.equal(start(db,updated).execution.prompt,title);
+});
+
+test('v1.0.3 frozen dispatch survives v1.0.4 load and same-ID explicit recovery unchanged', t => {
+  const {dir,db,open}=setup(t);
+  let a=db.create('w',{title:'Old active card',description:'Old description',sessionId:'same-session',modelSelection:model});
+  const draft=db.create('w',{title:'Old unsent draft',description:'Plain text',checklist:[{text:'Keep checklist',done:false}]});
+  a=claim(db,resolveModel(db,start(db,a)));
+  a=phase(db,a,'uncertain','Simulated crash');
+  const oldPrompt='请执行用户通过任务看板明确启动的任务。\n任务编号：'+a.id+'\n任务标题：Old active card\n任务说明：Old description';
+  db.close();
+  // Recreate the exact on-disk shape from the old v1.0.3 schema: no new
+  // editable field and an already-dispatched immutable legacy payload.
+  const raw=new DatabaseSync(join(dir,'board.sqlite'));
+  for(const [id,isActive] of [[a.id,true],[draft.id,false]]){
+    const row=JSON.parse(raw.prepare('SELECT body FROM board_cards WHERE id=?').get(id).body);
+    delete row.executionPrompt;
+    if(isActive)row.execution.prompt=oldPrompt;
+    raw.prepare('UPDATE board_cards SET body=? WHERE id=?').run(JSON.stringify(row),id);
+  }
+  const before=raw.prepare('SELECT * FROM board_cards ORDER BY id').all();
+  const beforeHistory=raw.prepare('SELECT * FROM board_events ORDER BY seq').all();
+  const restored=open();
+  let active=restored.list('w').find(c=>c.id===a.id);
+  const unsent=restored.list('w').find(c=>c.id===draft.id);
+  assert.equal(active.executionPrompt,'');assert.equal(unsent.executionPrompt,'');
+  assert.equal(active.execution.id,a.execution.id);
+  assert.equal(active.execution.prompt,oldPrompt);
+  assert.deepEqual(raw.prepare('SELECT * FROM board_cards ORDER BY id').all(),before);
+  assert.deepEqual(raw.prepare('SELECT * FROM board_events ORDER BY seq').all(),beforeHistory);
+  assert.equal(raw.prepare('PRAGMA user_version').get().user_version,1);
+  raw.close();
+  active=resume(restored,active);
+  assert.equal(active.execution.id,a.execution.id);
+  assert.equal(active.execution.prompt,oldPrompt);
+  active=claim(restored,active);
+  assert.equal(active.execution.prompt,oldPrompt);
+  assert.equal(active.execution.submittedAt,a.execution.submittedAt);
+  const draftExecution=start(restored,unsent);
+  assert.equal(draftExecution.execution.prompt,'Old unsent draft\n\nPlain text');
+  assert.equal(draftExecution.checklist[0].text,'Keep checklist');
 });

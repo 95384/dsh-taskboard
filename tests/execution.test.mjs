@@ -49,7 +49,7 @@ function fixture(t){
 }
 test('explicit start binds real session fixture, applies local selection, deduplicates, verifies waiting/review and rework',async t=>{
  const {store,engine,calls,sessions,agents}=fixture(t);
- let c=store.create('w',{title:'Test',description:'Work',modelSelection:selected});
+ let c=store.create('w',{title:'Test',description:'Work',executionPrompt:'Use exact text  ',checklist:[{text:'Do not send this',done:false}],modelSelection:selected});
  assert.equal(calls.length,0);
  await engine.synchronize();assert.equal(calls.length,0);
  const first=engine.start('w',c.id,{version:c.version});
@@ -58,6 +58,7 @@ test('explicit start binds real session fixture, applies local selection, dedupl
  assert.equal(c.execution.phase,'submitted');assert.deepEqual(c.execution.actualModelSelection,selected);
  assert.equal(calls.length,1);assert.equal(calls[0].requestId,c.execution.id);
  assert.equal(calls[0].sessionId,c.sessionId);
+ assert.deepEqual(calls[0].content,[{type:'text',text:'Test\n\nWork\n\nUse exact text  '}]);
  const s=sessions.get(c.sessionId),a=agents.get(c.sessionId);
  a.status='running';
  const data=log(c.execution.id).map((x,i)=>({...x,seq:i}));
@@ -67,10 +68,11 @@ test('explicit start binds real session fixture, applies local selection, dedupl
  s.events.push(...data.slice(4));engine.onSessionEvent(s,data.at(-1));a.status='idle';
  c=store.list('w')[0];assert.equal(c.status,'review');assert.equal(c.execution.phase,'finished');
  const old=c.execution.id,sessionId=c.sessionId;
- c=store.update('w',c.id,{version:c.version,status:'doing'});
+ c=store.update('w',c.id,{version:c.version,status:'doing',executionPrompt:'New user instruction'});
  assert.equal(calls.length,1);
  c=await engine.start('w',c.id,{version:c.version});
  assert.equal(calls.length,2);assert.notEqual(c.execution.id,old);assert.equal(c.sessionId,sessionId);
+ assert.deepEqual(calls[1].content,[{type:'text',text:'Test\n\nWork\n\nNew user instruction'}]);
 });
 test('unavailable route does not send; retry is explicit',async t=>{
  const {store,engine,calls,disableModel}=fixture(t);

@@ -145,13 +145,15 @@ test('real official DSH Desktop authentication: fixed create/patch/delete via fo
   const f=(target,method,body,headers=APP_HEADERS)=>forward(origin,privateCredential,target,method,body,headers);
   assert.equal((await f(statePath,'GET',undefined)).status,200);
   assert.equal(store.list('wa').length,0);
-  const created=await f(cardsPath,'POST',first,{...APP_HEADERS,'Cookie':'renderer-nonce=ignored'});
+  const created=await f(cardsPath,'POST',{...first,executionPrompt:'Only user text  \nsecond line'},{...APP_HEADERS,'Cookie':'renderer-nonce=ignored'});
   assert.equal(created.status,201,JSON.stringify(created.data));
   const card=created.data;
   assert.equal(card.title,first.title);
-  const changed=await f(itemPath(card.id),'PATCH',{version:card.version,title:'Desktop updated',status:'doing'});
+  assert.equal(card.executionPrompt,'Only user text  \nsecond line');
+  const changed=await f(itemPath(card.id),'PATCH',{version:card.version,title:'Desktop updated',executionPrompt:'Updated instructions',status:'doing'});
   assert.equal(changed.status,200,JSON.stringify(changed.data));
   assert.equal(changed.data.title,'Desktop updated');
+  assert.equal(changed.data.executionPrompt,'Updated instructions');
   const saved=store.list('wa');
   const invalid=[ // direct-to-Host, not privileged Electron IPC
     ['missing marker',{cookie:privateCredential}],

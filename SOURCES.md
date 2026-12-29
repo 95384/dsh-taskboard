@@ -26,3 +26,8 @@
 - `@deepseek-ai/dsh-agent`：会话模型选择、inbox claimed/discarded、paused/resumed 原生事件；不修改全局默认模型。
 - `@deepseek-ai/dsh-session` 及 `@deepseek-ai/dsh-session-query`：官方可靠日志与请求头、用户输入、助手响应、turn/end 结束原因。被动核验不激活会话。
 - 产品参考仍使用 cloader/dsh-taskboard 与 Alma 公开工作流的“任务派发 / 待人验收 / 复用会话返工”概念；全部实现自行编写，不引入其代码。
+
+
+## v1.0.4 精简实际发送文本
+
+依据用户确认的交互「实际 Prompt = 标题 + 任务描述 + 执行 Prompt」自主实现独立字段及纯文本合成。未引入参考仓库代码。官方模型调用、请求编号和会话状态机制保持 v1.0.3。
