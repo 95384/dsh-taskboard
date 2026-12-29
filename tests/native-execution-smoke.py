@@ -2,7 +2,7 @@
 No real provider/model calls; the one-off test profile disables built-in network
 adapters and enables only a local test adapter. Install real DSH 0.4.0-rc.1,
 playwright/Chromium; set DSH_TEST_CLI and CHROMIUM_PATH, then run:
-  python tests/native-execution-smoke.py /path/to/dsh-taskboard-studio-1.0.11.tgz
+  python tests/native-execution-smoke.py /path/to/dsh-taskboard-studio-1.0.12.tgz
 """
 import os, sys, re, socket, time, json, signal, subprocess, tempfile, uuid, shutil, hashlib
 from pathlib import Path
@@ -279,7 +279,13 @@ def compact_card_geometry(board,page,record,baselines):
     finally:
         page.set_viewport_size(original)
 
+def assert_no_card_execute(tile):
+    assert not tile.locator('.execute-action').count(),'Board card still contains an execution shortcut'
+    for label in ['开始执行','重试执行','恢复核验','填写修改意见']:
+        assert not tile.get_by_role('button',name=re.compile('^'+label+'(?:：|$)')).count(),f'Unexpected card action: {label}'
+
 def assert_collapsed(board,tile):
+    assert_no_card_execute(tile)
     expect(tile).to_have_attribute('data-expanded','false')
     expect(tile.locator('.card-title')).to_have_attribute('aria-expanded','false')
     assert tile.locator('.card-title').get_attribute('aria-controls')==tile.locator('.card-body').get_attribute('id')
@@ -295,6 +301,7 @@ def assert_collapsed(board,tile):
     expect(board.locator('#editor')).not_to_be_visible()
 
 def assert_expanded(board,tile):
+    assert_no_card_execute(tile)
     expect(tile).to_have_attribute('data-expanded','true')
     expect(tile.locator('.card-title')).to_have_attribute('aria-expanded','true')
     expect(tile.locator('.card-body')).to_be_visible()
@@ -321,9 +328,17 @@ def detail(board,title):
     expect(board.locator('#editor')).not_to_be_visible()
     expect(board.locator('#detail .detail-status')).to_be_visible()
     assert not board.locator('#detail').get_by_role('heading',name='任务流转',exact=True).count()
-    for selector in ['#detail-stages','#detail-transition-actions','#detail-phase','#detail-cancel-execution','#detail-execute']:
+    for selector in ['#detail-stages','#detail-transition-actions','#detail-phase','#detail-cancel-execution']:
         assert not board.locator(selector).count(),f'Removed detail task-flow control still exists: {selector}'
     return board.locator('#detail')
+
+def open_detail_execute(board,title,label='开始执行'):
+    detail(board,title)
+    action=board.locator('#detail-execute')
+    expect(action).to_be_visible()
+    expect(action).to_have_text(label)
+    action.click()
+    expect(board.locator('#detail')).to_be_visible()
 
 def expansion_acceptance(board,page,record,log):
     title=record['title'];tile=task_card(board,title)
@@ -371,6 +386,8 @@ def expansion_acceptance(board,page,record,log):
         # Only the explicit button now opens task detail.
         detail(board,title)
         expect(board.locator('#detail .detail-status')).to_have_text('待办')
+        expect(board.locator('#detail-execute')).to_have_text('开始执行')
+        expect(board.locator('#detail-execute')).to_be_visible()
         expect(board.locator('#feedback-approve')).not_to_be_visible()
         expect(board.locator('#detail-prompt')).to_be_visible()
         assert not board.locator('#detail-description').count()
@@ -407,9 +424,9 @@ def board_action(board,title,selector=None,label=None):
     expect(action).to_be_visible()
     action.click()
 
-def start(board,title):
-    board_action(board,title,selector='.execute-action')
-    expect(board.locator('#detail')).not_to_be_visible()
+def start(board,title,label='开始执行'):
+    open_detail_execute(board,title,label)
+    close_detail(board)
 
 def no_review_shortcuts(board,title):
     tile=expand(board,title)
@@ -447,6 +464,7 @@ def assert_handoff(board,page,record,expected):
     c=await_field(page,title,lambda c:any(x.get('attemptId')==attempt for x in c.get('handoffs',[])))
     actual=next(x for x in c['handoffs'] if x['attemptId']==attempt)
     expect(board.locator('#detail .detail-status')).to_have_text({'todo':'待办','doing':'进行中','review':'待验收','done':'已完成'}[c['status']],timeout=15000)
+    if c['status'] in ('review','done'):expect(board.locator('#detail-execute')).not_to_be_visible()
     assert actual['text']==want,(actual,want)
     assert actual['sessionId']==record['sessionId'] and actual['turn']==record['execution']['turn']
     message=board.locator('#detail-messages .chat-message[data-role="assistant"]').filter(has_text=summary_heading(want))
@@ -485,12 +503,16 @@ def acceptance(browser,origin,login,log):
         page.evaluate("(msg)=>window.postMessage(msg,location.origin)",{'type':'board-execute','workspaceId':card['workspaceId'],'cardId':card['id'],'version':card['version']})
         page.wait_for_timeout(250)
         assert read_calls(log)==before,'Untrusted bridge event issued a request'
-        # Expanded-card quick action must issue exactly the intended start,
-        # without bubbling to a toggle or opening the detail dialog.
+        # Card expansion never renders model execution shortcuts. The
+        # explicit detail Start button alone issues the intended run, while
+        # preserving the detail and its read-only official completion state.
         first_tile=expand(board,first)
-        first_tile.locator('.execute-action').click()
-        expect(board.locator('#detail')).not_to_be_visible()
+        assert_no_card_execute(first_tile)
+        open_detail_execute(board,first)
         done=await_card(page,first,'finished')
+        expect(board.locator('#detail .detail-status')).to_have_text('待验收',timeout=15000)
+        expect(board.locator('#detail-execute')).not_to_be_visible()
+        close_detail(board)
         expect(first_tile.locator('.execution-badge')).to_have_text('待验收',timeout=15000)
         assert_expanded(board,first_tile)
         assert done['status']=='review' and done['sessionId']
@@ -563,7 +585,7 @@ def acceptance(browser,origin,login,log):
         assert detaildone['status']=='review' and len(detailcalls)==1
         verify_message(attestations,detaildone,detailcalls[0],detailtitle)
         detaildone=assert_handoff(board,page,detaildone,detailtitle)
-        print('PASS: detail has no task-flow controls, editor only changes metadata, board start dispatches once.',flush=True)
+        print('PASS: detail-only Start plus read-only status; no old task-flow controls, editor only changes metadata, explicit detail Start dispatches once.',flush=True)
         # Review cards expose no approval/rework shortcuts. Dragging to done
         # only opens the detail approval; it cannot mutate the status itself.
         board.locator('#refresh').click()
@@ -660,7 +682,7 @@ def acceptance(browser,origin,login,log):
         close_detail(board)
         assert len(calls_body(log,feedback2))==1
         assert card_of(page,detailtitle)['description']==LEGACY_DESC+' detail'
-        start(board,detailtitle)
+        start(board,detailtitle,label='重试执行')
         recovered=await_new_attempt(page,detailtitle,reworkfailed['execution']['id'],'finished')
         assert recovered['sessionId']==reworkfailed['sessionId'] and recovered['status']=='review'
         assert recovered['execution']['kind']=='rework' and recovered['execution']['feedbackId']==reworkfailed['execution']['feedbackId']
@@ -692,7 +714,7 @@ def acceptance(browser,origin,login,log):
         raw_doing=api_write(page,reopened,'',{'version':reopened['version'],'status':'doing'},'PATCH')
         assert raw_doing['status']==409,raw_doing
         expect(board.locator('.lane[data-status="todo"]').locator('article[data-id="'+reopened['id']+'"]')).to_be_visible(timeout=15000)
-        # Both the new TODO Start control and a TODO→doing drag only open
+        # Both the reopened TODO detail Start and a TODO→doing drag only open
         # feedback. They must cause no board write (not merely no model call)
         # and leave the same prior attempt, version, and TODO status.
         reopen_writes=[]
@@ -701,7 +723,7 @@ def acceptance(browser,origin,login,log):
                 reopen_writes.append((req.method,req.url.split('/studio-taskboard-api/')[1].split('?')[0]))
         page.on('request',captured_write)
         try:
-            board_action(board,first,label='开始执行')
+            open_detail_execute(board,first)
             expect(board.locator('#detail')).to_be_visible()
             expect(board.locator('#detail-feedback')).to_be_focused()
             expect(board.locator('#detail .detail-status')).to_have_text('待办')
@@ -725,7 +747,7 @@ def acceptance(browser,origin,login,log):
             assert read_calls(log)==reopen_calls
         finally:
             page.remove_listener('request',captured_write)
-        print('PASS: reopen button done→todo preserves original conversation/attempt/logs; start click and drag→doing only open feedback; blank input disabled, no board write or model dispatch.',flush=True)
+        print('PASS: reopen button done→todo preserves original conversation/attempt/logs; detail Start and drag→doing only open feedback; blank input disabled, no board write or model dispatch.',flush=True)
         feedback3='Please adjust the tone for a concise handoff.'
         send_feedback(board,feedback3)
         revived=await_new_attempt(page,first,reopened['execution']['id'],'finished')
@@ -781,7 +803,7 @@ def acceptance(browser,origin,login,log):
         expect(board.get_by_role('button',name=failed,exact=True)).to_be_visible()
         assert len(calls_for(log,failed))==1
         assert card_of(page,failed)['description']==LEGACY_DESC+' retry'
-        start(board,failed)
+        start(board,failed,label='重试执行')
         retried=await_card(page,failed,'finished')
         retrycalls=calls_for(log,failed)
         assert retried['sessionId']==unsuccessful['sessionId'] and retried['execution']['id']!=unsuccessful['execution']['id']
@@ -802,6 +824,7 @@ def acceptance(browser,origin,login,log):
         detail(board,waiting)
         expect(board.locator('#detail .detail-status')).to_have_text('进行中')
         expect(board.locator('#detail .detail-phase')).to_contain_text('等待',timeout=15000)
+        expect(board.locator('#detail-execute')).not_to_be_visible()
         assert not board.locator('#intervention-note').count()
         assert pending['execution']['phase']=='waiting' and pending['status']=='doing'
         expect(board.locator('#detail .detail-phase')).to_contain_text('等待')
@@ -924,7 +947,7 @@ def run(tgz):
                         assert still_todo['status']=='todo' and still_todo['execution']['phase']=='finished'
                         restart_writes=[]
                         page.on('request',lambda req:restart_writes.append(req.method) if '/studio-taskboard-api/' in req.url and req.method!='GET' else None)
-                        board_action(board,still_todo['title'],label='开始执行')
+                        open_detail_execute(board,still_todo['title'])
                         expect(board.locator('#detail-feedback')).to_be_focused()
                         expect(board.locator('#detail .detail-status')).to_have_text('待办')
                         assert card_of(page,still_todo['title'])['version']==still_todo['version']
@@ -938,4 +961,4 @@ def run(tgz):
                 verify_official_user_messages(base,attestations)
             finally:browser.close()
 
-if __name__=='__main__':run(Path(sys.argv[1] if len(sys.argv)>1 else ROOT/'dsh-taskboard-studio-1.0.11.tgz').resolve())
+if __name__=='__main__':run(Path(sys.argv[1] if len(sys.argv)>1 else ROOT/'dsh-taskboard-studio-1.0.12.tgz').resolve())

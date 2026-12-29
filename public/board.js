@@ -150,8 +150,7 @@ function controlState() {
   el('save').disabled = blocked || !editorWorkspace();
   el('delete').disabled = blocked || active(current);
   el('open-session').disabled = blocked;
-  for (const b of document.querySelectorAll('.quick')) b.disabled = loading || changing || !loaded ||
-    (b.classList.contains('execute-action') && !!dispatching);
+  for (const b of document.querySelectorAll('.quick')) b.disabled = loading || changing || !loaded;
   el('lanes').setAttribute('aria-busy', String(loading || changing));
   controlDetail();
 }
@@ -314,10 +313,7 @@ function renderCard(c) {
     const open = btn('','quick session-link',() => sendOpen(c),'open');
     open.title = '打开会话'; open.setAttribute('aria-label','打开会话：'+c.title); actions.append(open);
   }
-  if (act && (!act.rework || c.status==='todo')) {
-    const advance = btn(isPending(c) ? '正在处理…' : act.label,'quick execute-action',() => execute(c));
-    advance.append(icon('arrow')); advance.setAttribute('aria-label',act.label+'：'+c.title); actions.append(advance);
-  } else if (!act && c.status!=='review' && allowedTargets(c).includes(stage.next)) {
+  if (!act && c.status!=='review' && allowedTargets(c).includes(stage.next)) {
     const advance = btn(stage.action,'quick',() => move(c,stage.next));
     advance.append(icon(c.status === 'review' ? 'check' : 'arrow'));
     advance.setAttribute('aria-label',stage.action+'：'+c.title); actions.append(advance);
@@ -628,6 +624,7 @@ function controlDetail() {
   el('detail-close').disabled=changing;
   el('detail-edit').disabled=blocked;
   el('detail-open-session').disabled=blocked;
+  el('detail-execute').disabled=blocked||!!dispatching;
   el('detail-feedback').disabled=!permitted||changing;
   el('feedback-send').disabled=blocked||!!dispatching||!canRework(c)||!el('detail-feedback').value.trim();
   el('feedback-approve').hidden=!canApprove(c);
@@ -640,13 +637,17 @@ function renderDetail() {
   if (!c) {
     el('detail-title').textContent='任务不可用'; el('detail-missing').hidden=false;
     el('detail-sections').hidden=true; el('detail-edit').hidden=true;
-    el('detail-open-session').hidden=true;
+    el('detail-open-session').hidden=true; el('detail-execute').hidden=true;
     detailSignature=''; controlDetail(); return;
   }
   el('detail-missing').hidden=true; el('detail-sections').hidden=false;
-  const permitted=editable(c), phase=c.execution?.phase, eligible=canRework(c);
+  const permitted=editable(c), phase=c.execution?.phase, eligible=canRework(c), act=executionAction(c);
   el('detail-edit').hidden=!permitted;
   el('detail-open-session').hidden=!insideHarness||!permitted||!c.sessionId||!scopedSessions(c.workspaceId).some(s=>s.id===c.sessionId);
+  const executeButton=el('detail-execute');
+  executeButton.hidden=!insideHarness||!act;
+  executeButton.textContent=isPending(c)?'正在处理…':act?.label||'';
+  executeButton.title=act?.rework?'先填写新的修改意见，不会直接开始执行':act?.resume?'核验原有执行，不自动重发':act?.retry?'明确重试此任务':'发送任务并开始执行';
   const signature=JSON.stringify([c.id,c.version,c.workspaceTitle,c.workspaceAvailable,modelLabel(c.modelSelection),isPending(c),permitted,eligible]);
   if (signature===detailSignature) { controlDetail(); return; }
   detailSignature=signature;
@@ -710,6 +711,7 @@ async function closeDetail(action) {
 el('detail-close').addEventListener('click',()=>void closeDetail());
 el('detail').addEventListener('cancel',e=>{e.preventDefault();void closeDetail();});
 el('detail-edit').addEventListener('click',()=>{const c=detailCard();if(editable(c))openEditor(c);});
+el('detail-execute').addEventListener('click',()=>{const c=detailCard();if(c)execute(c);});
 el('detail-open-session').addEventListener('click',()=>{const c=detailCard();if(c)void closeDetail(()=>sendOpen(c));});
 // Actual exchange only; old annotation/audit history remains separate and unchanged.
 function renderMessages(c) {

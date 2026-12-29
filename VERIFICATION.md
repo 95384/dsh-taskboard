@@ -1,3 +1,51 @@
+# v1.0.12 详情内执行入口
+
+开发前读取 GitHub 固定提交 `8a1d36148ca7568a101135dae7dd7384a7c075c4`（v1.0.11），
+与上一交付 31/31 文件逐字节一致。本版仅调整前端开始、重试、恢复核验等入口的位置；
+不改执行服务、存储、数据库 schema、状态迁移或任何派发内容。
+
+## 本版测试
+
+独立 Linux x64 云端、Node.js 24.24.0、官方 DSH npm 0.4.0-rc.1、Chromium；
+临时 profile/工作区和本地确定性合成模型，不使用用户实际数据或外部模型。
+
+- Node 回归 **59/59**，官方 Desktop HTTP 认证 **3/3**。执行与存储层保持原样，
+  状态、返工、精确消息、原会话、去重、权限限制全部原回归通过。
+- Markdown Chromium **通过**：危险 HTML、链接、图片不执行，零外部请求。
+
+- 隔离 Chromium UI fixture **PASS（退出码 0，18 次 HTTP 写入、5 次成功模拟派发，
+  另外一次故意的启动失败，无真实模型）**。卡片无开始/重试/恢复/填写意见快捷；
+  详情执行 Prompt 区依法显示动作，运行/待验收隐藏；明确启动、重试、恢复核验和错误提示均可访问。
+  保存模型不可用时显示详情错误、零 bridge 调用；模拟延迟忙状态禁用重复点击；故意失败后保留待办、
+  显示详情错误，按钮恢复可明确重试。首次待办拖动仍直接启动；已执行的重开待办从详情点击开始或
+  拖动只聚焦反馈，原验收、返工、取消、卡片布局、原始 Prompt 及搜索完整回归。
+
+- 正式官方 DSH 0.4.0-rc.1 + Chromium，安装确切最终 v1.0.12 TGZ 后完整测试 **PASS（退出码 0）**。
+  展开及折叠卡确实无执行快捷；详情普通开始与两次真实本地合成失败重试成功，首次派发后详情保持打开，
+  正常待验收/真实等待时按钮隐藏；不恢复旧状态流转区。拖入进行中仍真实首次派发，完成重开回待办，
+  详情开始和拖动只聚焦意见，监听零写入、零额外模型；提交意见才在原会话新请求，真实完成后待验收。
+  重启数据、会话和日志保持；10 条独立官方持久化 user/message 每 UUID 一次、逐字精确，
+  无旧描述、无额外模板；安全 Markdown、正常验收/返工/失败重试、等待与真实取消全部回归通过。
+  断线恢复核验入口在上面的 Chromium fixture 验证，本次未特意在正式宿主构造真实断线；
+  未测试用户真实 Windows Electron 壳。无外部模型调用和费用。
+
+包校验：最终 TGZ 的 17/17 运行文件与源码逐字一致，SHA1
+`a692d7c762534bb0c378c8d9743a979c30546aad`。
+
+## 复验本版
+
+```sh
+node --test tests/store.test.mjs tests/host-policy.test.mjs tests/client-execution.test.mjs tests/execution.test.mjs
+npm pack --ignore-scripts
+python tests/markdown-render-smoke.py
+python tests/frontend-ui-smoke.py
+python tests/native-execution-smoke.py ./dsh-taskboard-studio-1.0.12.tgz
+```
+
+正式 Desktop HTTP 专项与测试环境准备见之前版本记录。以下是上一版历史验证。
+
+---
+
 # v1.0.11 重新打开返回待办
 
 开发前读取 GitHub 固定提交 `a04dabfaef73a17c7ee72446d38690d4a62e4ddb`（v1.0.10），

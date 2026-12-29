@@ -27,7 +27,7 @@ def run(top,url):
     projects={"A":"甲项目","B":"乙项目"}
     state={"A":[],"B":[],"O":[]}
     sessions={"A":"a-session","B":"b-session"}
-    writes=[]; executions=[]; reworks=[]; errors=[]; opens=[]; failure={"rework":None}
+    writes=[]; executions=[]; reworks=[]; errors=[]; opens=[]; failure={"rework":None,"bridge":None};bridge_errors=[]
     top.on("pageerror",lambda exc: errors.append(str(exc)))
     def card(wid,cid,**values):
         return {"id":cid,"workspaceId":wid,"workspaceTitle":projects.get(wid,"已移除项目"),
@@ -100,6 +100,9 @@ def run(top,url):
                 {"id":"simple","title":"No reasoning fixture"}]}],"defaultSelection":{"provider":"fixture-provider","model":"simple"}}
         if kind=="board-execute":
             wid=msg["workspaceId"]; c=next(c for c in state[wid] if c["id"]==msg["cardId"]);assert c["version"]==msg["version"]
+            if failure["bridge"]=="error":
+                failure["bridge"]=None;bridge_errors.append(dict(msg))
+                return {"type":"board-execution","workspaceId":wid,"cardId":c["id"],"phase":"error","error":"模拟启动失败，请重试"}
             phase=(c.get("execution") or {}).get("phase")
             assert bool(msg.get("retry"))==(phase in ("failed","canceled"))
             assert bool(msg.get("resume"))==(phase in ("preparing","uncertain"))
@@ -115,6 +118,7 @@ def run(top,url):
     window.addEventListener('message',async e=>{
       if(e.origin!==location.origin||e.source!==document.querySelector('iframe').contentWindow)return;
       if(e.data.type==='board-execute')e.source.postMessage({type:'board-execution',workspaceId:e.data.workspaceId,cardId:e.data.cardId,phase:'busy'},e.origin);
+      if(e.data.type==='board-execute')await new Promise(r=>setTimeout(r,500));
       const r=await window.fixtureBridge(e.data);if(r)e.source.postMessage(r,e.origin);
     });
     </script>"""
@@ -132,7 +136,7 @@ def run(top,url):
     def view_card(tile):
         expand(tile);tile.locator(".card-detail").click()
         expect(q("#detail")).to_be_visible();expect(q("#editor")).to_be_hidden()
-        for selector in ("#status-title","#detail-stages","#detail-transition-actions","#detail-execute","#detail-cancel-execution","#detail-state-evidence"):
+        for selector in ("#status-title","#detail-stages","#detail-transition-actions","#detail-cancel-execution","#detail-state-evidence"):
             assert q(selector).count()==0
         assert q("#detail .detail-status").count()==1
         assert q("#detail .detail-kicker").all_text_contents()==["01 / 任务内容","02 / 协作记录"]
@@ -211,7 +215,17 @@ def run(top,url):
     assert legacy_description not in legacy.inner_text()
     view_card(legacy);expect(q("#detail-prompt")).to_have_text("历史保留的执行Prompt关键词")
     close_detail();legacy.locator(".card-title").click();expect(legacy).to_have_attribute("data-expanded","false")
-    page.click("#reset");base_writes=len(writes)
+    page.click("#reset")
+    # A saved model no longer available must be rejected inside detail, no native dispatch.
+    state["B"][0]["modelSelection"]={"provider":"missing-provider","model":"missing-model"}
+    state["B"][0]["version"]+=1;page.click("#refresh")
+    expand(legacy);expect(legacy.locator(".model-label")).to_contain_text("missing-model")
+    view_card(legacy);expect(q("#detail-execute")).to_have_text("开始执行");page.click("#detail-execute")
+    expect(q("#detail-error")).to_contain_text("当前不可用")
+    assert not executions and not bridge_errors and state["B"][0]["status"]=="todo"
+    close_detail();legacy.locator(".card-title").click()
+    state["B"][0]["modelSelection"]=None;state["B"][0]["version"]+=1;page.click("#refresh")
+    base_writes=len(writes)
     page.click("#new");expect(q("#workspace")).to_have_value("");expect(q("#save")).to_be_disabled();expect(q("#status")).to_be_disabled();expect(q("#status")).to_have_value("todo")
     page.select_option("#workspace","B");page.select_option("#session","b-session")
     page.select_option("#workspace","A");expect(q("#session")).to_have_value("")
@@ -256,12 +270,22 @@ def run(top,url):
     assert q("#detail").bounding_box()["width"]>750 and not q("#detail img").count()
     close_detail();expect(a).to_have_attribute("data-expanded","true")
     # Attempting to drag a real action button must not run it or open/collapse a card.
-    a.locator(".execute-action").drag_to(q("[data-status=doing]"))
+    assert not q(".card .execute-action").count()
+    a.locator(".card-detail").drag_to(q("[data-status=doing]"))
     expect(q("[data-status=todo] .card[data-workspace=A]")).to_have_count(1)
     expect(q("#detail")).to_be_hidden();expect(a).to_have_attribute("data-expanded","true")
     assert not executions and len(writes)==base_writes+1
-    a.locator(".execute-action").click();expect(a.locator(".execution-badge")).to_have_text("执行中")
-    expect(q("#detail")).to_be_hidden()
+    view_card(a);expect(q("#detail-execute")).to_have_text("开始执行")
+    failure["bridge"]="error"
+    page.click("#detail-execute");expect(q("#detail-execute")).to_be_disabled()
+    q("#detail-execute").evaluate("b=>b.click()")
+    expect(q("#detail-error")).to_contain_text("模拟启动失败");expect(q("#detail-execute")).to_be_enabled()
+    assert len(bridge_errors)==1 and not executions and state["A"][0]["status"]=="todo"
+    page.click("#detail-execute");expect(q("#detail-execute")).to_be_disabled()
+    q("#detail-execute").evaluate("b=>b.click()")  # disabled busy control cannot dispatch twice
+    expect(q("#detail .detail-phase")).to_have_text("执行中")
+    expect(q("#detail-execute")).to_be_hidden();expect(q("#detail")).to_be_visible()
+    expect(a.locator(".execution-badge")).to_have_text("执行中");close_detail()
     assert len(executions)==1 and executions[0]["workspaceId"]=="A" and len(writes)==base_writes+1
     assert a.get_attribute("draggable")=="false"
     edit_card(a.locator(".card-title"))
@@ -376,9 +400,9 @@ def run(top,url):
     for key in ("sessionId","execution","comments","handoffs","history","executionPrompt"):
         assert state["A"][0][key]==snapshot[key], key
     assert len(executions)==1, "Manual reopen must not dispatch"
-    expect(a.locator(".execute-action")).to_have_text("开始执行")
+    assert not a.locator(".execute-action").count()
     before_reopen_feedback=len(writes)
-    a.locator(".execute-action").click()
+    view_card(a);expect(q("#detail-execute")).to_have_text("开始执行");page.click("#detail-execute")
     expect(q("#detail-feedback")).to_be_focused()
     assert state["A"][0]["status"]=="todo" and len(writes)==before_reopen_feedback and len(executions)==1
     close_detail()
@@ -405,13 +429,15 @@ def run(top,url):
     state["A"][0]["status"]="doing";state["A"][0]["version"]+=1;page.click("#refresh")
     expect(q("[data-status=doing] .card[data-workspace=A]")).to_have_count(1)
     assert not a.locator(".execute-action").count()
-    view_card(a);expect(q("#detail-feedback")).to_be_visible();close_detail()
+    view_card(a);expect(q("#detail-execute")).to_have_text("填写修改意见");page.click("#detail-execute")
+    expect(q("#detail-feedback")).to_be_focused();close_detail()
     assert len(executions)==1
     before_park=len(writes);a.drag_to(q("[data-status=todo]"))
     expect(q("[data-status=todo] .card[data-workspace=A]")).to_have_count(1)
     assert len(writes)==before_park+1 and writes[-1][2]["status"]=="todo" and len(executions)==1
     expect(q("#detail")).to_be_hidden()
-    expect(a.locator(".execute-action")).to_have_text("开始执行")
+    assert not a.locator(".execute-action").count()
+    view_card(a);expect(q("#detail-execute")).to_have_text("开始执行");close_detail()
 
     # Drag an unrelated pending task into doing, and explicitly retry/verify.
     expect(b).to_have_attribute("data-expanded","false")
@@ -421,20 +447,24 @@ def run(top,url):
     assert len(executions)==2 and executions[-1]["workspaceId"]=="B"
     state["B"][0]["execution"]["phase"]="failed";state["B"][0]["version"]+=1;page.click("#refresh")
     expect(b.locator(".execution-badge")).to_have_text("执行失败");assert len(executions)==2
-    b.locator(".execute-action").click();expect(b.locator(".execution-badge")).to_have_text("执行中")
+    view_card(b);expect(q("#detail-execute")).to_have_text("重试执行")
+    page.click("#detail-execute");expect(q("#detail .detail-phase")).to_have_text("执行中");close_detail()
     assert len(executions)==3 and executions[-1]["retry"]
     state["B"][0]["execution"]["phase"]="uncertain";state["B"][0]["version"]+=1;page.click("#refresh")
     expect(b.locator(".execution-badge")).to_have_text("需要核验")
-    b.locator(".execute-action").click();expect(b.locator(".execution-badge")).to_have_text("执行中")
+    view_card(b);expect(q("#detail-execute")).to_have_text("恢复核验")
+    page.click("#detail-execute");expect(q("#detail .detail-phase")).to_have_text("执行中");close_detail()
     assert len(executions)==4 and executions[-1]["resume"] and not executions[-1].get("retry")
     b.locator(".session-link").click();expect(q("#detail")).to_be_hidden();expect(b).to_have_attribute("data-expanded","true")
     # Detail editor persists fields only; separate board action starts the saved version.
     page.click("#new");page.select_option("#workspace","B");page.fill("#title","详情开始");page.click("#save")
     detail=page.get_by_role("button",name="详情开始",exact=True);expect(detail).to_be_visible();assert len(executions)==4
     edit_card(detail);expect(q("#execution-prompt")).to_have_value("");page.fill("#execution-prompt","更新的 Prompt\n保持换行");page.select_option("#model",wanted);page.select_option("#reasoning","medium");expect(q("#status")).to_be_disabled();page.click("#save")
-    tile=detail.locator("xpath=ancestor::article");close_detail();expect(tile).to_have_attribute("data-expanded","true")
+    tile=detail.locator("xpath=ancestor::article");expect(tile).to_have_attribute("data-expanded","true")
+    expect(q("#detail")).to_be_visible();expect(q("#detail-execute")).to_have_text("开始执行")
     assert len(executions)==4
-    tile.locator(".execute-action").click();expect(tile.locator(".execution-badge")).to_have_text("执行中")
+    page.click("#detail-execute");expect(q("#detail .detail-phase")).to_have_text("执行中");close_detail()
+    assert not q(".card .execute-action").count()
     assert len(executions)==5 and executions[-1]["version"]==2
     assert writes[-1][1]=="PATCH" and "status" not in writes[-1][2]
     assert writes[-1][2]["modelSelection"]["reasoningEffort"]=="medium"
@@ -463,7 +493,7 @@ def run(top,url):
     projects.pop("A");page.click("#refresh");expect(q("#project-count")).to_contain_text("1 个可用")
     page.click("#new");expect(q("#workspace")).to_have_value("B");expect(q("#workspace")).to_be_disabled();page.click("#cancel")
     assert len(executions)==5 and len(reworks)==2 and not errors, errors
-    print(f"PASS: passive reopen to todo, feedback-only restart and drag, legacy doing+finished support, title/Prompt-only UI and search, legacy description retained but hidden without fallback, chat-only approval/rework and safe drag focus, readonly detail/edit status, safe assistant Markdown and plain human text, equal empty/card row heights and inline geometry at 1200/820/760/360, compact default, keyboard/body toggle, explicit detail, retained expansion, wide read detail, real wait, chronological chat bubbles, genuine handoff, explicit rework/drag/focus, conflict and network uncertainty, cancel ack, global board, exact execution Prompt field, model and reasoning, explicit start click/drop/detail, retry/resume, review, scoped sessions, conflict and mobile. {len(writes)} writes, {len(executions)} simulated dispatches (no models).")
+    print(f"PASS: detail-only execution/retry/recovery with busy, error and unavailable-model guards, passive reopen to todo, feedback-only restart and drag, legacy doing+finished support, title/Prompt-only UI and search, legacy description retained but hidden without fallback, chat-only approval/rework and safe drag focus, readonly detail/edit status, safe assistant Markdown and plain human text, equal empty/card row heights and inline geometry at 1200/820/760/360, compact default, keyboard/body toggle, explicit detail, retained expansion, wide read detail, real wait, chronological chat bubbles, genuine handoff, explicit rework/drag/focus, conflict and network uncertainty, cancel ack, global board, exact execution Prompt field, model and reasoning, explicit start click/drop/detail, retry/resume, review, scoped sessions, conflict and mobile. {len(writes)} writes, {len(executions)} simulated dispatches (no models).")
 
 
 if __name__=="__main__":
