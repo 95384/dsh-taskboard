@@ -30,7 +30,7 @@
       <div class="project"><svg class="icon" aria-hidden="true"><use href="#i-workspace"/></svg><span id="project-count">全部项目</span></div>
     </header>
     <section aria-label="筛选任务" class="filters">
-      <label class="search"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><span class="sr-only">搜索任务</span><input id="search" type="search" placeholder="搜索标题或描述…" autocomplete="off"></label>
+      <label class="search"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><span class="sr-only">搜索任务</span><input id="search" type="search" placeholder="搜索标题或执行 Prompt…" autocomplete="off"></label>
       <label class="filter-label"><span class="sr-only">筛选优先级</span><select id="priority-filter"><option value="">全部优先级</option><option value="high">高优先级</option><option value="normal">普通优先级</option><option value="low">低优先级</option></select></label>
       <button id="reset" type="button" class="plain" hidden>清除筛选</button>
       <div class="toolbar-actions"><button type="button" class="primary" id="new" disabled><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>新建任务</button><button id="refresh" class="icon-btn refresh" type="button" title="刷新看板" aria-label="刷新看板"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg></button></div>
@@ -58,11 +58,8 @@
       <p id="detail-missing" class="notice" hidden>该任务已删除或暂时不可用。</p>
       <div id="detail-sections">
         <section class="detail-section" aria-labelledby="content-title">
-          <div class="detail-section-head"><div><p class="detail-kicker">01 / 任务内容</p><h3 id="content-title">描述与执行 Prompt</h3></div></div>
-          <div class="detail-pair">
-            <div class="read-panel"><h4>描述</h4><div id="detail-description" class="read-content"></div></div>
-            <div class="read-panel"><h4>执行 Prompt</h4><div id="detail-prompt" class="read-content"></div></div>
-          </div>
+          <div class="detail-section-head"><div><p class="detail-kicker">01 / 任务内容</p><h3 id="content-title">执行 Prompt</h3></div></div>
+          <div class="read-panel"><div id="detail-prompt" class="read-content"></div></div>
           <div id="detail-check-wrap" class="detail-check-wrap" hidden><h4>验收清单</h4><ul id="detail-checklist"></ul></div>
         </section>
         <section class="detail-section" aria-labelledby="records-title">
@@ -71,10 +68,11 @@
           <div class="feedback-area">
             <p id="feedback-status" class="detail-secondary"></p>
             <form id="feedback-form" hidden>
-              <label class="field" for="detail-feedback">修改意见</label>
+              <label class="field" for="detail-feedback">退回返工 · 修改意见</label>
               <textarea id="detail-feedback" rows="3" maxlength="12000" placeholder="请填写本次返工的具体修改意见"></textarea>
               <div class="inline-actions feedback-actions"><button type="submit" id="feedback-send" class="primary small">发送修改意见</button></div>
             </form>
+            <div class="inline-actions feedback-actions"><button type="button" id="feedback-approve" class="secondary small" hidden>人工验收通过</button></div>
           </div>
           <details id="execution-records"><summary>执行记录</summary><ol id="detail-history" class="record-list"></ol></details>
         </section>
@@ -89,8 +87,7 @@
         <p class="notice" id="project-unavailable" role="status" hidden>此任务所属项目已不可用。可以查看历史记录，但暂不能编辑、删除或打开会话。</p>
         <label id="project-field" class="field">所属项目 <select id="workspace" required></select></label>
         <label class="field">任务标题 <input id="title" required maxlength="200" placeholder="这项任务要完成什么？" autocomplete="off"></label>
-        <label class="field">描述 <textarea id="description" rows="3" maxlength="12000" placeholder="补充背景、预期结果或验收标准"></textarea></label>
-        <div class="field"><label for="execution-prompt">执行 Prompt（可选）</label><textarea id="execution-prompt" rows="3" maxlength="12000" aria-describedby="execution-prompt-hint" placeholder="补充本次执行的指令"></textarea><p id="execution-prompt-hint" class="empty-hint">实际发送的消息由标题、非空描述、非空执行 Prompt 依次组成，各段之间空一行，不附加其他内容。</p></div>
+        <div class="field"><label for="execution-prompt">执行 Prompt（可选）</label><textarea id="execution-prompt" rows="3" maxlength="12000" aria-describedby="execution-prompt-hint" placeholder="补充本次执行的指令"></textarea><p id="execution-prompt-hint" class="empty-hint">实际发送的消息仅由标题与非空执行 Prompt 组成，两者之间空一行，不附加其他内容。</p></div>
         <div class="pair">
           <label class="field">状态 <select id="status" disabled><option value="todo">待办</option><option value="doing">进行中</option><option value="review">待验收</option><option value="done">已完成</option></select></label>
           <label class="field">优先级 <select id="priority"><option value="normal">普通</option><option value="high">高</option><option value="low">低</option></select></label>

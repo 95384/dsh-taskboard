@@ -2,7 +2,7 @@
 No real provider/model calls; the one-off test profile disables built-in network
 adapters and enables only a local test adapter. Install real DSH 0.4.0-rc.1,
 playwright/Chromium; set DSH_TEST_CLI and CHROMIUM_PATH, then run:
-  python tests/native-execution-smoke.py /path/to/dsh-taskboard-studio-1.0.9.tgz
+  python tests/native-execution-smoke.py /path/to/dsh-taskboard-studio-1.0.10.tgz
 """
 import os, sys, re, socket, time, json, signal, subprocess, tempfile, uuid, shutil, hashlib
 from pathlib import Path
@@ -57,9 +57,9 @@ def await_card(page,title,phase,timeout=25000):
         page.wait_for_timeout(200)
     raise AssertionError(f'Expected {title} phase {phase}; latest: {latest}')
 
-DEFAULT_DESC='Synthetic acceptance test, no external provider calls.\nSecond line of task description.'
-def exact_prompt(title,description='',prompt=''):
-    return '\n\n'.join(x for x in [title,description,prompt] if x.strip())
+LEGACY_DESC='HISTORICAL-DESCRIPTION-NEVER-SENT\nOld storage-only field must stay unchanged.'
+def exact_prompt(title,prompt=''):
+    return '\n\n'.join(x for x in [title,prompt] if x.strip())
 
 def calls_for(log,title):
     return [x for x in read_calls(log) if x['title']==title and x['purpose'] is None]
@@ -138,22 +138,24 @@ def assert_feedback_chat(board,title,roles,texts):
     close_detail(board)
 
 def persisted(card):
-    return (card['status'],card.get('sessionId'),(card.get('execution') or {}).get('id'),card.get('handoffs',[]),card.get('comments',[]))
+    return (card['status'],card.get('sessionId'),(card.get('execution') or {}).get('id'),card.get('handoffs',[]),card.get('comments',[]),
+            card.get('description',''),card.get('executionPrompt',''))
 
 def verify_message(attestations,record,call,expected):
     # Provider receives one exact user text block. The persisted attempt's
     # canonical prompt must be exactly the same string, not labelled/rewritten.
     assert record['execution']['prompt']==expected,(record['execution']['prompt'],expected)
+    assert 'HISTORICAL-DESCRIPTION-NEVER-SENT' not in expected
     assert call['userText']==expected and call['textBlocks']==[expected] and call['blockCount']==1,(call,expected)
     assert call['sessionId']==record['sessionId']
     if call['rpcId'] is not None: assert call['rpcId']==record['execution']['id']
     attestations[record['execution']['id']]={'sessionId':record['sessionId'],'text':expected,'summary':expected_summary(record['title'],expected) if record['execution']['phase']=='finished' else None}
 
-def create(board,page,title,model,effort='fixture-deep',session=None,description=DEFAULT_DESC,prompt='',checklist=False):
+def create(board,page,title,model,effort='fixture-deep',session=None,prompt='',checklist=False,legacy_description=None):
     close_detail(board)
     board.locator('#new').click()
+    assert not board.locator('#description').count(),'Removed description editor still exists'
     board.locator('#title').fill(title)
-    board.locator('#description').fill(description)
     board.locator('#execution-prompt').fill(prompt)
     if checklist:
         board.locator('#add-check').click()
@@ -163,7 +165,10 @@ def create(board,page,title,model,effort='fixture-deep',session=None,description
     board.locator('#model').select_option(value=option,timeout=15000)
     board.locator('#reasoning').select_option(value=effort)
     if session:board.locator('#session').select_option(value=session)
-    board.locator('#save').click()
+    with page.expect_request(lambda req: req.method=='POST' and req.url.split('?')[0].endswith('/studio-taskboard-api/cards')) as saved:
+        board.locator('#save').click()
+    payload=saved.value.post_data_json
+    assert 'description' not in payload and payload['executionPrompt']==prompt,payload
     expect(board.get_by_role('button',name=title,exact=True)).to_be_visible()
     tile=task_card(board,title)
     expect(tile).to_have_attribute('data-expanded','false')
@@ -172,7 +177,19 @@ def create(board,page,title,model,effort='fixture-deep',session=None,description
     record=next(c for c in state(page)['cards'] if c['title']==title)
     assert record['status']=='todo' and record.get('execution') is None
     assert record['modelSelection']=={'provider':provider,'model':model,'reasoningEffort':effort}
-    assert record['description']==description and record.get('executionPrompt','')==prompt
+    assert record.get('description','')=='' and record.get('executionPrompt','')==prompt
+    if legacy_description is not None:
+        # Simulate a card preserved from pre-v1.0.10. The owner API still
+        # accepts the historical storage-only field, but the new UI never
+        # writes or renders it and new execution must not include it.
+        seeded=api_write(page,record,'',{'version':record['version'],'description':legacy_description},'PATCH')
+        assert seeded['status']==200,seeded
+        record=card_of(page,title)
+        assert record['description']==legacy_description and record['status']=='todo' and record['execution'] is None
+        with page.expect_response(lambda r:'/studio-taskboard-api/state' in r.url and r.request.method=='GET') as refresh:
+            board.locator('#refresh').click()
+        assert refresh.value.status==200
+        expect(board.locator('#new')).to_be_enabled()
     return record
 
 def expected_summary(title,prompt):
@@ -272,7 +289,7 @@ def assert_collapsed(board,tile):
     expect(tile.locator('.card-detail')).not_to_be_visible()
     expect(tile.locator('.card-meta')).not_to_be_visible()
     expect(tile.locator('.model-label')).not_to_be_visible()
-    expect(tile.locator('.card-desc')).not_to_be_visible()
+    assert not tile.locator('.card-desc').count(),'Removed legacy description DOM still exists'
     expect(tile.locator('.card-actions')).not_to_be_visible()
     expect(board.locator('#detail')).not_to_be_visible()
     expect(board.locator('#editor')).not_to_be_visible()
@@ -299,6 +316,8 @@ def detail(board,title):
     tile.get_by_role('button',name='查看详情：'+title,exact=True).click()
     expect(board.locator('#detail')).to_be_visible()
     expect(board.locator('#detail-title')).to_have_text(title)
+    assert not board.locator('#detail-description').count(),'Removed detail description still exists'
+    assert 'HISTORICAL-DESCRIPTION-NEVER-SENT' not in board.locator('#detail').inner_text()
     expect(board.locator('#editor')).not_to_be_visible()
     expect(board.locator('#detail .detail-status')).to_be_visible()
     assert not board.locator('#detail').get_by_role('heading',name='任务流转',exact=True).count()
@@ -317,13 +336,14 @@ def expansion_acceptance(board,page,record,log):
     try:
         assert_collapsed(board,tile)
         # Click a non-button part of the collapsed card: reveal body and
-        # actions, not a modal. Click body desc to collapse again.
+        # actions, not a modal. Click the read-only model label to collapse.
         tile.locator('.card-project').click()
         assert_expanded(board,tile)
-        expect(tile.locator('.card-desc')).to_contain_text('Second line of task description.')
+        assert not tile.locator('.card-desc').count()
+        assert 'HISTORICAL-DESCRIPTION-NEVER-SENT' not in tile.inner_text()
         expect(tile.locator('.card-meta')).to_be_visible()
         expect(tile.locator('.model-label')).to_be_visible()
-        tile.locator('.card-desc').click()
+        tile.locator('.model-label').click()
         assert_collapsed(board,tile)
         # Native button keyboard semantics are preserved through each rerender.
         tile.locator('.card-title').focus()
@@ -341,19 +361,25 @@ def expansion_acceptance(board,page,record,log):
         expect(board.locator('#new')).to_be_enabled()
         assert_expanded(board,tile)
         # Filtering out the card and back must not lose its retained expansion.
-        board.locator('#search').fill('unmatched synthetic filter 123')
+        # Search must not match the retained legacy description.
+        placeholder=board.locator('#search').get_attribute('placeholder')
+        assert '标题' in placeholder and 'Prompt' in placeholder and '描述' not in placeholder and '说明' not in placeholder,placeholder
+        board.locator('#search').fill('HISTORICAL-DESCRIPTION-NEVER-SENT')
         expect(tile).to_have_count(0)
         board.locator('#search').fill('')
         assert_expanded(board,tile)
         # Only the explicit button now opens task detail.
         detail(board,title)
         expect(board.locator('#detail .detail-status')).to_have_text('待办')
-        expect(board.locator('#detail-description')).to_contain_text('Second line of task description.')
+        expect(board.locator('#feedback-approve')).not_to_be_visible()
+        expect(board.locator('#detail-prompt')).to_be_visible()
+        assert not board.locator('#detail-description').count()
         assert not board.locator('#intervention-required').count()
         close_detail(board)
         assert_expanded(board,tile)
         current=card_of(page,title)
         assert current['version']==record['version'] and current['execution'] is None and current['status']=='todo'
+        assert current['description']==record['description']
         assert not writes,writes
         assert read_calls(log)==calls,'Expansion/collapse produced a model request'
     finally:page.remove_listener('request',capture)
@@ -362,8 +388,17 @@ def edit(board,title):
     detail(board,title)
     board.locator('#detail-edit').click()
     expect(board.locator('#editor')).to_be_visible()
+    assert not board.locator('#description').count()
+    assert 'HISTORICAL-DESCRIPTION-NEVER-SENT' not in board.locator('#editor').inner_text()
     expect(board.locator('#status')).to_be_disabled()
     assert not board.locator('#compose').count(),'Editor still offers an execution action'
+
+def save_edit(board,page):
+    with page.expect_request(lambda req:req.method=='PATCH' and '/studio-taskboard-api/cards/' in req.url) as request:
+        board.locator('#save').click()
+    payload=request.value.post_data_json
+    assert 'description' not in payload and 'status' not in payload,payload
+    expect(board.locator('#editor')).not_to_be_visible()
 
 def board_action(board,title,selector=None,label=None):
     close_detail(board)
@@ -376,11 +411,23 @@ def start(board,title):
     board_action(board,title,selector='.execute-action')
     expect(board.locator('#detail')).not_to_be_visible()
 
-def approve(board,title):
-    board_action(board,title,label='人工验收')
+def no_review_shortcuts(board,title):
+    tile=expand(board,title)
+    assert not tile.locator('.rework-action,.execute-action').count()
+    assert not tile.get_by_role('button',name='人工验收：'+title,exact=True).count()
+    assert not tile.get_by_role('button',name='退回返工：'+title,exact=True).count()
+    return tile
+
+def approve(board,title,already_open=False):
+    if not already_open:
+        no_review_shortcuts(board,title)
+        detail(board,title)
+    action=board.locator('#feedback-approve')
+    expect(action).to_be_visible()
+    action.click()
     expect(board.locator('#confirm-yes')).to_be_visible()
     board.locator('#confirm-yes').click()
-    expect(board.locator('#detail')).not_to_be_visible()
+    close_detail(board)
 
 def card_of(page,title):
     return next(c for c in state(page)['cards'] if c['title']==title)
@@ -429,7 +476,7 @@ def acceptance(browser,origin,login,log):
         empty_sizes=empty_baselines(board,page)
         first='Fixture success '+uuid.uuid4().hex[:5]
         before=read_calls(log)
-        card=create(board,page,first,'fixture-success',checklist=True)
+        card=create(board,page,first,'fixture-success',checklist=True,legacy_description=LEGACY_DESC)
         assert read_calls(log)==before,'Creating a task issued a model request'
         compact_card_geometry(board,page,card,empty_sizes)
         expansion_acceptance(board,page,card,log)
@@ -450,12 +497,13 @@ def acceptance(browser,origin,login,log):
         calls=calls_for(log,first)
         assert len(calls)==1,calls
         assert calls[0]['provider']==provider and calls[0]['model']=='fixture-success' and calls[0]['effort']=='fixture-deep'
-        verify_message(attestations,done,calls[0],exact_prompt(first,DEFAULT_DESC))
-        done=assert_handoff(board,page,done,exact_prompt(first,DEFAULT_DESC))
+        verify_message(attestations,done,calls[0],first)
+        done=assert_handoff(board,page,done,first)
         terminal_cancel=page.evaluate('async arg=>await fetch("/studio-taskboard-api/cards/"+arg.id+"/cancel?workspace="+encodeURIComponent(arg.ws),{method:"POST",headers:{"Content-Type":"application/json","X-Board-Request":"local"},body:JSON.stringify({version:arg.version})}).then(r=>r.status)',{'id':done['id'],'ws':done['workspaceId'],'version':done['version']})
         assert terminal_cancel==409,terminal_cancel
         expect(panel).to_be_visible() # explicit execute does not change native panel
-        print('PASS: native catalog, actual selected reasoning, no call on create, exactly one ordinary local-adapter request and finished→review.',flush=True)
+        assert done['description']==LEGACY_DESC
+        print('PASS: real migrated description-only card sends title only; old stored description retained, native model and reasoning selected, no call on create, one ordinary request and finished→review.',flush=True)
         # Repeating the stale start cannot enqueue another request.
         retry=page.evaluate("""async arg=>await fetch('/studio-taskboard-api/cards/'+arg.id+'/start?workspace='+encodeURIComponent(arg.ws),
           {method:'POST',headers:{'Content-Type':'application/json','X-Board-Request':'local'},body:JSON.stringify({version:arg.version})}).then(r=>r.status)""",
@@ -467,12 +515,24 @@ def acceptance(browser,origin,login,log):
         dragtitle='Fixture drag '+uuid.uuid4().hex[:5]
         board.locator('#refresh').click()
         dragprompt='  Use the supplied task facts only.\nPreserve line breaks.  '
-        dragged=create(board,page,dragtitle,'fixture-success',effort='fixture-quick',session=done['sessionId'],description='',prompt=dragprompt)
+        dragged=create(board,page,dragtitle,'fixture-success',effort='fixture-quick',session=done['sessionId'],prompt=dragprompt,legacy_description=LEGACY_DESC+' drag')
         assert not calls_for(log,dragtitle)
+        # Searching the actual user Prompt still locates the card, unlike the
+        # old description, and neither search gesture dispatches.
+        board.locator('#search').fill('Preserve line breaks.')
+        expect(task_card(board,dragtitle)).to_be_visible()
+        expect(task_card(board,first)).to_have_count(0)
+        board.locator('#search').fill('')
         dragged_tile=task_card(board,dragtitle)
         # Expansion is individual and survives a refresh/create of a different
         # card, which itself still defaults to collapsed.
         assert_expanded(board,first_tile)
+        assert_collapsed(board,dragged_tile)
+        # The expanded preview shows only the new Prompt, never old description.
+        expand(board,dragtitle)
+        expect(dragged_tile.locator('.card-prompt')).to_contain_text('Preserve line breaks.')
+        assert 'HISTORICAL-DESCRIPTION-NEVER-SENT' not in dragged_tile.inner_text()
+        dragged_tile.locator('.card-title').click()
         assert_collapsed(board,dragged_tile)
         dragged_tile.drag_to(board.locator('.lane[data-status="doing"]'))
         dragged_done=await_card(page,dragtitle,'finished')
@@ -481,21 +541,22 @@ def acceptance(browser,origin,login,log):
         assert dragged_done['sessionId']==done['sessionId'] and dragged_done['status']=='review'
         dragcalls=calls_for(log,dragtitle)
         assert len(dragcalls)==1 and dragcalls[0]['effort']=='fixture-quick'
-        verify_message(attestations,dragged_done,dragcalls[0],exact_prompt(dragtitle,'',dragprompt))
-        dragged_done=assert_handoff(board,page,dragged_done,exact_prompt(dragtitle,'',dragprompt))
-        print('PASS: collapsed-card drag dispatches once without opening a modal or expanding; explicitly linked existing session reused, exact changed reasoning used.',flush=True)
+        verify_message(attestations,dragged_done,dragcalls[0],exact_prompt(dragtitle,dragprompt))
+        dragged_done=assert_handoff(board,page,dragged_done,exact_prompt(dragtitle,dragprompt))
+        assert dragged_done['description']==LEGACY_DESC+' drag'
+        print('PASS: collapsed-card drag sends exact title + optional raw Prompt, not retained historical description; existing session and model effort preserved.',flush=True)
         # Editing metadata in detail cannot change state or dispatch. The
         # explicit board action still runs the title-only ordinary prompt.
         detailtitle='Fixture detail '+uuid.uuid4().hex[:5]
         board.locator('#refresh').click()
-        detailed=create(board,page,detailtitle,'fixture-success',description=' \n ',prompt='  ')
+        detailed=create(board,page,detailtitle,'fixture-success',prompt=' \n ',legacy_description=LEGACY_DESC+' detail')
         edit(board,detailtitle)
         board.locator('#priority').select_option('high')
-        board.locator('#save').click()
-        expect(board.locator('#editor')).not_to_be_visible()
+        save_edit(board,page)
         close_detail(board)
         unchanged=await_field(page,detailtitle,lambda c:c['priority']=='high')
         assert unchanged['status']=='todo' and unchanged['execution'] is None and not calls_for(log,detailtitle)
+        assert unchanged['description']==LEGACY_DESC+' detail'
         start(board,detailtitle)
         detaildone=await_card(page,detailtitle,'finished')
         detailcalls=calls_for(log,detailtitle)
@@ -503,12 +564,25 @@ def acceptance(browser,origin,login,log):
         verify_message(attestations,detaildone,detailcalls[0],detailtitle)
         detaildone=assert_handoff(board,page,detaildone,detailtitle)
         print('PASS: detail has no task-flow controls, editor only changes metadata, board start dispatches once.',flush=True)
-        # Complete one card only through the human review confirmation.
+        # Review cards expose no approval/rework shortcuts. Dragging to done
+        # only opens the detail approval; it cannot mutate the status itself.
         board.locator('#refresh').click()
-        approve(board,first)
+        review_tile=no_review_shortcuts(board,first)
+        pre_approval=card_of(page,first)
+        approval_calls=read_calls(log)
+        review_tile.drag_to(board.locator('.lane[data-status="done"]'))
+        expect(board.locator('#detail')).to_be_visible()
+        expect(board.locator('#detail-title')).to_have_text(first)
+        expect(board.locator('#feedback-approve')).to_be_focused()
+        expect(board.locator('#detail .detail-status')).to_have_text('待验收')
+        untouched=card_of(page,first)
+        assert untouched['status']=='review' and untouched['version']==pre_approval['version']
+        assert read_calls(log)==approval_calls
+        approve(board,first,already_open=True)
         accepted=await_field(page,first,lambda c:c['status']=='done')
         assert accepted['status']=='done' and accepted['execution']['id']==done['execution']['id']
         assert len(calls_for(log,first))==1
+        print('PASS: review card hides both shortcuts; drag→done opens approval detail without changing card or dispatching; explicit chat-area approval completes.',flush=True)
         # Review can never be silently changed to doing. A stale rework, a
         # blank feedback body and a direct PATCH must fail without model calls.
         initial_rework_calls=read_calls(log)
@@ -520,10 +594,10 @@ def acceptance(browser,origin,login,log):
         assert stale['status']==409,stale
         assert read_calls(log)==initial_rework_calls
         assert card_of(page,detailtitle)['status']=='review'
-        # The explicit board rework action opens the feedback composer without
-        # silently saving a status-only rejection.
-        board_action(board,detailtitle,selector='.rework-action')
-        expect(board.locator('#detail-feedback')).to_be_focused()
+        # Review rejection/approval actions live only in the detail chat.
+        no_review_shortcuts(board,detailtitle)
+        detail(board,detailtitle)
+        expect(board.locator('#detail-feedback')).to_be_visible()
         assert card_of(page,detailtitle)['status']=='review' and read_calls(log)==initial_rework_calls
         close_detail(board)
         # Dragging review→doing opens feedback; the underlying card, original
@@ -532,7 +606,7 @@ def acceptance(browser,origin,login,log):
         expanded_drag=expand(board,detailtitle)
         expanded_drag.drag_to(board.locator('.lane[data-status="doing"]'))
         expect(board.locator('#detail')).to_be_visible()
-        expect(board.locator('#detail-feedback')).to_be_visible()
+        expect(board.locator('#detail-feedback')).to_be_focused()
         assert card_of(page,detailtitle)['status']=='review'
         assert read_calls(log)==initial_rework_calls
         expect(board.locator('#feedback-send')).to_be_disabled()
@@ -581,12 +655,11 @@ def acceptance(browser,origin,login,log):
         # Editing original instruction fields must not replace failed rework's
         # saved human feedback when the explicit retry action is invoked.
         edit(board,detailtitle)
-        board.locator('#description').fill('Edited original description, must not replace feedback.')
         board.locator('#execution-prompt').fill('Edited original Prompt, must not replace feedback.')
-        board.locator('#save').click()
-        expect(board.locator('#editor')).not_to_be_visible()
+        save_edit(board,page)
         close_detail(board)
         assert len(calls_body(log,feedback2))==1
+        assert card_of(page,detailtitle)['description']==LEGACY_DESC+' detail'
         start(board,detailtitle)
         recovered=await_new_attempt(page,detailtitle,reworkfailed['execution']['id'],'finished')
         assert recovered['sessionId']==reworkfailed['sessionId'] and recovered['status']=='review'
@@ -609,8 +682,12 @@ def acceptance(browser,origin,login,log):
         assert len(calls_for(log,first))==1
         raw_start=api_write(page,reopened,'start',{'version':reopened['version']})
         assert raw_start['status']==409,raw_start
-        board_action(board,first,selector='.execute-action')
+        expect(board.locator('.lane[data-status="doing"]').locator('article[data-id="'+reopened['id']+'"]')).to_be_visible(timeout=15000)
+        reopened_tile=no_review_shortcuts(board,first)
+        assert not reopened_tile.get_by_role('button',name='填写修改意见：'+first,exact=True).count()
+        detail(board,first)
         expect(board.locator('#detail-feedback')).to_be_visible()
+        expect(board.locator('#feedback-approve')).not_to_be_visible()
         assert len(calls_for(log,first))==1
         feedback3='Please adjust the tone for a concise handoff.'
         send_feedback(board,feedback3)
@@ -629,13 +706,13 @@ def acceptance(browser,origin,login,log):
         failed='Fixture failure '+uuid.uuid4().hex[:5]
         board.locator('#refresh').click()
         initial_failure_prompt='Initial custom execution prompt.'
-        create(board,page,failed,'fixture-failure',prompt=initial_failure_prompt)
+        create(board,page,failed,'fixture-failure',prompt=initial_failure_prompt,legacy_description=LEGACY_DESC+' retry')
         start(board,failed)
         unsuccessful=await_card(page,failed,'failed')
         assert unsuccessful['status']=='doing'
         failed_calls=calls_for(log,failed)
         assert len(failed_calls)==1 and failed_calls[0]['effort']=='fixture-deep'
-        verify_message(attestations,unsuccessful,failed_calls[0],exact_prompt(failed,DEFAULT_DESC,initial_failure_prompt))
+        verify_message(attestations,unsuccessful,failed_calls[0],exact_prompt(failed,initial_failure_prompt))
         print('PASS: actual official failed turn, not false review; one model request.',flush=True)
         # Explicit retry may select another model. It must create a new
         # durable attempt, retain the same linked session, and never replay
@@ -644,23 +721,22 @@ def acceptance(browser,origin,login,log):
         edit(board,failed)
         board.locator('#model').select_option(json.dumps([provider,'fixture-success'],separators=(',',':')))
         board.locator('#reasoning').select_option('fixture-quick')
-        retrydesc='Edited failure description.'
-        retryprompt='New custom retry prompt.\nDo not invent instructions.'
-        board.locator('#description').fill(retrydesc)
+        retryprompt='  New custom retry prompt.\nDo not invent instructions.  '
         board.locator('#execution-prompt').fill(retryprompt)
-        board.locator('#save').click()
-        expect(board.locator('#editor')).not_to_be_visible()
+        save_edit(board,page)
         close_detail(board)
         expect(board.get_by_role('button',name=failed,exact=True)).to_be_visible()
         assert len(calls_for(log,failed))==1
+        assert card_of(page,failed)['description']==LEGACY_DESC+' retry'
         start(board,failed)
         retried=await_card(page,failed,'finished')
         retrycalls=calls_for(log,failed)
         assert retried['sessionId']==unsuccessful['sessionId'] and retried['execution']['id']!=unsuccessful['execution']['id']
         assert len(retrycalls)==2 and retrycalls[-1]['model']=='fixture-success' and retrycalls[-1]['effort']=='fixture-quick'
-        verify_message(attestations,retried,retrycalls[-1],exact_prompt(failed,retrydesc,retryprompt))
-        retried=assert_handoff(board,page,retried,exact_prompt(failed,retrydesc,retryprompt))
-        print('PASS: explicit retry is a new attempt in same linked session and uses newly selected exact model.',flush=True)
+        verify_message(attestations,retried,retrycalls[-1],exact_prompt(failed,retryprompt))
+        retried=assert_handoff(board,page,retried,exact_prompt(failed,retryprompt))
+        assert retried['description']==LEGACY_DESC+' retry'
+        print('PASS: actual ordinary retry sends current title + raw Prompt but never old description, retains old storage and linked session, fresh UUID and selected model.',flush=True)
         waiting='Fixture waits '+uuid.uuid4().hex[:5]
         board.locator('#refresh').click()
         create(board,page,waiting,'fixture-waiting')
@@ -669,7 +745,7 @@ def acceptance(browser,origin,login,log):
         assert pending['status']=='doing' and pending['sessionId']
         waitcalls=calls_for(log,waiting)
         assert len(waitcalls)==1 and waitcalls[0]['effort']=='fixture-deep'
-        verify_message(attestations,pending,waitcalls[0],exact_prompt(waiting,DEFAULT_DESC))
+        verify_message(attestations,pending,waitcalls[0],waiting)
         detail(board,waiting)
         expect(board.locator('#detail .detail-status')).to_have_text('进行中')
         expect(board.locator('#detail .detail-phase')).to_contain_text('等待',timeout=15000)
@@ -740,7 +816,7 @@ def verify_official_user_messages(base,attestations):
         if row.get('summary') is not None:assert assistant.get(request_id)==row['summary'],(request_id,assistant.get(request_id),row)
     assert any(row['text'].startswith('Fixture waits ') and request_id in cancel_proof for request_id,row in attestations.items()),'Actual official turn/end user cancellation missing'
     print('PASS: official durable assistant text exactly matches each completed handoff; canceled wait has official user-aborted turn evidence.',flush=True)
-    print(f'PASS: {len(received)} official DSH durable user messages match exact title/description/custom Prompt or feedback-only body, one per execution UUID, no labels, checklist, card IDs or invented rework instructions.',flush=True)
+    print(f'PASS: {len(received)} official DSH durable user messages match exact title + optional raw Prompt or feedback-only body, no legacy description, one per execution UUID, no labels, checklist, card IDs or invented rework instructions.',flush=True)
 
 def run(tgz):
     cli=util.executable()
@@ -799,4 +875,4 @@ def run(tgz):
                 verify_official_user_messages(base,attestations)
             finally:browser.close()
 
-if __name__=='__main__':run(Path(sys.argv[1] if len(sys.argv)>1 else ROOT/'dsh-taskboard-studio-1.0.9.tgz').resolve())
+if __name__=='__main__':run(Path(sys.argv[1] if len(sys.argv)>1 else ROOT/'dsh-taskboard-studio-1.0.10.tgz').resolve())

@@ -1,3 +1,4 @@
+import { buildExecutionPrompt } from './store.mjs';
 // Task execution against the real, pinned DSH Session Controller. No provider
 // credentials, alternate dispatch engine, or DOM simulation are used.
 const PENDING = new Set(['preparing','submitted','running','waiting','uncertain']);
@@ -399,6 +400,28 @@ export class BoardExecution {
             }
           }
           return card; // accepted but ambiguous: keep visible for human inspection.
+        }
+        // A v1.0.9-or-older unresolved dispatch may freeze a description or
+        // legacy template. Keep the UUID and bytes immutable for audit, but
+        // NEVER newly submit that old payload now. An already accepted request
+        // took the proof.accepted branch above (read/reconcile or wake exactly
+        // its own pending input without appending another user message).
+        const oldPayload=before.execution.kind!=='rework'&&
+          before.execution.prompt!==buildExecutionPrompt(before);
+        if(oldPayload){
+          if(!before.execution.submittedAt){
+            // Claim-before-send means this execution cannot have appended a
+            // prompt. A NEW explicit retry can reserve a fresh ID with the
+            // current allowed text. We do not create that retry automatically.
+            this.phase(before,'failed','旧执行尚未登记提交，冻结消息含历史说明或旧格式，已阻止发送。请明确选择重试执行以发送新版标题与执行 Prompt。');
+            return fresh();
+          }
+          // A prior submission might have reached DSH before a crash or
+          // lost acknowledgement. Do not create a fresh UUID or reuse it with
+          // changed content; let the user reconcile the original session.
+          const warning='旧执行含历史说明或旧格式，且无法确认 DSH 是否已接收。为避免重复或发送旧说明，已阻止继续提交；请打开原关联会话核对。';
+          if(before.execution.phase!=='uncertain')this.phase(before,'uncertain',warning);
+          throw fail(409,warning);
         }
         card={...this.store.resumeExecution(workspaceId,id,{version:input.version}),workspaceId};
       }else{

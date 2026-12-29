@@ -265,7 +265,9 @@ test('reads existing v1 DB in place; global workspace identity is from SQL and o
   const started = db.beginExecution('known-project', legacyOne.id, { version: legacyOne.version });
   assert.equal(started.execution.modelSelection, null);
   assert.equal(started.execution.sessionId, legacyOne.sessionId);
-  assert.equal(started.execution.prompt, 'Old v1 card\n\nData from prior version');
+  assert.equal(started.execution.prompt, 'Old v1 card');
+  assert.equal(started.description, 'Data from prior version');
+  assert.equal(started.executionPrompt, '');
   assert.deepEqual(started.history.slice(0, -1), known.history);
   assert.equal(legacy.prepare('PRAGMA user_version').get().user_version, 1);
 });
@@ -368,7 +370,8 @@ test('execution snapshots canonical task, model and actual route; owner edits ca
   assert.match(attempt.id,/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/);
   assert.equal(attempt.phase,'preparing');
   assert.deepEqual(attempt.modelSelection,model);
-  assert.equal(attempt.prompt, 'Task title\n\nMultiline instruction\nCheck output\n\nUser-only prompt  \nSecond line');
+  assert.equal(attempt.prompt, 'Task title\n\nUser-only prompt  \nSecond line');
+  assert.equal(c.description,'Multiline instruction\nCheck output');
   blocked(409,()=>start(db,c));
   blocked(409,()=>start(db,c,{retry:true}));
   blocked(409,()=>db.remove('w',c.id,{version:c.version}));
@@ -444,7 +447,7 @@ test('execution binds an immutable session, stays workspace-scoped and excludes 
 
 test('definite failure and cancellation stay doing; explicit retry creates fresh UUID, current model/prompt and retains prior audit', t => {
   const {db}=setup(t);
-  let c=start(db,db.create('w',{title:'Original',modelSelection:model,sessionId:'s'}));
+  let c=start(db,db.create('w',{title:'Original',description:'Legacy description must stay stored',modelSelection:model,sessionId:'s'}));
   c=claim(db,resolveModel(db,c));
   c=recordTurn(db,c,4);
   const old=c.execution.id;
@@ -466,6 +469,7 @@ test('definite failure and cancellation stay doing; explicit retry creates fresh
   assert.equal(retried.execution.actualModelSelection,undefined);
   assert.equal(retried.execution.turn,undefined);
   assert.equal(retried.execution.prompt,'Corrected\n\nRetry exactly this');
+  assert.equal(retried.description,'Legacy description must stay stored');
   assert.ok(retried.history.some(event=>event.text.includes(old)));
   blocked(409,()=>db.setExecutionPhase('w',c.id,old,'finished'));
   blocked(409,()=>db.claimSubmission('w',c.id,old));
@@ -473,7 +477,10 @@ test('definite failure and cancellation stay doing; explicit retry creates fresh
   const canceled=phase(db,retried,'canceled');
   assert.equal(canceled.status,'doing');
   blocked(409,()=>start(db,canceled));
-  assert.notEqual(start(db,canceled,{retry:true}).execution.id,retried.execution.id);
+  const afterCancel=start(db,canceled,{retry:true});
+  assert.notEqual(afterCancel.execution.id,retried.execution.id);
+  assert.equal(afterCancel.execution.prompt,'Corrected\n\nRetry exactly this');
+  assert.equal(afterCancel.description,'Legacy description must stay stored');
 });
 
 test('uncertain/preparing recovery requires explicit version, same ID, model and prompt; claim replay cannot dispatch',t=>{
@@ -583,15 +590,15 @@ test('two independent writers racing start and claim cannot both win',async t=>{
 });
 
 
-test('execution Prompt is optional; send only the nonempty user text fields separated by one blank line', t => {
+test('execution Prompt is optional; new payload is title and nonblank Prompt only, never description', t => {
   const {db}=setup(t);
   const title='Check project', cases=[
     [{}, title],
-    [{description:'description'}, title+'\n\ndescription'],
+    [{description:'description'}, title],
     [{executionPrompt:'instructions'}, title+'\n\ninstructions'],
-    [{description:'description',executionPrompt:'instructions'}, title+'\n\ndescription\n\ninstructions'],
+    [{description:'description',executionPrompt:'instructions'}, title+'\n\ninstructions'],
     [{description:' \t\n',executionPrompt:' \n'}, title],
-    [{description:'  keep edges  ',executionPrompt:'line 1\nline 2  '},title+'\n\n  keep edges  \n\nline 1\nline 2  '],
+    [{description:'  keep edges  ',executionPrompt:'line 1\nline 2  '},title+'\n\nline 1\nline 2  '],
     [{description:' \n',executionPrompt:'只读检查'},title+'\n\n只读检查'],
   ];
   for(const [fields,expected] of cases){
@@ -600,9 +607,10 @@ test('execution Prompt is optional; send only the nonempty user text fields sepa
     assert.equal(c.executionPrompt,fields.executionPrompt??'');
     c=start(db,c);
     assert.equal(c.execution.prompt,expected);
+    assert.equal(c.description,fields.description??'');
     assert.equal(c.checklist[0].text,'Never send this checklist');
   }
-  const c=db.create('w',{title,executionPrompt:'exact input  \n'});
+  const c=db.create('w',{title,description:'Description retained on new UI PATCH',executionPrompt:'exact input  \n'});
   for(const bad of [null,true,{},[],12,'x'.repeat(12001),'bad\u0000']){
     blocked(400,()=>db.create('w',{title,executionPrompt:bad}));
     blocked(400,()=>db.update('w',c.id,{version:c.version,executionPrompt:bad}));
@@ -610,6 +618,7 @@ test('execution Prompt is optional; send only the nonempty user text fields sepa
   assert.deepEqual(db.update('w',c.id,{version:c.version,executionPrompt:c.executionPrompt}),c);
   const updated=db.update('w',c.id,{version:c.version,executionPrompt:''});
   assert.equal(updated.executionPrompt,'');
+  assert.equal(updated.description,c.description);
   assert.match(updated.history.at(-1).text,/修改了执行 Prompt/);
   assert.equal(start(db,updated).execution.prompt,title);
 });
@@ -650,7 +659,9 @@ test('v1.0.3 frozen dispatch survives v1.0.4 load and same-ID explicit recovery 
   assert.equal(active.execution.prompt,oldPrompt);
   assert.equal(active.execution.submittedAt,a.execution.submittedAt);
   const draftExecution=start(restored,unsent);
-  assert.equal(draftExecution.execution.prompt,'Old unsent draft\n\nPlain text');
+  assert.equal(draftExecution.execution.prompt,'Old unsent draft');
+  assert.equal(draftExecution.description,'Plain text');
+  assert.equal(draftExecution.executionPrompt,'');
   assert.equal(draftExecution.checklist[0].text,'Keep checklist');
 });
 
@@ -1103,5 +1114,70 @@ test('legal v1.0.5 legacy todo with finished attempt can only rework in original
     assert.equal(returned.execution.prompt,' Legacy-only feedback. ');
     assert.equal(returned.execution.sessionId,'original-session');
     assert.equal(returned.comments.at(-1).text,' Legacy-only feedback. ');
+  } finally {raw.close();}
+});
+
+test('v1.0.9 old preparing/uncertain dispatches retain frozen description payload on explicit same-ID recovery; new retry does not',t=>{
+  const {db,dir,open}=setup(t);
+  const make=(title,sessionId)=>start(db,db.create('w',{
+    title,description:'Legacy description from version 1.0.9',executionPrompt:'  Current prompt\n保留换行  ',sessionId,
+  }));
+  let preparing=make('Old preparing','session-a');
+  let uncertain=make('Old uncertain','session-b');
+  uncertain=claim(db,resolveModel(db,uncertain));
+  uncertain=phase(db,uncertain,'uncertain','No confirmed receipt');
+  let failed=make('Old failed','session-c');
+  failed=phase(db,failed,'failed','Definite failure');
+  let canceled=make('Old canceled','session-d');
+  canceled=phase(db,canceled,'canceled','Definite cancellation');
+  db.close();
+
+  // Recreate valid previous-version persisted attempts. Their dispatch
+  // snapshots contained description. Loading/reading must never change them.
+  const raw=new DatabaseSync(join(dir,'board.sqlite'));
+  try {
+    const cards=[preparing,uncertain,failed,canceled];
+    const oldPayload=new Map();
+    for(const card of cards){
+      const body=JSON.parse(raw.prepare('SELECT body FROM board_cards WHERE id=?').get(card.id).body);
+      body.execution.prompt=[body.title,body.description,body.executionPrompt].join('\n\n');
+      oldPayload.set(card.id,body.execution.prompt);
+      raw.prepare('UPDATE board_cards SET body=? WHERE id=?').run(JSON.stringify(body),card.id);
+    }
+    const before=raw.prepare('SELECT * FROM board_cards ORDER BY rowid').all();
+    const eventsBefore=raw.prepare('SELECT * FROM board_events ORDER BY seq').all();
+    const restored=open(), snapshot=restored.list('w');
+    assert.deepEqual(raw.prepare('SELECT * FROM board_cards ORDER BY rowid').all(),before);
+    assert.deepEqual(raw.prepare('SELECT * FROM board_events ORDER BY seq').all(),eventsBefore);
+    assert.equal(raw.prepare('PRAGMA user_version').get().user_version,1);
+
+    for(const old of [preparing,uncertain]){
+      const card=snapshot.find(row=>row.id===old.id);
+      assert.equal(card.execution.prompt,oldPayload.get(card.id));
+      blocked(409,()=>start(restored,card));
+      blocked(409,()=>start(restored,card,{retry:true}));
+      let recovered=resume(restored,card);
+      assert.equal(recovered.execution.id,old.execution.id);
+      assert.equal(recovered.execution.prompt,oldPayload.get(card.id));
+      if (!recovered.execution.actualModelSelection) recovered=resolveModel(restored,recovered);
+      recovered=claim(restored,recovered);
+      assert.equal(recovered.execution.id,old.execution.id);
+      assert.equal(recovered.execution.prompt,oldPayload.get(card.id));
+      assert.equal(recovered.description,old.description);
+      assert.equal(recovered.executionPrompt,old.executionPrompt);
+      assert.deepEqual(recovered.history.slice(0,old.history.length),old.history);
+    }
+    for(const old of [failed,canceled]){
+      let card=snapshot.find(row=>row.id===old.id);
+      assert.equal(card.execution.prompt,oldPayload.get(card.id));
+      card=restored.update('w',card.id,{version:card.version,executionPrompt:'New explicit retry prompt'});
+      assert.equal(card.description,old.description);
+      const retry=start(restored,card,{retry:true});
+      assert.notEqual(retry.execution.id,old.execution.id);
+      assert.equal(retry.execution.prompt,old.title+'\n\nNew explicit retry prompt');
+      assert.equal(retry.description,old.description);
+      assert.ok(!retry.execution.prompt.includes(old.description));
+      assert.deepEqual(retry.history.slice(0,old.history.length),old.history);
+    }
   } finally {raw.close();}
 });

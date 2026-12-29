@@ -65,3 +65,14 @@
 Markdown 采用本地固定 [markdown-it 15.2.2](https://registry.npmjs.org/markdown-it/-/markdown-it-15.2.2.tgz) 官方 MIT UMD 浏览器包（vendor 文件 SHA-256 `73b83f8f259b662902312ef03f3d4c3aa2426646e140f86eed764e04239d7c26`），经过独立严格允许列表的 token→DOM 渲染器；不使用
 `innerHTML` 将模型内容注入页面，不加载外链图片，不执行原文 HTML。参见 `licenses/` 中
 渲染依赖的许可与第三方通知（`markdown-it-MIT.txt`、`markdown-it-BUNDLED-NOTICES.txt`）；后者依官方源映射核对浏览器包内的确切依赖版本。
+
+
+## v1.0.10 只保留标题与执行 Prompt
+
+根据用户要求移除任务描述交互并从新请求合成规则排除历史描述。
+保留原存储字段和已登记执行快照；不迁移、不删除、不主动回填或重发。正常新请求由标题与
+非空执行 Prompt 组成，明确返工/返工重试继续只发送原用户意见。
+
+
+v1.0.10 同时将用户人工验收与反馈返工入口收拢到详情交接区；看板拖动仍只引导到
+相应明确确认，不直接绕过人工验收或必填反馈。没有新的任务状态或服务权限。

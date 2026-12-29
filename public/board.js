@@ -285,7 +285,10 @@ function renderCard(c) {
   const header=node('div','card-header'), chevron=node('span','card-chevron');
   chevron.setAttribute('aria-hidden','true');header.append(title,project,chevron);
   a.append(header,body);body.append(meta);
-  if (c.description) body.append(node('p','card-desc',c.description));
+  if (typeof c.executionPrompt==='string' && c.executionPrompt.trim()) {
+    const prompt=node('p','card-prompt',c.executionPrompt);prompt.title=c.executionPrompt;
+    body.append(prompt);
+  }
   const model = node('div','model-label'), label = modelLabel(c.modelSelection);
   model.title = label; model.append(node('span','',label)); body.append(model);
   const phase = isPending(c) && !c.execution?.phase ? 'preparing' : c.execution?.phase;
@@ -312,17 +315,13 @@ function renderCard(c) {
     const open = btn('','quick session-link',() => sendOpen(c),'open');
     open.title = '打开会话'; open.setAttribute('aria-label','打开会话：'+c.title); actions.append(open);
   }
-  if (act) {
+  if (act && !act.rework) {
     const advance = btn(isPending(c) ? '正在处理…' : act.label,'quick execute-action',() => execute(c));
     advance.append(icon('arrow')); advance.setAttribute('aria-label',act.label+'：'+c.title); actions.append(advance);
-  } else if (allowedTargets(c).includes(stage.next)) {
+  } else if (!act && c.status!=='review' && allowedTargets(c).includes(stage.next)) {
     const advance = btn(stage.action,'quick',() => move(c,stage.next));
     advance.append(icon(c.status === 'review' ? 'check' : 'arrow'));
     advance.setAttribute('aria-label',stage.action+'：'+c.title); actions.append(advance);
-  }
-  if (editable(c) && c.status==='review' && !active(c)) {
-    const rework=btn('退回返工','quick rework-action',()=>openFeedback(c));
-    rework.setAttribute('aria-label','退回返工：'+c.title);actions.append(rework);
   }
   if (canCancel(c)) {
     const cancel=btn('取消执行','quick danger cancel-action',()=>void cancelCard(c));
@@ -373,7 +372,7 @@ function render() {
   const term = el('search').value.trim().toLowerCase(), priority = el('priority-filter').value;
   const filtered = !!(term || priority);
   const visible = data.cards.filter(c => (!priority || c.priority === priority) &&
-    (!term || (c.title + '\n' + (c.description || '')).toLowerCase().includes(term)));
+    (!term || (c.title + '\n' + (c.executionPrompt || '')).toLowerCase().includes(term)));
   el('project-count').textContent = loaded ? '全部项目 · ' + data.workspaces.length + ' 个可用' : '全部项目';
   el('reset').hidden = !filtered;
   const lanes = Object.entries(stages).map(([id,stage]) => {
@@ -430,7 +429,7 @@ function addCheck(text = '', done = false, focus = false) {
 }
 function fields() {
   return {
-    title:el('title').value.trim(), description:el('description').value, executionPrompt:el('execution-prompt').value, priority:el('priority').value,
+    title:el('title').value.trim(), executionPrompt:el('execution-prompt').value, priority:el('priority').value,
     sessionId:el('session').value || null, modelSelection:selectedModel(),
     checklist:[...el('checklist').children].map(r => ({text:r.querySelector('[type=text]').value.trim(),done:r.querySelector('[type=checkbox]').checked}))
   };
@@ -461,11 +460,11 @@ function openEditor(c) {
   renderProject();
   notice('form-error');
   el('editor-heading').textContent = c ? '任务详情' : '新建任务';
-  el('title').value = c?.title || ''; el('description').value = c?.description || '';
+  el('title').value = c?.title || '';
   el('execution-prompt').value = c?.executionPrompt || '';
   el('priority').value = c?.priority || 'normal'; el('status').value = c?.status || 'todo'; el('status').disabled = true;
   for (const opt of el('status').options) opt.disabled = opt.value !== el('status').value;
-  for (const id of ['title','description','execution-prompt']) el(id).disabled = blockedFields(c);
+  for (const id of ['title','execution-prompt']) el(id).disabled = blockedFields(c);
   el('priority').disabled = done || unavailable;
   renderModels(c?.modelSelection || null); renderSessions(c?.sessionId);
   el('checklist').replaceChildren(); (c?.checklist || []).forEach(item => addCheck(item.text,item.done)); updateChecks();
@@ -585,12 +584,7 @@ async function move(c, status) {
   if (changing || loading || !loaded || !editable(c) || !allowedTargets(c).includes(status)) return;
   if (c.status === 'review' && status === 'doing') { openFeedback(c); return; }
   if (c.status === 'todo' && status === 'doing') { execute(c); return; }
-  if (status === 'done') {
-    if (c.checklist?.some(i => !i.done)) {
-      openEditor(c); notice('form-error','还有未核对的检查项。请逐项核对并保存，再执行人工验收。'); return;
-    }
-    if (!(await approve(c))) return;
-  }
+  if (c.status==='review' && status==='done') { openApproval(c); return; }
   await mutate(c.workspaceId,cardPath(c),'PATCH',{version:c.version,status},'任务已移至' + stages[status].label,false,c.id);
 }
 el('card-form').addEventListener('submit',async e => {
@@ -637,6 +631,8 @@ function controlDetail() {
   el('detail-open-session').disabled=blocked;
   el('detail-feedback').disabled=!permitted||changing;
   el('feedback-send').disabled=blocked||!!dispatching||!canRework(c)||!el('detail-feedback').value.trim();
+  el('feedback-approve').hidden=!canApprove(c);
+  el('feedback-approve').disabled=blocked||!!dispatching;
   el('feedback-form').hidden=!canRework(c)&&!el('detail-feedback').value.trim();
 }
 function renderDetail() {
@@ -667,12 +663,13 @@ function renderDetail() {
   el('detail-meta').replaceChildren(...badges,node('span','',workspaceTitle(c)+(permitted?'':'（不可用）')),
     node('span','',modelLabel(c.modelSelection)),node('span','','版本 '+c.version),
     node('span','','更新 '+stateDate(c.updatedAt,true)));
-  readText('detail-description',c.description); readText('detail-prompt',c.executionPrompt);
+  readText('detail-prompt',c.executionPrompt);
   el('detail-check-wrap').hidden=!c.checklist?.length;
   el('detail-checklist').replaceChildren(...(c.checklist||[]).map(i=>node('li','',(i.done?'✓ ':'○ ')+i.text)));
   renderMessages(c);
   el('feedback-status').textContent=eligible
-    ? '发送修改意见将退回返工，直接在原关联会话发送本次文字；不会重发标题、描述或执行 Prompt。'
+    ? (canApprove(c)?'可以确认验收，或填写修改意见退回返工。':'') + '发送修改意见只会在原关联会话发送本次文字；不会重发标题或执行 Prompt。'
+    : canApprove(c) ? '如果已核对交付成果，可在这里人工验收通过。'
     : active(c) ? '任务仍在执行或等待用户；本轮结束前不能发送新的返工意见。'
     : c.status==='done' ? '任务已验收。如需继续，请先重新打开任务。'
     : !c.sessionId || !scopedSessions(c.workspaceId).some(s=>s.id===c.sessionId) ? '返工需要可用的关联会话。'
@@ -754,6 +751,34 @@ function openFeedback(c) {
     notice('detail-error','当前任务尚不能返工：需要可用的关联会话及可返工状态。');
   }
 }
+function canApprove(c) {
+  return editable(c)&&c.status==='review'&&allowedTargets(c).includes('done');
+}
+function openApproval(c) {
+  if(!el('detail').open)openDetail(c);
+  const fresh=detailCard();
+  if(fresh&&fresh.id===c.id&&fresh.workspaceId===c.workspaceId&&canApprove(fresh)) {
+    el('feedback-approve').hidden=false;el('feedback-approve').focus();
+    el('feedback-approve').scrollIntoView({block:'nearest'});
+  }
+}
+el('feedback-approve').addEventListener('click',async()=>{
+  const c=detailCard();
+  if(!canApprove(c)||changing||loading||!loaded||dispatching)return;
+  if(el('detail-feedback').value.trim()) {
+    notice('detail-error','还有未发送的修改意见。请先发送返工意见，或清空输入框后再确认验收。');return;
+  }
+  if(c.checklist?.some(i=>!i.done)) {
+    openEditor(c);notice('form-error','还有未核对的检查项。请逐项核对并保存，再返回详情执行人工验收。');return;
+  }
+  if(!(await approve(c)))return;
+  const fresh=detailCard();
+  if(!fresh||fresh.id!==c.id||fresh.workspaceId!==c.workspaceId||fresh.version!==c.version||
+      !canApprove(fresh)||fresh.checklist?.some(i=>!i.done)||el('detail-feedback').value.trim()) {
+    notice('detail-error','任务或检查项已变化，请重新核对后再确认验收。');return;
+  }
+  await mutate(fresh.workspaceId,cardPath(fresh),'PATCH',{version:fresh.version,status:'done'},'人工验收通过',false,fresh.id);
+});
 function newReworkRecorded(row,before,text) {
   if(!row||row.id!==before.id||row.workspaceId!==before.workspaceId||row.version<=before.version)return false;
   const oldIds=new Set((before.comments||[]).map(comment=>comment.id));

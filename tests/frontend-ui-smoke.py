@@ -35,7 +35,8 @@ def run(top,url):
                 "description":"","checklist":[],"sessionId":None,"execution":None,"modelSelection":None,
                 "intervention":{"mode":"auto","note":""},"comments":[],"handoffs":[],
                 "updatedAt":"2025-01-01T00:00:00Z","history":[{"at":"2025-01-01T00:00:00Z","text":"创建任务"}],**values}
-    state["B"].append(card("B","old-b",title="乙的旧任务",sessionId="b-session"))
+    legacy_description="只保存在历史数据库中的旧描述，不应显示或搜索"
+    state["B"].append(card("B","old-b",title="乙的旧任务",sessionId="b-session",description=legacy_description))
     state["O"].append(card("O","orphan",title="孤立任务",status="done",sessionId="missing"))
 
     def api(route):
@@ -52,7 +53,7 @@ def run(top,url):
         else:
             wid=parse_qs(u.query)["workspace"][0]
             assert wid in projects and req.headers["x-board-request"]=="local"
-            body=req.post_data_json;assert "workspaceId" not in body
+            body=req.post_data_json;assert "workspaceId" not in body and "description" not in body
             if body.get("sessionId"): assert body["sessionId"]==sessions[wid]
             writes.append((wid,m,body))
             rows=state[wid]
@@ -189,11 +190,31 @@ def run(top,url):
     state["A"].clear();state["O"][0]["status"]="done"
     top.set_viewport_size({"width":1200,"height":740})
     page.click("#refresh");expect(q(".card[data-id=geometry]")).to_have_count(0)
+    legacy=q(".card[data-id=old-b]")
+    assert "description" not in q("#search").get_attribute("placeholder").lower()
+    expect(q("#search")).to_have_attribute("placeholder","搜索标题或执行 Prompt…")
+    view_card(legacy);expect(q("#detail-prompt")).to_have_text("未填写")
+    assert not q("#description,#detail-description,.card-desc,.card-prompt").count()
+    assert legacy_description not in q("#detail").inner_text()
+    page.click("#detail-edit");expect(q("#execution-prompt")).to_have_value("")
+    assert not q("#description").count()
+    page.select_option("#priority","high");page.click("#save")
+    assert writes[-1][2].keys()=={"version","priority"}
+    assert state["B"][0]["description"]==legacy_description and "executionPrompt" not in state["B"][0]
+    close_detail();legacy.locator(".card-title").click();expect(legacy).to_have_attribute("data-expanded","false")
+    page.fill("#search",legacy_description);expect(legacy).to_have_count(0);page.click("#reset")
+    state["B"][0]["executionPrompt"]="历史保留的执行Prompt关键词";state["B"][0]["version"]+=1
+    page.click("#refresh");page.fill("#search","执行Prompt关键词");expect(legacy).to_have_count(1)
+    expand(legacy);expect(legacy.locator(".card-prompt")).to_have_text("历史保留的执行Prompt关键词")
+    assert legacy_description not in legacy.inner_text()
+    view_card(legacy);expect(q("#detail-prompt")).to_have_text("历史保留的执行Prompt关键词")
+    close_detail();legacy.locator(".card-title").click();expect(legacy).to_have_attribute("data-expanded","false")
+    page.click("#reset");base_writes=len(writes)
     page.click("#new");expect(q("#workspace")).to_have_value("");expect(q("#save")).to_be_disabled();expect(q("#status")).to_be_disabled();expect(q("#status")).to_have_value("todo")
     page.select_option("#workspace","B");page.select_option("#session","b-session")
     page.select_option("#workspace","A");expect(q("#session")).to_have_value("")
     assert q("#session option").evaluate_all("(opts)=>opts.map(o=>o.value)")==["","a-session"]
-    page.fill("#title","<img onerror=test> 甲任务");page.fill("#description","说明");page.fill("#execution-prompt","执行原文\n\n第二段  ");page.select_option("#priority","high")
+    page.fill("#title","<img onerror=test> 甲任务");page.fill("#execution-prompt","执行原文\n\n第二段  ");page.select_option("#priority","high")
     wanted=json.dumps(["fixture-provider","thinker"],separators=(",",":"))
     simple=json.dumps(["fixture-provider","simple"],separators=(",",":"))
     page.select_option("#model",wanted);expect(q("#effort-field")).to_be_visible();page.select_option("#reasoning","high")
@@ -206,6 +227,7 @@ def run(top,url):
     assert writes[-1][2]["executionPrompt"]=="执行原文\n\n第二段  "
     assert writes[-1][2]["modelSelection"]=={"provider":"fixture-provider","model":"thinker","reasoningEffort":"high"}
     assert executions==[], "Saving a new todo must not execute"
+    assert "description" not in writes[-1][2]
 
     # Newly created and pre-existing cards show only project/title by default.
     expect(a).to_have_attribute("data-expanded","false")
@@ -219,7 +241,7 @@ def run(top,url):
     title=a.locator(".card-title");title.focus();title.press("Enter")
     expect(title).to_have_attribute("aria-expanded","true")
     title.press("Space");expect(title).to_have_attribute("aria-expanded","false")
-    expect(q("#detail")).to_be_hidden();assert not executions and len(writes)==1
+    expect(q("#detail")).to_be_hidden();assert not executions and len(writes)==base_writes+1
     # Expansion survives global refresh and hiding via a filter.
     expand(a);page.click("#refresh");expect(a).to_have_attribute("data-expanded","true")
     expect(b).to_have_attribute("data-expanded","false")
@@ -227,7 +249,7 @@ def run(top,url):
     expect(a).to_have_attribute("data-expanded","true")
     # Only the explicit detail action opens the independent read view.
     view_card(a)
-    expect(q("#detail-description")).to_have_text("说明")
+    assert not q("#detail-description,#description").count()
     expect(q("#detail-prompt")).to_contain_text("第二段")
     assert q("#detail").bounding_box()["width"]>750 and not q("#detail img").count()
     close_detail();expect(a).to_have_attribute("data-expanded","true")
@@ -235,14 +257,14 @@ def run(top,url):
     a.locator(".execute-action").drag_to(q("[data-status=doing]"))
     expect(q("[data-status=todo] .card[data-workspace=A]")).to_have_count(1)
     expect(q("#detail")).to_be_hidden();expect(a).to_have_attribute("data-expanded","true")
-    assert not executions and len(writes)==1
+    assert not executions and len(writes)==base_writes+1
     a.locator(".execute-action").click();expect(a.locator(".execution-badge")).to_have_text("执行中")
     expect(q("#detail")).to_be_hidden()
-    assert len(executions)==1 and executions[0]["workspaceId"]=="A" and len(writes)==1
+    assert len(executions)==1 and executions[0]["workspaceId"]=="A" and len(writes)==base_writes+1
     assert a.get_attribute("draggable")=="false"
     edit_card(a.locator(".card-title"))
     expect(q("#execution-prompt")).to_have_value("执行原文\n\n第二段  ")
-    for name in ("#title","#description","#execution-prompt","#model","#reasoning","#status","#session","#add-check","#delete"):
+    for name in ("#title","#execution-prompt","#model","#reasoning","#status","#session","#add-check","#delete"):
         expect(q(name)).to_be_disabled()
     page.click("#cancel");expect(q("#detail")).to_be_visible()
     # Actual waiting remains and old intervention/comments persist only as historical data.
@@ -291,16 +313,20 @@ def run(top,url):
     assert not chat.locator("img").count()
     # Editor is task-field-only even if a disabled status element is tampered with.
     page.click("#detail-edit");expect(q("#status")).to_be_disabled();expect(q("#status")).to_have_value("review")
-    page.fill("#description","更新的说明")
+    page.fill("#execution-prompt","更新的执行 Prompt")
     q("#status").evaluate("e=>e.value='doing'")
     page.click("#save");expect(q("#editor")).to_be_hidden()
     assert state["A"][0]["status"]=="review" and "status" not in writes[-1][2] and len(executions)==1
     close_detail()
-    # Expanded-board rework action focuses feedback without advancing.
-    before=len(writes);a.locator(".rework-action").click()
-    expect(q("#detail-feedback")).to_be_focused();expect(q("#feedback-send")).to_be_disabled()
+    # No card review/rework shortcuts remain. Chat is the only explicit entry.
+    assert not a.locator(".rework-action,.execute-action").count()
+    assert not a.get_by_role("button",name="人工验收：<img onerror=test> 甲任务").count()
+    before=len(writes);view_card(a)
+    expect(q("#feedback-approve")).to_be_visible();expect(q("#feedback-send")).to_be_disabled()
+    page.fill("#detail-feedback","尚未发送的意见");page.click("#feedback-approve")
+    expect(q("#detail-error")).to_contain_text("还有未发送")
     assert len(writes)==before and state["A"][0]["status"]=="review"
-    close_detail()
+    page.fill("#detail-feedback","");close_detail()
     # Drag review→doing also only opens feedback and leaves task in review.
     a.drag_to(q("[data-status=doing]"));expect(q("#detail")).to_be_visible();expect(q("#detail-feedback")).to_be_focused()
     assert len(writes)==before and not reworks
@@ -326,16 +352,26 @@ def run(top,url):
     assert chat.locator(".chat-message").evaluate_all("(els)=>els.map(e=>e.dataset.role)")==["user","assistant","user","assistant"]
     close_detail()
     expect(q("[data-status=review] .card[data-workspace=A]")).to_have_count(1,timeout=8000)
-    a.get_by_role("button",name="人工验收：<img onerror=test> 甲任务").click()
-    expect(q("#form-error")).to_contain_text("未核对");q(".check-row input[type=checkbox]").check();page.click("#save")
-    a.get_by_role("button",name="人工验收：<img onerror=test> 甲任务").click();page.click("#confirm-yes")
+    # Drag review→done opens and focuses approval in chat, with no status write.
+    before_approval=len(writes)
+    a.drag_to(q("[data-status=done]"))
+    expect(q("#detail")).to_be_visible();expect(q("#feedback-approve")).to_be_focused()
+    assert len(writes)==before_approval and state["A"][0]["status"]=="review"
+    page.click("#feedback-approve");expect(q("#editor")).to_be_visible()
+    expect(q("#form-error")).to_contain_text("未核对");expect(q("#status")).to_be_disabled()
+    q(".check-row input[type=checkbox]").check();page.click("#save")
+    expect(q("#editor")).to_be_hidden();expect(q("#detail")).to_be_visible()
+    assert state["A"][0]["status"]=="review" and len(writes)==before_approval+1
+    page.click("#feedback-approve");page.click("#confirm-yes")
     expect(q("[data-status=done] .card[data-workspace=A]")).to_have_count(1)
+    expect(q("#feedback-approve")).to_be_hidden();close_detail()
     edit_card(a.locator(".card-title"));expect(q("#title")).to_be_disabled();expect(q("#status")).to_be_disabled()
     page.click("#cancel");close_detail()
     a.get_by_role("button",name="重新打开：<img onerror=test> 甲任务").click()
-    expect(a.locator(".execute-action")).to_have_text("填写修改意见")
+    expect(q("[data-status=doing] .card[data-workspace=A]")).to_have_count(1)
+    assert not a.locator(".execute-action,.rework-action").count()
     assert len(executions)==1, "Manual reopen must not dispatch"
-    a.locator(".execute-action").click();expect(q("#detail")).to_be_visible();expect(q("#detail-feedback")).to_be_focused()
+    view_card(a);expect(q("#detail-feedback")).to_be_visible();expect(q("#feedback-approve")).to_be_hidden()
     second="重新打开后继续修改"
     page.fill("#detail-feedback",second);failure["rework"]="after";page.click("#feedback-send")
     expect(q("#detail-action-status")).to_contain_text("本次修改意见已记录")
@@ -395,7 +431,7 @@ def run(top,url):
     projects.pop("A");page.click("#refresh");expect(q("#project-count")).to_contain_text("1 个可用")
     page.click("#new");expect(q("#workspace")).to_have_value("B");expect(q("#workspace")).to_be_disabled();page.click("#cancel")
     assert len(executions)==5 and len(reworks)==2 and not errors, errors
-    print(f"PASS: board-only state controls, readonly detail/edit status, safe assistant Markdown and plain human text, equal empty/card row heights and inline geometry at 1200/820/760/360, compact default, keyboard/body toggle, explicit detail, retained expansion, wide read detail, real wait, chronological chat bubbles, genuine handoff, explicit rework/drag/focus, conflict and network uncertainty, cancel ack, global board, exact execution Prompt field, model and reasoning, explicit start click/drop/detail, retry/resume, review, scoped sessions, conflict and mobile. {len(writes)} writes, {len(executions)} simulated dispatches (no models).")
+    print(f"PASS: title/Prompt-only UI and search, legacy description retained but hidden without fallback, chat-only approval/rework and safe drag focus, readonly detail/edit status, safe assistant Markdown and plain human text, equal empty/card row heights and inline geometry at 1200/820/760/360, compact default, keyboard/body toggle, explicit detail, retained expansion, wide read detail, real wait, chronological chat bubbles, genuine handoff, explicit rework/drag/focus, conflict and network uncertainty, cancel ack, global board, exact execution Prompt field, model and reasoning, explicit start click/drop/detail, retry/resume, review, scoped sessions, conflict and mobile. {len(writes)} writes, {len(executions)} simulated dispatches (no models).")
 
 
 if __name__=="__main__":

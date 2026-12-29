@@ -144,6 +144,10 @@ export function boardHandler(ctx,store,execution=new BoardExecution(ctx,store)){
     }catch(e){const s=Number(e.status)||500;json(res,s,s===500?{error:'看板服务暂不可用，请查看本机终端。'}:{error:e.message});if(s===500)ctx.logger.warn('Board request failed: '+e.message);}
   };
 }
+export function linkedTaskView(store,workspaceId,sessionId){
+  return store.list(workspaceId).filter(c=>c.sessionId===sessionId)
+    .map(({id,title,executionPrompt,status,version,checklist})=>({id,title,executionPrompt,status,version,checklist}));
+}
 function locate(ctx,sid){
   return sid&&ctx.workspaceRegistry.list().find(w=>w.sessionIds.includes(sid));
 }
@@ -182,7 +186,7 @@ export async function apply(ctx){
   ctx.on('agent/resumed',payload=>{try{execution.onResume(payload);}catch{}},{global:true});
   ctx.tools.register(defineTool({name:'studio_my_cards',host:'independent',description:'Read task cards explicitly linked to your current DSH session. Does not list other sessions or workspaces.',parameters:{},output,isConcurrencySafe:()=>true,execute:async(_args,exec)=>{
     const id=exec.agent?.session?.id,w=locate(ctx,id);
-    return JSON.stringify(w?store.list(w.id).filter(c=>c.sessionId===id).map(({id,title,description,status,version,checklist})=>({id,title,description,status,version,checklist})):[]);
+    return JSON.stringify(w?linkedTaskView(store,w.id,id):[]);
   }}));
   ctx.tools.register(defineTool({name:'studio_submit_review',host:'independent',description:'Record concise review evidence for your own linked task. Actual DSH turn completion drives review; cannot complete or change an execution status.',parameters:{id:{type:'string',required:true},version:{type:'integer',required:true},note:{type:'string',required:true}},output,isConcurrencySafe:()=>false,execute:async(args,exec)=>{
     const sid=exec.agent?.session?.id,w=locate(ctx,sid),c=w&&store.list(w.id).find(c=>c.id===args.id&&c.sessionId===sid);

@@ -105,11 +105,13 @@ function cleanModelSelection(value) {
     selection.reasoningEffort = modelIdentifier(fields.reasoningEffort, '思考强度', 64);
   return selection;
 }
-function buildExecutionPrompt(card) {
-  // Send exactly the text the user entered. Trim only to detect empty sections;
-  // preserve intentional whitespace/newlines in each nonempty field. Do not
-  // add identifiers, labels, checklists, instructions or rework preambles.
-  return [card.title, card.description, card.executionPrompt]
+export function buildExecutionPrompt(card) {
+  // New normal executions and definitive retries send only the title and
+  // optional execution Prompt. Historic descriptions stay stored but never
+  // enter a new payload or backfill the Prompt. Trim only to detect emptiness;
+  // preserve intentional whitespace/newlines in the entered Prompt. Existing
+  // attempts recover their frozen payload separately; rework sends feedback.
+  return [card.title, card.executionPrompt]
     .filter(value => typeof value === 'string' && value.trim() !== '')
     .join('\n\n');
 }

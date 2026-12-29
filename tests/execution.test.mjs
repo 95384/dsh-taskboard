@@ -3,6 +3,7 @@ import test from 'node:test';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {DatabaseSync} from 'node:sqlite';
 import {BoardStore} from '../store.mjs';
 import {BoardExecution,executionProof,exclusiveTaskTurn} from '../execution.mjs';
 
@@ -47,7 +48,7 @@ function fixture(t){
   }};
  const engine=new BoardExecution(ctx,store);
  t.after(()=>{engine.close();store.close();rmSync(dir,{recursive:true,force:true});});
- return {store,engine,calls,sessions,agents,cancelCalls,queueCalls,disableModel:()=>{routeAllowed=false;},enableModel:()=>{routeAllowed=true;},lostAck:()=>{hold=true;}};
+ return {dir,store,engine,calls,sessions,agents,cancelCalls,queueCalls,disableModel:()=>{routeAllowed=false;},enableModel:()=>{routeAllowed=true;},lostAck:()=>{hold=true;}};
 }
 test('explicit start binds real session fixture, applies local selection, deduplicates, verifies waiting/review and rework',async t=>{
  const {store,engine,calls,sessions,agents}=fixture(t);
@@ -60,7 +61,8 @@ test('explicit start binds real session fixture, applies local selection, dedupl
  assert.equal(c.execution.phase,'submitted');assert.deepEqual(c.execution.actualModelSelection,selected);
  assert.equal(calls.length,1);assert.equal(calls[0].requestId,c.execution.id);
  assert.equal(calls[0].sessionId,c.sessionId);
- assert.deepEqual(calls[0].content,[{type:'text',text:'Test\n\nWork\n\nUse exact text  '}]);
+ assert.deepEqual(calls[0].content,[{type:'text',text:'Test\n\nUse exact text  '}]);
+ assert.equal(c.description,'Work');
  const s=sessions.get(c.sessionId),a=agents.get(c.sessionId);
  a.status='running';
  const data=log(c.execution.id).map((x,i)=>({...x,seq:i}));
@@ -250,4 +252,80 @@ test('lost rework acknowledgement preserves comment + exact request ID, stale su
  assert.equal(c.execution.id,id);assert.equal(c.execution.prompt,feedback);
  c=await engine.start('w',c.id,{version:c.version,resume:true});
  assert.equal(calls.length,2);assert.equal(c.comments.length,1);assert.equal(c.execution.id,id);
+});
+
+
+test('actual normal retry ignores legacy description; no backfill or original metadata in request',async t=>{
+ const {store,engine,calls,disableModel,enableModel}=fixture(t);
+ let c=store.create('w',{title:'Legacy title',description:'Preserve old private description',modelSelection:selected});
+ disableModel();
+ c=await engine.start('w',c.id,{version:c.version});
+ assert.equal(c.execution.phase,'failed');assert.equal(c.execution.prompt,'Legacy title');assert.equal(calls.length,0);
+ assert.equal(c.executionPrompt,'');assert.equal(c.description,'Preserve old private description');
+ const prev=c.execution.id;
+ c=store.update('w',c.id,{version:c.version,executionPrompt:'  New prompt only  '});
+ enableModel();c=await engine.start('w',c.id,{version:c.version,retry:true});
+ assert.notEqual(c.execution.id,prev);assert.equal(calls.length,1);
+ assert.deepEqual(calls[0].content,[{type:'text',text:'Legacy title\n\n  New prompt only  '}]);
+ assert.equal(c.description,'Preserve old private description');assert.equal(c.executionPrompt,'  New prompt only  ');
+});
+
+
+// Emulate a v1.0.9 on-disk frozen request; migration must not edit the old
+// snapshot or issue a different payload using its receipt identity.
+function freezeLegacy(dir,cardId,text){
+ const raw=new DatabaseSync(join(dir,'board.sqlite'));
+ try{
+  const row=JSON.parse(raw.prepare('SELECT body FROM board_cards WHERE id=?').get(cardId).body);
+  row.execution.prompt=text;
+  raw.prepare('UPDATE board_cards SET body=? WHERE id=?').run(JSON.stringify(row),cardId);
+ }finally{raw.close();}
+}
+test('unsubmitted old description-bearing frozen attempt is retired without a send; only explicit new retry uses title and prompt',async t=>{
+ const {dir,store,engine,calls}=fixture(t);
+ let c=store.create('w',{title:'Old task',description:'Never resend historical desc',executionPrompt:'New user Prompt',modelSelection:selected});
+ c=store.beginExecution('w',c.id,{version:c.version});
+ const id=c.execution.id,old='Old task\n\nNever resend historical desc\n\nNew user Prompt';
+ freezeLegacy(dir,c.id,old);
+ c=await engine.start('w',c.id,{version:c.version,resume:true});
+ assert.equal(calls.length,0);assert.equal(c.execution.phase,'failed');assert.equal(c.execution.id,id);
+ assert.equal(c.execution.prompt,old);assert.match(c.execution.error,/尚未登记提交.*阻止发送/);
+ assert.equal(c.description,'Never resend historical desc');
+ c=await engine.start('w',c.id,{version:c.version,retry:true});
+ assert.equal(calls.length,1);assert.notEqual(c.execution.id,id);
+ assert.deepEqual(calls[0].content,[{type:'text',text:'Old task\n\nNew user Prompt'}]);
+});
+test('submitted old request with absent acceptance evidence stays uncertain, blocks payload replay or replacement',async t=>{
+ const {dir,store,engine,calls,sessions}=fixture(t);
+ let c=store.create('w',{title:'Old task',description:'Hidden desc',executionPrompt:'Prompt',modelSelection:selected});
+ c=await engine.start('w',c.id,{version:c.version});
+ const id=c.execution.id,old='Old task\n\nHidden desc\n\nPrompt';
+ freezeLegacy(dir,c.id,old);
+ // Crash/ack ambiguity: delivery proof unavailable, but claim was persisted.
+ sessions.get(c.sessionId).events.splice(0);
+ c=store.setExecutionPhase('w',c.id,id,'uncertain','Lost receipt');
+ await assert.rejects(engine.start('w',c.id,{version:c.version,resume:true}),{status:409,message:/无法确认 DSH 是否已接收/});
+ c=store.list('w')[0];assert.equal(calls.length,1);assert.equal(c.execution.id,id);assert.equal(c.execution.prompt,old);
+ assert.equal(c.execution.phase,'uncertain');
+ await assert.rejects(engine.start('w',c.id,{version:c.version,retry:true}),{status:409});
+ assert.equal(calls.length,1);
+});
+test('accepted old request can reconcile exact original UUID without another prompt; safe unsubmitted new payload still resumes',async t=>{
+ const {dir,store,engine,calls,sessions,agents}=fixture(t);
+ let c=store.create('w',{title:'Old task',description:'Hidden desc',executionPrompt:'Prompt',modelSelection:selected});
+ c=await engine.start('w',c.id,{version:c.version});
+ const id=c.execution.id,old='Old task\n\nHidden desc\n\nPrompt';
+ freezeLegacy(dir,c.id,old);
+ const s=sessions.get(c.sessionId),a=agents.get(c.sessionId);
+ s.events.splice(0,s.events.length,...seq(ownStart(id)));a.status='running';
+ c=store.setExecutionPhase('w',c.id,id,'uncertain');
+ c=await engine.start('w',c.id,{version:c.version,resume:true});
+ assert.equal(calls.length,1);assert.equal(c.execution.id,id);assert.equal(c.execution.prompt,old);
+ assert.equal(c.execution.phase,'running');
+ // A current allowed snapshot was reserved but not sent before shutdown.
+ let other=store.create('w',{title:'Current',description:'Not sent',executionPrompt:'Pure Prompt',modelSelection:selected});
+ other=store.beginExecution('w',other.id,{version:other.version});const stable=other.execution.id;
+ other=await engine.start('w',other.id,{version:other.version,resume:true});
+ assert.equal(calls.length,2);assert.equal(other.execution.id,stable);
+ assert.deepEqual(calls[1].content,[{type:'text',text:'Current\n\nPure Prompt'}]);
 });
