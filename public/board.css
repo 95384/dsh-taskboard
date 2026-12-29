@@ -109,9 +109,20 @@ dialog::backdrop{background:#12191370}#editor{width:min(600px,calc(100vw - 28px)
 .detail-pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
 .read-panel{border-radius:8px;background:var(--panel);border:1px solid var(--soft-line);padding:11px;min-width:0}
 .read-content{white-space:pre-wrap;color:var(--ink);overflow-wrap:anywhere;font-size:13px;line-height:1.65;min-height:48px;max-height:220px;overflow:auto}
-.read-content.empty{color:var(--muted)}.detail-check-wrap{margin-top:9px}
-#detail-checklist{list-style:none;margin:0;padding:0;display:flex;flex-wrap:wrap;gap:4px 12px;font-size:12px;color:var(--body)}
-#detail-checklist li{overflow-wrap:anywhere;max-width:100%}
+.read-content.empty{color:var(--muted)}
+.detail-check-wrap{border:1px solid var(--line);border-radius:8px;background:var(--panel);padding:11px 13px;margin:6px 0 12px;min-width:0}
+.detail-check-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:7px}
+.detail-check-head h4{margin:0;font-weight:650;font-size:13px;color:var(--ink)}
+#detail-check-count{font-size:12px;color:var(--muted);white-space:nowrap}
+#detail-checklist{list-style:none;margin:0;padding:0;display:grid;gap:5px;font-size:13px;color:var(--body)}
+#detail-checklist li{min-width:0}
+.detail-check-item{display:flex;align-items:flex-start;gap:9px;padding:5px 4px;min-width:0;border-radius:4px;line-height:1.45}
+.detail-check-item input{accent-color:var(--accent);width:16px;height:16px;flex:none;margin:2px 0 0;cursor:pointer}
+.detail-check-item input:disabled{cursor:default}
+.detail-check-item span{white-space:pre-wrap;overflow-wrap:anywhere;min-width:0}
+.detail-check-item:has(input:not(:disabled)):hover{background:var(--paper)}
+#detail-check-hint{margin-top:7px}
+.detail-check-wrap[aria-busy=true] #detail-check-hint{color:var(--accent)}
 .record-list{list-style:none;padding:0;margin:8px 0 0;max-height:290px;overflow:auto;display:grid;gap:6px}
 .record-entry{border-top:1px solid var(--line);padding:6px 0 0;font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--body)}
 .record-entry time{display:block;font-size:10px;color:var(--muted);margin-bottom:2px}

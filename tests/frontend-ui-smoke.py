@@ -27,7 +27,7 @@ def run(top,url):
     projects={"A":"甲项目","B":"乙项目"}
     state={"A":[],"B":[],"O":[]}
     sessions={"A":"a-session","B":"b-session"}
-    writes=[]; executions=[]; reworks=[]; errors=[]; opens=[]; failure={"rework":None,"bridge":None};bridge_errors=[]
+    writes=[]; executions=[]; reworks=[]; errors=[]; opens=[]; failure={"rework":None,"bridge":None,"checklist":None,"state":None};bridge_errors=[]
     top.on("pageerror",lambda exc: errors.append(str(exc)))
     def card(wid,cid,**values):
         return {"id":cid,"workspaceId":wid,"workspaceTitle":projects.get(wid,"已移除项目"),
@@ -47,6 +47,8 @@ def run(top,url):
                 result=next(c for c in state[wid] if c["id"]==cid)
             else:
                 assert u.path=="/studio-taskboard-api/state" and not u.query
+                if failure["state"]=="once":
+                    failure["state"]=None;route.abort();return
                 result={"workspace":"","workspaces":[{"id":k,"title":v} for k,v in projects.items()],
                         "cards":[c for rows in state.values() for c in rows],
                         "sessions":[{"id":sessions[k],"workspaceId":k,"title":v+"会话"} for k,v in projects.items()]}
@@ -87,7 +89,14 @@ def run(top,url):
                     assert not (c["status"] in ("todo","review") and body.get("status")=="doing"), "Start/rework must not PATCH status"
                     if c["status"]=="done" and "status" in body:
                         assert body["status"]=="todo" and set(body)=={"version","status"}, "Reopen must be passive done→todo"
+                    is_check=set(body)=={"version","checklist"}
+                    if is_check:
+                        assert c["status"]=="review" and [i["text"] for i in body["checklist"]]==[i["text"] for i in c["checklist"]]
+                        if failure["checklist"]=="before":
+                            failure["checklist"]=None;route.abort();return
                     result={**c,**body,"version":c["version"]+1};rows[idx]=result
+                    if is_check and failure["checklist"]=="get-fail":
+                        failure["checklist"]=None;failure["state"]="once"
                 else:
                     assert m=="DELETE";rows.pop(idx);result={}
         route.fulfill(status=200,json=result)
@@ -236,7 +245,8 @@ def run(top,url):
     page.select_option("#model",wanted);expect(q("#effort-field")).to_be_visible();page.select_option("#reasoning","high")
     page.select_option("#model",simple);expect(q("#effort-field")).to_be_hidden()
     page.select_option("#model",wanted);expect(q("#reasoning")).to_have_value("");page.select_option("#reasoning","high")
-    page.click("#add-check");q(".check-row input[type=text]").fill("核对成果");page.click("#save")
+    page.click("#add-check");q(".check-row input[type=text]").fill("核对成果")
+    page.click("#add-check");q(".check-row input[type=text]").last.fill("确认可交付");page.click("#save")
     a=q(".card[data-workspace=A]"); b=q(".card[data-id=old-b]")
     expect(a.locator(".card-title")).to_have_text("<img onerror=test> 甲任务")
     expect(a.locator(".card-project")).to_have_text("甲项目"); assert not a.locator("img").count()
@@ -293,6 +303,9 @@ def run(top,url):
     for name in ("#title","#execution-prompt","#model","#reasoning","#status","#session","#add-check","#delete"):
         expect(q(name)).to_be_disabled()
     page.click("#cancel");expect(q("#detail")).to_be_visible()
+    expect(q("#detail-checklist input[type=checkbox]")).to_have_count(2)
+    expect(q("#detail-checklist input[type=checkbox]").first).to_be_disabled()
+    expect(q("#detail-check-count")).to_contain_text("0/2")
     # Actual waiting remains and old intervention/comments persist only as historical data.
     state["A"][0]["intervention"]={"mode":"required","note":"历史介入备注"}
     state["A"][0]["history"].append({"at":"2025-01-01T00:00:01Z","text":"旧人工介入记录"})
@@ -348,11 +361,56 @@ def run(top,url):
     assert not a.locator(".rework-action,.execute-action").count()
     assert not a.get_by_role("button",name="人工验收：<img onerror=test> 甲任务").count()
     before=len(writes);view_card(a)
-    expect(q("#feedback-approve")).to_be_visible();expect(q("#feedback-send")).to_be_disabled()
-    page.fill("#detail-feedback","尚未发送的意见");page.click("#feedback-approve")
-    expect(q("#detail-error")).to_contain_text("还有未发送")
-    assert len(writes)==before and state["A"][0]["status"]=="review"
-    page.fill("#detail-feedback","");close_detail()
+    checks=q("#detail-checklist input[type=checkbox]")
+    first=page.get_by_role("checkbox",name="核对成果",exact=True)
+    second_checkbox=page.get_by_role("checkbox",name="确认可交付",exact=True)
+    expect(checks).to_have_count(2);expect(q("#detail-check-count")).to_contain_text("0/2")
+    assert q("#detail-check-wrap").evaluate("e=>!!(document.querySelector('#detail-messages').compareDocumentPosition(e)&Node.DOCUMENT_POSITION_FOLLOWING) && !!(e.compareDocumentPosition(document.querySelector('#feedback-form'))&Node.DOCUMENT_POSITION_FOLLOWING)")
+    expect(first).to_be_enabled();expect(second_checkbox).to_be_enabled()
+    expect(q("#feedback-approve")).to_be_disabled();expect(q("#feedback-send")).to_be_disabled()
+    page.fill("#detail-feedback","尚未发送的意见")
+    # Hold the first actual PATCH at the browser fetch boundary; no optimistic
+    # check and no second write are allowed before the first saves.
+    page.evaluate("""()=>{const original=window.fetch.bind(window);window.__holdCheck=true;
+      window.fetch=(url,opts)=>{
+        if(window.__holdCheck&&opts?.method==='PATCH'&&JSON.parse(opts.body||'{}').checklist){
+          window.__holdCheck=false;return new Promise(resolve=>window.__releaseCheck=()=>resolve(original(url,opts)));
+        }return original(url,opts);
+      };}""")
+    first.click();expect(q("#detail-check-hint")).to_contain_text("正在保存")
+    expect(first).not_to_be_checked();expect(first).to_be_disabled();expect(second_checkbox).to_be_disabled()
+    expect(q("#feedback-approve")).to_be_disabled();second_checkbox.evaluate("e=>e.click()")
+    assert len(writes)==before
+    page.evaluate("()=>window.__releaseCheck()")
+    expect(first).to_be_checked();expect(second_checkbox).to_be_enabled()
+    expect(q("#detail-check-count")).to_contain_text("1/2")
+    assert len(writes)==before+1 and set(writes[-1][2])=={"version","checklist"}
+    assert state["A"][0]["checklist"]==[{"text":"核对成果","done":True},{"text":"确认可交付","done":False}]
+    expect(q("#detail-feedback")).to_have_value("尚未发送的意见");expect(q("#feedback-approve")).to_be_disabled()
+    # Stale version and uncertain network outcome both restore actual state.
+    state["A"][0]["version"]+=1;second_checkbox.click()
+    expect(q("#detail-error")).to_contain_text("已刷新为服务器的实际勾选状态")
+    expect(second_checkbox).not_to_be_checked();expect(second_checkbox).to_be_enabled()
+    failure["checklist"]="before";second_checkbox.click()
+    expect(q("#detail-error")).to_contain_text("已刷新为服务器的实际勾选状态")
+    expect(second_checkbox).not_to_be_checked();expect(q("#detail-feedback")).to_have_value("尚未发送的意见")
+    # Confirmed successful PATCH with subsequent GET failure still shows the
+    # acknowledged server check; cannot approve while unsynchronized.
+    failure["checklist"]="get-fail";second_checkbox.click()
+    expect(q("#detail-error")).to_contain_text("本次勾选已确认保存")
+    expect(second_checkbox).to_be_checked();expect(q("#detail-check-count")).to_contain_text("2/2")
+    expect(q("#feedback-approve")).to_be_disabled();expect(q("#detail-check-refresh")).to_be_visible()
+    page.click("#detail-check-refresh");expect(q("#detail-check-refresh")).to_be_hidden()
+    expect(q("#feedback-approve")).to_be_enabled();expect(q("#detail-feedback")).to_have_value("尚未发送的意见")
+    # Clearing a check is also immediately durable and blocks approval again.
+    first.click();expect(first).not_to_be_checked();expect(first).to_be_enabled()
+    expect(q("#detail-check-count")).to_contain_text("1/2");expect(q("#feedback-approve")).to_be_disabled()
+    assert state["A"][0]["checklist"][0]["done"] is False
+    first.click();expect(first).to_be_checked();expect(q("#feedback-approve")).to_be_enabled()
+    assert state["A"][0]["checklist"][0]["done"] is True and len(executions)==1
+    page.click("#feedback-approve");expect(q("#detail-error")).to_contain_text("还有未发送")
+    assert state["A"][0]["status"]=="review"
+    page.fill("#detail-feedback","");before=len(writes);close_detail()
     # Drag review→doing also only opens feedback and leaves task in review.
     a.drag_to(q("[data-status=doing]"));expect(q("#detail")).to_be_visible();expect(q("#detail-feedback")).to_be_focused()
     assert len(writes)==before and not reworks
@@ -379,14 +437,17 @@ def run(top,url):
     close_detail()
     expect(q("[data-status=review] .card[data-workspace=A]")).to_have_count(1,timeout=8000)
     # Drag review→done opens and focuses approval in chat, with no status write.
-    before_approval=len(writes)
+    view_card(a)
+    second_checkbox=page.get_by_role("checkbox",name="确认可交付",exact=True)
+    if second_checkbox.is_checked():
+        second_checkbox.click();expect(second_checkbox).not_to_be_checked();expect(second_checkbox).to_be_enabled()
+    close_detail();before_approval=len(writes)
     a.drag_to(q("[data-status=done]"))
-    expect(q("#detail")).to_be_visible();expect(q("#feedback-approve")).to_be_focused()
-    assert len(writes)==before_approval and state["A"][0]["status"]=="review"
-    page.click("#feedback-approve");expect(q("#editor")).to_be_visible()
-    expect(q("#form-error")).to_contain_text("未核对");expect(q("#status")).to_be_disabled()
-    q(".check-row input[type=checkbox]").check();page.click("#save")
-    expect(q("#editor")).to_be_hidden();expect(q("#detail")).to_be_visible()
+    expect(q("#detail")).to_be_visible();expect(q("#feedback-approve")).to_be_disabled()
+    expect(page.get_by_role("checkbox",name="确认可交付",exact=True)).to_be_focused()
+    assert len(writes)==before_approval and state["A"][0]["status"]=="review" and not q("#editor").is_visible()
+    second_checkbox=page.get_by_role("checkbox",name="确认可交付",exact=True)
+    second_checkbox.click();expect(second_checkbox).to_be_checked();expect(q("#feedback-approve")).to_be_enabled()
     assert state["A"][0]["status"]=="review" and len(writes)==before_approval+1
     page.click("#feedback-approve");page.click("#confirm-yes")
     expect(q("[data-status=done] .card[data-workspace=A]")).to_have_count(1)
@@ -493,7 +554,7 @@ def run(top,url):
     projects.pop("A");page.click("#refresh");expect(q("#project-count")).to_contain_text("1 个可用")
     page.click("#new");expect(q("#workspace")).to_have_value("B");expect(q("#workspace")).to_be_disabled();page.click("#cancel")
     assert len(executions)==5 and len(reworks)==2 and not errors, errors
-    print(f"PASS: detail-only execution/retry/recovery with busy, error and unavailable-model guards, passive reopen to todo, feedback-only restart and drag, legacy doing+finished support, title/Prompt-only UI and search, legacy description retained but hidden without fallback, chat-only approval/rework and safe drag focus, readonly detail/edit status, safe assistant Markdown and plain human text, equal empty/card row heights and inline geometry at 1200/820/760/360, compact default, keyboard/body toggle, explicit detail, retained expansion, wide read detail, real wait, chronological chat bubbles, genuine handoff, explicit rework/drag/focus, conflict and network uncertainty, cancel ack, global board, exact execution Prompt field, model and reasoning, explicit start click/drop/detail, retry/resume, review, scoped sessions, conflict and mobile. {len(writes)} writes, {len(executions)} simulated dispatches (no models).")
+    print(f"PASS: interactive review checklist immediate persistence, stale/network/sync recovery, busy guard, detail-only execution/retry/recovery with busy, error and unavailable-model guards, passive reopen to todo, feedback-only restart and drag, legacy doing+finished support, title/Prompt-only UI and search, legacy description retained but hidden without fallback, chat-only approval/rework and safe drag focus, readonly detail/edit status, safe assistant Markdown and plain human text, equal empty/card row heights and inline geometry at 1200/820/760/360, compact default, keyboard/body toggle, explicit detail, retained expansion, wide read detail, real wait, chronological chat bubbles, genuine handoff, explicit rework/drag/focus, conflict and network uncertainty, cancel ack, global board, exact execution Prompt field, model and reasoning, explicit start click/drop/detail, retry/resume, review, scoped sessions, conflict and mobile. {len(writes)} writes, {len(executions)} simulated dispatches (no models).")
 
 
 if __name__=="__main__":

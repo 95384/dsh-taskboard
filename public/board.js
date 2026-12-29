@@ -37,7 +37,7 @@ let loading = true, loaded = false, changing = false, current = null, initial = 
 let drag = null, refreshTicket = 0;
 const expandedCards = new Set();
 const cardKey = c => JSON.stringify([c.workspaceId,c.id]);
-let detailRef = null, detailSignature = '', suppressClickUntil = 0, suppressClickKey = '';
+let detailRef = null, detailSignature = '', suppressClickUntil = 0, suppressClickKey = '', checklistSaving = false;
 const detailCard = () => detailRef && data.cards.find(c => c.id === detailRef.id && c.workspaceId === detailRef.workspaceId);
 const canCancel = c => editable(c) && (['submitted','running','waiting'].includes(c.execution?.phase) ||
   c.execution?.phase==='uncertain' && !!c.sessionId);
@@ -628,7 +628,17 @@ function controlDetail() {
   el('detail-feedback').disabled=!permitted||changing;
   el('feedback-send').disabled=blocked||!!dispatching||!canRework(c)||!el('detail-feedback').value.trim();
   el('feedback-approve').hidden=!canApprove(c);
-  el('feedback-approve').disabled=blocked||!!dispatching;
+  el('feedback-approve').disabled=blocked||!!dispatching||!checklistComplete(c);
+  const checkEditable=canApprove(c)&&!blocked&&!dispatching&&!checklistSaving;
+  for(const input of el('detail-checklist').querySelectorAll('input[type=checkbox]'))input.disabled=!checkEditable;
+  el('detail-check-wrap').setAttribute('aria-busy',String(checklistSaving));
+  el('detail-check-refresh').hidden=loaded;
+  el('detail-check-refresh').disabled=loading||changing;
+  el('detail-check-hint').textContent=checklistSaving
+    ? '正在保存验收项，请等待确认…'
+    : !loaded ? '状态尚未同步，恢复连接或刷新后再继续。'
+    : canApprove(c) ? checklistComplete(c) ? '验收项已全部核对，可确认人工验收。' : '请勾选全部验收项后再确认人工验收。每次勾选立即保存。'
+    : '仅在待验收时可以在这里勾选；当前显示已保存的验收清单。';
   el('feedback-form').hidden=!canRework(c)&&!el('detail-feedback').value.trim();
 }
 function renderDetail() {
@@ -664,12 +674,11 @@ function renderDetail() {
     node('span','',modelLabel(c.modelSelection)),node('span','','版本 '+c.version),
     node('span','','更新 '+stateDate(c.updatedAt,true)));
   readText('detail-prompt',c.executionPrompt);
-  el('detail-check-wrap').hidden=!c.checklist?.length;
-  el('detail-checklist').replaceChildren(...(c.checklist||[]).map(i=>node('li','',(i.done?'✓ ':'○ ')+i.text)));
+  renderDetailChecklist(c);
   renderMessages(c);
   el('feedback-status').textContent=eligible
-    ? (canApprove(c)?'可以确认验收，或填写修改意见退回返工。':'') + '发送修改意见只会在原关联会话发送本次文字；不会重发标题或执行 Prompt。'
-    : canApprove(c) ? '如果已核对交付成果，可在这里人工验收通过。'
+    ? (canApprove(c)?(checklistComplete(c)?'可以确认验收，或填写修改意见退回返工。':'请先勾选全部验收项，或填写修改意见退回返工。'):'') + '发送修改意见只会在原关联会话发送本次文字；不会重发标题或执行 Prompt。'
+    : canApprove(c) ? (checklistComplete(c)?'如果已核对交付成果，可在这里人工验收通过。':'请先勾选全部验收项，再确认人工验收。')
     : active(c) ? '任务仍在执行或等待用户；本轮结束前不能发送新的返工意见。'
     : c.status==='done' ? '任务已验收。如需继续，请先重新打开至待办，再填写修改意见。'
     : !c.sessionId || !scopedSessions(c.workspaceId).some(s=>s.id===c.sessionId) ? '返工需要可用的关联会话。'
@@ -752,6 +761,69 @@ function openFeedback(c) {
     notice('detail-error','当前任务尚不能返工：需要可用的关联会话及可返工状态。');
   }
 }
+function checklistComplete(c) {
+  return !!c&&(c.checklist||[]).every(item=>item.done===true);
+}
+function renderDetailChecklist(c) {
+  const items=c.checklist||[];
+  el('detail-check-wrap').hidden=!items.length;
+  el('detail-check-count').textContent='已核对 '+items.filter(i=>i.done===true).length+'/'+items.length+' 项';
+  el('detail-checklist').replaceChildren(...items.map((item,index)=>{
+    const li=node('li'), label=node('label','detail-check-item'), input=node('input');
+    input.type='checkbox'; input.checked=item.done===true;
+    input.disabled=!canApprove(c)||loading||changing||!loaded||!!dispatching;
+    input.addEventListener('change',()=>void saveDetailChecklist(c,index,input));
+    label.append(input,node('span','',item.text));li.append(label);return li;
+  }));
+}
+async function saveDetailChecklist(rendered,index,input) {
+  const desired=input.checked, old=rendered.checklist[index].done===true;
+  // Keep the last confirmed check state until the owner PATCH succeeds. No
+  // optimistic second check, auto-retry, status transition or model invocation.
+  input.checked=old;
+  const c=detailCard();
+  if(changing||loading||checklistSaving||!loaded||dispatching||!canApprove(c))return;
+  if(!c||c.id!==rendered.id||c.workspaceId!==rendered.workspaceId||
+      c.version!==rendered.version||c.checklist[index]?.text!==rendered.checklist[index]?.text) {
+    detailSignature='';renderDetail();notice('detail-error','验收清单已更新，请核对当前状态后重新勾选。');
+    await refresh();return;
+  }
+  if(desired===old)return;
+  const checklist=c.checklist.map((item,i)=>({text:item.text,done:i===index?desired:item.done===true}));
+  const shouldFocus=document.activeElement===input;
+  checklistSaving=true;changing=true;notice('detail-error');notice('detail-action-status');controlState();
+  try {
+    const result=await api(cardPath(c),'PATCH',{version:c.version,checklist},c.workspaceId);
+    if(result?.id!==c.id||result.workspaceId!==c.workspaceId||!Number.isSafeInteger(result.version)||
+        result.version<=c.version||!Array.isArray(result.checklist)||result.checklist.length!==checklist.length||
+        result.checklist.some((item,i)=>item.text!==checklist[i].text||item.done!==checklist[i].done)) {
+      throw new Error('服务器尚未返回可确认的验收清单。');
+    }
+    const latest=data.cards.find(row=>row.id===c.id&&row.workspaceId===c.workspaceId);
+    if(latest&&result.version>=latest.version) {
+      data.cards=data.cards.map(row=>row===latest?result:row);detailSignature='';render();
+    }
+    await refresh();
+    if(loaded) { notice('detail-action-status','验收清单已保存。'); notify('验收清单已保存'); }
+    else notice('detail-error','本次勾选已确认保存，但后续同步失败。恢复连接并刷新后再验收。');
+  }catch(err) {
+    await refresh();
+    notice('detail-error',(err?.message||'暂未确认验收项保存结果。')+
+      (loaded?' 已刷新为服务器的实际勾选状态，请重新核对。':' 尚未取得最新状态；暂不可验收，请先刷新。'));
+  }finally {
+    checklistSaving=false;changing=false;controlState();
+    if(shouldFocus&&el('detail').open&&detailCard()?.id===c.id&&detailCard()?.workspaceId===c.workspaceId&&
+      (document.activeElement===document.body||document.activeElement===input)) {
+      const next=el('detail-checklist').querySelectorAll('input[type=checkbox]')[index];
+      if(next&&!next.disabled)next.focus();
+    }
+  }
+}
+el('detail-check-refresh').addEventListener('click',async()=>{
+  if(loading||changing)return;
+  await refresh();
+  if(loaded) {notice('detail-error');notice('detail-action-status','已刷新验收状态。');}
+});
 function canApprove(c) {
   return editable(c)&&c.status==='review'&&allowedTargets(c).includes('done');
 }
@@ -759,8 +831,14 @@ function openApproval(c) {
   if(!el('detail').open)openDetail(c);
   const fresh=detailCard();
   if(fresh&&fresh.id===c.id&&fresh.workspaceId===c.workspaceId&&canApprove(fresh)) {
-    el('feedback-approve').hidden=false;el('feedback-approve').focus();
-    el('feedback-approve').scrollIntoView({block:'nearest'});
+    if(checklistComplete(fresh)) {
+      el('feedback-approve').hidden=false;el('feedback-approve').focus();
+      el('feedback-approve').scrollIntoView({block:'nearest'});
+    } else {
+      const first=el('detail-checklist').querySelector('input:not(:checked):not(:disabled)');
+      if(first){first.focus();first.scrollIntoView({block:'nearest'});}
+      notice('detail-error','请先勾选全部验收项，再确认人工验收。');
+    }
   }
 }
 el('feedback-approve').addEventListener('click',async()=>{
@@ -769,13 +847,13 @@ el('feedback-approve').addEventListener('click',async()=>{
   if(el('detail-feedback').value.trim()) {
     notice('detail-error','还有未发送的修改意见。请先发送返工意见，或清空输入框后再确认验收。');return;
   }
-  if(c.checklist?.some(i=>!i.done)) {
-    openEditor(c);notice('form-error','还有未核对的检查项。请逐项核对并保存，再返回详情执行人工验收。');return;
+  if(!checklistComplete(c)) {
+    notice('detail-error','请先勾选全部验收项，再确认人工验收。');return;
   }
   if(!(await approve(c)))return;
   const fresh=detailCard();
   if(!fresh||fresh.id!==c.id||fresh.workspaceId!==c.workspaceId||fresh.version!==c.version||
-      !canApprove(fresh)||fresh.checklist?.some(i=>!i.done)||el('detail-feedback').value.trim()) {
+      !canApprove(fresh)||!checklistComplete(fresh)||el('detail-feedback').value.trim()) {
     notice('detail-error','任务或检查项已变化，请重新核对后再确认验收。');return;
   }
   await mutate(fresh.workspaceId,cardPath(fresh),'PATCH',{version:fresh.version,status:'done'},'人工验收通过',false,fresh.id);

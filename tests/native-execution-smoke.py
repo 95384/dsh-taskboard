@@ -2,7 +2,7 @@
 No real provider/model calls; the one-off test profile disables built-in network
 adapters and enables only a local test adapter. Install real DSH 0.4.0-rc.1,
 playwright/Chromium; set DSH_TEST_CLI and CHROMIUM_PATH, then run:
-  python tests/native-execution-smoke.py /path/to/dsh-taskboard-studio-1.0.12.tgz
+  python tests/native-execution-smoke.py /path/to/dsh-taskboard-studio-1.0.13.tgz
 """
 import os, sys, re, socket, time, json, signal, subprocess, tempfile, uuid, shutil, hashlib
 from pathlib import Path
@@ -58,6 +58,7 @@ def await_card(page,title,phase,timeout=25000):
     raise AssertionError(f'Expected {title} phase {phase}; latest: {latest}')
 
 LEGACY_DESC='HISTORICAL-DESCRIPTION-NEVER-SENT\nOld storage-only field must stay unchanged.'
+CHECK_TEXTS=['CHECKLIST FIRST MUST NOT BE SENT','CHECKLIST SECOND MUST NOT BE SENT']
 def exact_prompt(title,prompt=''):
     return '\n\n'.join(x for x in [title,prompt] if x.strip())
 
@@ -139,13 +140,14 @@ def assert_feedback_chat(board,title,roles,texts):
 
 def persisted(card):
     return (card['status'],card.get('sessionId'),(card.get('execution') or {}).get('id'),card.get('handoffs',[]),card.get('comments',[]),
-            card.get('description',''),card.get('executionPrompt',''),card.get('history',[]))
+            card.get('description',''),card.get('executionPrompt',''),card.get('history',[]),card.get('checklist',[]))
 
 def verify_message(attestations,record,call,expected):
     # Provider receives one exact user text block. The persisted attempt's
     # canonical prompt must be exactly the same string, not labelled/rewritten.
     assert record['execution']['prompt']==expected,(record['execution']['prompt'],expected)
     assert 'HISTORICAL-DESCRIPTION-NEVER-SENT' not in expected
+    assert not any(text in expected for text in CHECK_TEXTS)
     assert call['userText']==expected and call['textBlocks']==[expected] and call['blockCount']==1,(call,expected)
     assert call['sessionId']==record['sessionId']
     if call['rpcId'] is not None: assert call['rpcId']==record['execution']['id']
@@ -158,9 +160,10 @@ def create(board,page,title,model,effort='fixture-deep',session=None,prompt='',c
     board.locator('#title').fill(title)
     board.locator('#execution-prompt').fill(prompt)
     if checklist:
-        board.locator('#add-check').click()
-        board.locator('#checklist input[type=text]').fill('CHECKLIST MUST NOT BE SENT')
-        board.locator('#checklist input[type=checkbox]').check()
+        for text in CHECK_TEXTS:
+            board.locator('#add-check').click()
+            board.locator('#checklist input[type=text]').last.fill(text)
+            expect(board.locator('#checklist input[type=checkbox]').last).not_to_be_checked()
     option=json.dumps([provider,model],separators=(',',':'))
     board.locator('#model').select_option(value=option,timeout=15000)
     board.locator('#reasoning').select_option(value=effort)
@@ -178,6 +181,7 @@ def create(board,page,title,model,effort='fixture-deep',session=None,prompt='',c
     assert record['status']=='todo' and record.get('execution') is None
     assert record['modelSelection']=={'provider':provider,'model':model,'reasoningEffort':effort}
     assert record.get('description','')=='' and record.get('executionPrompt','')==prompt
+    if checklist:assert record['checklist']==[{'text':text,'done':False} for text in CHECK_TEXTS]
     if legacy_description is not None:
         # Simulate a card preserved from pre-v1.0.10. The owner API still
         # accepts the historical storage-only field, but the new UI never
@@ -386,6 +390,7 @@ def expansion_acceptance(board,page,record,log):
         # Only the explicit button now opens task detail.
         detail(board,title)
         expect(board.locator('#detail .detail-status')).to_have_text('待办')
+        check_items(board,[False,False],editable=False)
         expect(board.locator('#detail-execute')).to_have_text('开始执行')
         expect(board.locator('#detail-execute')).to_be_visible()
         expect(board.locator('#feedback-approve')).not_to_be_visible()
@@ -434,6 +439,101 @@ def no_review_shortcuts(board,title):
     assert not tile.get_by_role('button',name='人工验收：'+title,exact=True).count()
     assert not tile.get_by_role('button',name='退回返工：'+title,exact=True).count()
     return tile
+
+def check_items(board,selected,editable=True):
+    items=board.locator('#detail-checklist input[type=checkbox]')
+    expect(items).to_have_count(len(CHECK_TEXTS))
+    expect(board.locator('#detail-check-wrap')).to_be_visible()
+    for i,text in enumerate(CHECK_TEXTS):
+        expect(board.locator('#detail-checklist').get_by_role('checkbox',name=text,exact=True)).to_be_visible()
+        check=items.nth(i)
+        if selected[i]:expect(check).to_be_checked()
+        else:expect(check).not_to_be_checked()
+        if editable:expect(check).to_be_enabled()
+        else:expect(check).to_be_disabled()
+    expect(board.locator('#detail-check-count')).to_have_text(f'已核对 {sum(selected)}/{len(selected)} 项')
+    # Checklist belongs after the actual responses and before feedback and
+    # approval, not to the hidden editor or the former task-content section.
+    assert board.locator('#detail').evaluate('''el=>{
+      const m=el.querySelector('#detail-messages'),c=el.querySelector('#detail-check-wrap'),f=el.querySelector('#feedback-form'),a=el.querySelector('#feedback-approve');
+      return Boolean(m.compareDocumentPosition(c)&Node.DOCUMENT_POSITION_FOLLOWING) &&
+        Boolean(c.compareDocumentPosition(f)&Node.DOCUMENT_POSITION_FOLLOWING) &&
+        Boolean(c.compareDocumentPosition(a)&Node.DOCUMENT_POSITION_FOLLOWING);
+    }''')
+    return items
+
+def checklist_patch(board,page,card,index,expected_status):
+    # Use the real visible checkbox and inspect the actual owner HTTP
+    # response/request. These are not editor form changes or mock responses.
+    item=board.locator('#detail-checklist input[type=checkbox]').nth(index)
+    with page.expect_response(lambda r:r.request.method=='PATCH' and ('/studio-taskboard-api/cards/'+card['id']) in r.url) as result:
+        item.click()
+    response=result.value
+    assert response.status==expected_status,(response.status,response.text())
+    payload=response.request.post_data_json
+    expected=[dict(row) for row in card['checklist']]
+    expected[index]['done']=not expected[index]['done']
+    assert payload=={'version':card['version'],'checklist':expected},payload
+    return expected
+
+def review_checklist_acceptance(board,page,record,log):
+    title=record['title'];before=read_calls(log)
+    check_items(board,[False,False])
+    expect(board.locator('#feedback-approve')).to_be_disabled()
+    expect(board.locator('#editor')).not_to_be_visible()
+    rejected=api_write(page,record,'',{'version':record['version'],'status':'done'},'PATCH')
+    assert rejected['status']==409,rejected
+    partial_expected=checklist_patch(board,page,record,0,200)
+    partial=await_field(page,title,lambda c:c['checklist']==partial_expected)
+    assert partial['status']=='review' and partial['execution']==record['execution'] and partial['sessionId']==record['sessionId']
+    check_items(board,[True,False])
+    expect(board.locator('#feedback-approve')).to_be_disabled()
+    # Refresh/reopen from the actual board, not just local checkbox state.
+    close_detail(board)
+    with page.expect_response(lambda r:'/studio-taskboard-api/state' in r.url and r.request.method=='GET') as fresh:
+        board.locator('#refresh').click()
+    assert fresh.value.status==200
+    expect(board.locator('#new')).to_be_enabled()
+    detail(board,title)
+    check_items(board,[True,False])
+    # A different authorized owner client advances the card version, while
+    # this detail still holds its old snapshot. The next genuine checkbox
+    # action must get an actual 409, roll back and display current persisted
+    # state. It may not report success or overwrite the remote edit.
+    stale=card_of(page,title)
+    draft='Unsent test feedback survives stale checkbox conflict.'
+    board.locator('#detail-feedback').fill(draft)
+    changed=api_write(page,stale,'',{'version':stale['version'],'priority':'high'},'PATCH')
+    assert changed['status']==200,changed
+    current=card_of(page,title)
+    assert current['version']==stale['version']+1 and current['checklist']==partial_expected
+    assert current['priority']=='high'
+    checklist_patch(board,page,stale,1,409)
+    check_items(board,[True,False])
+    expect(board.locator('#feedback-approve')).to_be_disabled()
+    expect(board.locator('#detail-error')).to_be_visible()
+    expect(board.locator('#detail-feedback')).to_have_value(draft)
+    board.locator('#detail-feedback').fill('')
+    conflicted=card_of(page,title)
+    assert conflicted['version']==current['version'] and conflicted['checklist']==partial_expected and conflicted['priority']=='high'
+    fulfilled_expected=checklist_patch(board,page,current,1,200)
+    fulfilled=await_field(page,title,lambda c:c['checklist']==fulfilled_expected)
+    check_items(board,[True,True])
+    expect(board.locator('#feedback-approve')).to_be_enabled()
+    # Reversible true checkbox: uncheck a persisted item immediately gates
+    # approval again, then recheck before explicit final approval.
+    unchecked_expected=checklist_patch(board,page,fulfilled,1,200)
+    unchecked=await_field(page,title,lambda c:c['checklist']==unchecked_expected)
+    check_items(board,[True,False])
+    expect(board.locator('#feedback-approve')).to_be_disabled()
+    rechecked_expected=checklist_patch(board,page,unchecked,1,200)
+    fulfilled=await_field(page,title,lambda c:c['checklist']==rechecked_expected)
+    check_items(board,[True,True])
+    expect(board.locator('#feedback-approve')).to_be_enabled()
+    assert fulfilled['status']=='review' and fulfilled['execution']==record['execution'] and fulfilled['handoffs']==record['handoffs']
+    assert read_calls(log)==before,'Checklist interaction dispatched a provider request'
+    print('PASS: actual review detail inline checkbox PATCHes partial/full; incomplete approval blocked, refresh persists partial, real stale-version 409 rolls back and retains concurrent owner edit, all checked enables approval; zero provider calls.',flush=True)
+    return fulfilled
 
 def approve(board,title,already_open=False):
     if not already_open:
@@ -571,7 +671,7 @@ def acceptance(browser,origin,login,log):
         # explicit board action still runs the title-only ordinary prompt.
         detailtitle='Fixture detail '+uuid.uuid4().hex[:5]
         board.locator('#refresh').click()
-        detailed=create(board,page,detailtitle,'fixture-success',prompt=' \n ',legacy_description=LEGACY_DESC+' detail')
+        detailed=create(board,page,detailtitle,'fixture-success',prompt=' \n ',checklist=True,legacy_description=LEGACY_DESC+' detail')
         edit(board,detailtitle)
         board.locator('#priority').select_option('high')
         save_edit(board,page)
@@ -595,16 +695,22 @@ def acceptance(browser,origin,login,log):
         review_tile.drag_to(board.locator('.lane[data-status="done"]'))
         expect(board.locator('#detail')).to_be_visible()
         expect(board.locator('#detail-title')).to_have_text(first)
-        expect(board.locator('#feedback-approve')).to_be_focused()
+        expect(board.locator('#detail-checklist input[type=checkbox]').first).to_be_focused()
+        expect(board.locator('#feedback-approve')).to_be_disabled()
         expect(board.locator('#detail .detail-status')).to_have_text('待验收')
         untouched=card_of(page,first)
         assert untouched['status']=='review' and untouched['version']==pre_approval['version']
         assert read_calls(log)==approval_calls
+        checked=review_checklist_acceptance(board,page,untouched,log)
         approve(board,first,already_open=True)
         accepted=await_field(page,first,lambda c:c['status']=='done')
         assert accepted['status']=='done' and accepted['execution']['id']==done['execution']['id']
         assert len(calls_for(log,first))==1
-        print('PASS: review card hides both shortcuts; drag→done opens approval detail without changing card or dispatching; explicit chat-area approval completes.',flush=True)
+        assert accepted['checklist']==checked['checklist']
+        detail(board,first)
+        check_items(board,[True,True],editable=False)
+        close_detail(board)
+        print('PASS: review card hides shortcuts; drag→done opens unchecked review checklist; only all checked plus explicit approval completes, completed checkbox state read-only.',flush=True)
         # Review can never be silently changed to doing. A stale rework, a
         # blank feedback body and a direct PATCH must fail without model calls.
         initial_rework_calls=read_calls(log)
@@ -694,6 +800,18 @@ def acceptance(browser,origin,login,log):
         assert_feedback_chat(board,detailtitle,['assistant','user','assistant','user','assistant'],
              [expected_summary(detailtitle,detailtitle),feedback,expected_summary(detailtitle,feedback),feedback2,expected_summary(detailtitle,feedback2)])
         print('PASS: actual failed feedback retry is a fresh request ID but identical saved feedback in same session, with only one human bubble per sent revision.',flush=True)
+        detail(board,detailtitle)
+        check_items(board,[False,False])
+        partial_calls=read_calls(log)
+        current_partial=card_of(page,detailtitle)
+        partial_checklist=checklist_patch(board,page,current_partial,0,200)
+        partial_reworked=await_field(page,detailtitle,lambda c:c['checklist']==partial_checklist)
+        assert partial_reworked['status']=='review' and partial_reworked['execution']==current_partial['execution']
+        check_items(board,[True,False])
+        expect(board.locator('#feedback-approve')).to_be_disabled()
+        assert read_calls(log)==partial_calls
+        close_detail(board)
+        # This card stays partially checked across official host restart.
         # Reopening an accepted card returns it to TODO, with the exact
         # previous conversation, attempt, handoff and audit history preserved.
         # The legacy done→doing shortcut must no longer modify the card.
@@ -727,6 +845,7 @@ def acceptance(browser,origin,login,log):
             expect(board.locator('#detail')).to_be_visible()
             expect(board.locator('#detail-feedback')).to_be_focused()
             expect(board.locator('#detail .detail-status')).to_have_text('待办')
+            check_items(board,[True,True],editable=False)
             expect(board.locator('#feedback-approve')).not_to_be_visible()
             expect(board.locator('#feedback-send')).to_be_disabled()
             assert_markdown(board.locator('#detail-messages .chat-message[data-role="assistant"]'),reopened['handoffs'][0]['text'])
@@ -943,6 +1062,16 @@ def run(tgz):
                         assert_feedback_chat(board,reworked['title'],['assistant','user','assistant','user','assistant'],
                            [reworked['handoffs'][0]['text'],feedback_comments(reworked)[0]['text'],
                             reworked['handoffs'][1]['text'],feedback_comments(reworked)[1]['text'],reworked['handoffs'][2]['text']])
+                        detail(board,reworked['title'])
+                        check_items(board,[True,False])
+                        expect(board.locator('#feedback-approve')).to_be_disabled()
+                        close_detail(board)
+                        completed=next(c for c in state(page)['cards'] if c['title'].startswith('Fixture success '))
+                        assert completed['status']=='done'
+                        detail(board,completed['title'])
+                        check_items(board,[True,True],editable=False)
+                        close_detail(board)
+                        print('PASS: actual full Host restart preserves fully checked completed checklist read-only and partial review checklist with approval blocked.',flush=True)
                         still_todo=next(c for c in state(page)['cards'] if c['title'].startswith('Fixture drag '))
                         assert still_todo['status']=='todo' and still_todo['execution']['phase']=='finished'
                         restart_writes=[]
@@ -961,4 +1090,4 @@ def run(tgz):
                 verify_official_user_messages(base,attestations)
             finally:browser.close()
 
-if __name__=='__main__':run(Path(sys.argv[1] if len(sys.argv)>1 else ROOT/'dsh-taskboard-studio-1.0.12.tgz').resolve())
+if __name__=='__main__':run(Path(sys.argv[1] if len(sys.argv)>1 else ROOT/'dsh-taskboard-studio-1.0.13.tgz').resolve())

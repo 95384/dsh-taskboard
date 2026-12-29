@@ -1251,3 +1251,95 @@ test('explicit completed reopen is a passive standalone move to todo, preserving
   assert.deepEqual(active.handoffs,todo.handoffs);
   assert.deepEqual(active.history.slice(0,todo.history.length),todo.history);
 });
+
+test('review checkbox ticks are versioned, durable and independent of actual execution; approval only after all saved items checked', t=>{
+  const {db,open}=setup(t);
+  const created=db.create('w',{
+    title:'Validate delivery',description:'Keep old description',executionPrompt:'Actual task prompt',
+    sessionId:'review-session',modelSelection:model,
+    checklist:[{text:' 第一项：检查实际输出 ',done:false},{text:'第二项：核对配置',done:false},{text:'第三项：测试回归',done:false}],
+  });
+  const initial=[{text:'第一项：检查实际输出',done:false},{text:'第二项：核对配置',done:false},{text:'第三项：测试回归',done:false}];
+  assert.deepEqual(created.checklist,initial);
+  const tick=(store,card,index,done)=>store.update('w',card.id,{
+    version:card.version,checklist:card.checklist.map((item,i)=>({...item,done:i===index?done:item.done})),
+  });
+  let running=start(db,created);
+  running=claim(db,resolveModel(db,running));
+  running=recordTurn(db,running,47);
+  assert.deepEqual(running.checklist,initial);
+  blocked(409,()=>tick(db,running,0,true)); // no ticking inside active execution
+  const review=phase(db,running,'finished');
+  assert.equal(review.status,'review');
+  assert.deepEqual(review.checklist,initial);
+  const frozenExecution=structuredClone(review.execution);
+  // A late official handoff is a real concurrent change to the review card;
+  // the old detail snapshot must not overwrite it while ticking a box.
+  const peer=open();
+  const delivered=peer.recordExecutionSummary('w',review.id,review.execution.id,'Verified output from actual turn 47');
+  blocked(409,()=>tick(db,review,0,true));
+  const first=tick(db,delivered,0,true);
+  assert.equal(first.version,delivered.version+1);
+  assert.deepEqual(first.checklist,[{...initial[0],done:true},initial[1],initial[2]]);
+  assert.equal(first.status,'review');
+  assert.equal(first.history.at(-1).text,'更新验收清单（1/3）');
+  assert.deepEqual(first.history.slice(0,-1),delivered.history);
+  assert.deepEqual(first.execution,frozenExecution);
+  assert.deepEqual(first.handoffs,delivered.handoffs);
+  assert.equal(first.sessionId,review.sessionId);
+  blocked(409,()=>tick(peer,delivered,1,true)); // stale simultaneous tick
+  blocked(404,()=>db.update('other',first.id,{version:first.version,checklist:first.checklist}));
+  blocked(409,()=>move(peer,first,'done'));
+  blocked(409,()=>db.update('w',first.id,{version:first.version,status:'done',
+    checklist:first.checklist.map(item=>({...item,done:true}))})); // cannot tick and approve in same write
+  assert.deepEqual(db.list('w'),[first]);
+  db.close();
+  peer.close();
+  const restored=open();
+  assert.deepEqual(restored.list('w'),[first]); // partial state persisted across restart
+
+  const second=tick(restored,first,2,true);
+  assert.deepEqual(second.checklist.map(item=>item.done),[true,false,true]);
+  assert.equal(second.history.at(-1).text,'更新验收清单（2/3）');
+  assert.deepEqual(second.history.slice(0,-1),first.history);
+  blocked(409,()=>move(restored,second,'done'));
+  let all=tick(restored,second,1,true);
+  assert.deepEqual(all.checklist,initial.map(item=>({...item,done:true})));
+  assert.equal(all.history.at(-1).text,'更新验收清单（3/3）');
+  assert.equal(all.status,'review');
+  const unchecked=tick(restored,all,1,false); // changing mind persists too
+  assert.deepEqual(unchecked.checklist.map(item=>item.done),[true,false,true]);
+  assert.equal(unchecked.history.at(-1).text,'更新验收清单（2/3）');
+  blocked(409,()=>move(restored,unchecked,'done'));
+  all=tick(restored,unchecked,1,true);
+  assert.deepEqual(all.checklist,initial.map(item=>({...item,done:true})));
+  assert.deepEqual(tick(restored,all,1,true),all); // true no-op does not create history/version
+  for(const key of ['execution','sessionId','handoffs','comments','title','description','executionPrompt','modelSelection','createdAt'])
+    assert.deepEqual(all[key],delivered[key],key);
+  restored.close();
+  const finalReader=open();
+  assert.deepEqual(finalReader.list('w'),[all]); // complete ticks persisted before approval
+
+  const done=move(finalReader,all,'done');
+  assert.equal(done.status,'done');
+  assert.equal(done.version,all.version+1);
+  assert.deepEqual(done.checklist,all.checklist);
+  assert.deepEqual(done.execution,frozenExecution);
+  assert.equal(done.sessionId,review.sessionId);
+  assert.deepEqual(done.handoffs,delivered.handoffs);
+  assert.deepEqual(done.history.slice(0,-1),all.history);
+  assert.equal(done.history.at(-1).text,'人工验收通过：待验收 → 已完成');
+  blocked(409,()=>tick(finalReader,done,0,false)); // completed detail cannot mutate checklist
+  finalReader.close();
+  assert.deepEqual(open().list('w'),[done]);
+});
+
+test('an empty review checklist does not invent mandatory criteria',t=>{
+  const {db}=setup(t);
+  let c=finishTask(db,db.create('w',{title:'No required criteria',sessionId:'s'}));
+  assert.deepEqual(c.checklist,[]);
+  assert.equal(c.status,'review');
+  c=move(db,c,'done');
+  assert.equal(c.status,'done');
+  assert.deepEqual(c.checklist,[]);
+});

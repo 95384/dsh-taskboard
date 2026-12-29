@@ -60,11 +60,15 @@
         <section class="detail-section" aria-labelledby="content-title">
           <div class="detail-section-head"><div><p class="detail-kicker">01 / 任务内容</p><h3 id="content-title">执行 Prompt</h3></div><button id="detail-execute" class="primary small" type="button" hidden></button></div>
           <div class="read-panel"><div id="detail-prompt" class="read-content"></div></div>
-          <div id="detail-check-wrap" class="detail-check-wrap" hidden><h4>验收清单</h4><ul id="detail-checklist"></ul></div>
         </section>
         <section class="detail-section" aria-labelledby="records-title">
           <div class="detail-section-head"><div><p class="detail-kicker">02 / 协作记录</p><h3 id="records-title">评论与交接记录</h3></div></div>
           <ol id="detail-messages" class="chat-stream" aria-label="评论和交接时间线"></ol>
+          <section id="detail-check-wrap" class="detail-check-wrap" aria-labelledby="detail-check-heading" hidden>
+            <div class="detail-check-head"><h4 id="detail-check-heading">验收清单</h4><span id="detail-check-count"></span></div>
+            <ul id="detail-checklist"></ul>
+            <p id="detail-check-hint" class="detail-secondary"></p><button type="button" id="detail-check-refresh" class="plain" hidden>刷新验收状态</button>
+          </section>
           <div class="feedback-area">
             <p id="feedback-status" class="detail-secondary"></p>
             <form id="feedback-form" hidden>

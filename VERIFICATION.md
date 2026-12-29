@@ -1,3 +1,55 @@
+# v1.0.13 详情交接中的可勾选验收清单
+
+开发前读取 GitHub 固定提交 `1fec5dc1a11471ead575cd63302b7432b6e8cdf7`（v1.0.12），
+与上一交付 31/31 文件逐字节一致。仅前端清单显示与保存交互有改动，现有 owner PATCH 已能以
+版本校验原子保存原始清单并阻止未完整验收，后端、数据库 schema、会话和派发规则无修改。
+
+## 本版测试
+
+独立 Linux x64 云端、Node.js 24.24.0、官方 DSH npm 0.4.0-rc.1、Chromium；
+临时 profile/工作区与本地确定性模拟模型，不使用真实项目、凭据或外部模型。
+
+- Node 回归 **61/61**（store 39/39，含新增验收清单测试）：已保存的检查项逐项修改，
+  部分勾选/取消勾选/全勾选、存在并发或迟到官方交接更新时的版本冲突、重启保留均通过。
+  未全部核对时拒绝验收，也拒绝一次 PATCH 同时勾完并验收；全部保存后才能独立验收；
+  无清单可正常验收。与实际执行、原会话、交接及历史分离，不额外派发。官方 Desktop HTTP 认证 **3/3**。
+- Markdown Chromium **PASS**：危险 HTML/链接/图片不执行，零外部请求。
+
+- 独立 Chromium UI fixture **PASS（退出码 0，25 次写入、5 次模拟派发，无真实模型）**。
+  清单在 Agent 回复之后、反馈/验收之前；只允许待验收时勾选其它状态只读。真实界面控制发出准确
+  `{version,checklist}` 的复选请求，未确认先显示旧值，保存中禁用全部复选和验收入口、
+  第二次尝试不会发重复请求。模拟版本409、未提交网络故障均刷新真实数据且保留反馈草稿；
+  已明确存储成功而后续 GET 失败时保留确认的值并禁止验收，详情内刷新后恢复。
+  未全选禁止验收，拖 review→done 聚焦首个未勾项不打开编辑器，全部已保存才能明确点击验收。
+  之前布局、Prompt、执行入口、返工及安全回归通过。
+
+- 正式官方 DSH 0.4.0-rc.1 + Chromium 安装最终 v1.0.13 TGZ完整验收 **PASS（退出码 0）**。
+  用户实际创建两项清单，待办只读，明确启动并正常执行后，交接内显示原有两项和进度。
+  实际 HTTP PATCH 勾选后即时持久化，刷新读回部分状态；另一真实 owner 客户端修改优先级，
+  旧版本 checkbox PATCH 收到真实409，回滚勾选、保留并发修改及未发反馈草稿。
+  重新勾全、取消/再次勾全均立即保存并按完整性控制人工验收按钮，显式确认才完成。
+  第二个任务保持部分勾选，完整官方宿主重启后全勾的已完成任务只读、部分勾选的待验收任务仍不能验收。
+  全程清单操作零模型调用；独立核对真实官方持久化 10 条 user/message 逐字匹配，每 UUID 一条，
+  无验收清单或旧描述混入，正常执行、启动/拖动、等待/取消、重开、纯反馈、失败重试、Markdown及重启均回归。
+  未直接测试用户 Windows Electron 外壳，全部模型请求为本地合成、无外部费用。
+
+包校验：最终 TGZ 的 17/17 运行文件与源码逐字一致，SHA1
+`020ef89501271fd12de2667cdd986b2382d72bf2`。
+
+## 复验本版
+
+```sh
+node --test tests/store.test.mjs tests/host-policy.test.mjs tests/client-execution.test.mjs tests/execution.test.mjs
+npm pack --ignore-scripts
+python tests/markdown-render-smoke.py
+python tests/frontend-ui-smoke.py
+python tests/native-execution-smoke.py ./dsh-taskboard-studio-1.0.13.tgz
+```
+
+正式 Desktop HTTP 专项和环境准备见历史验证记录。
+
+---
+
 # v1.0.12 详情内执行入口
 
 开发前读取 GitHub 固定提交 `8a1d36148ca7568a101135dae7dd7384a7c075c4`（v1.0.11），
