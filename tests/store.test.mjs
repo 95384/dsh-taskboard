@@ -1590,39 +1590,73 @@ test('pending execution scan excludes inactive/terminal/legacy rows and never lo
   assert.equal(db.pendingExecutions('other')[0].execution.prompt,otherActive.execution.prompt);
 });
 
-const reserveDelete=(db,card,deleteSession=true,sessionCreatedAt=1234,workspace='w')=>db.reserveDeletion(workspace,card.id,{
-  version:card.version,deleteSession,sessionId:card.sessionId??null,sessionCreatedAt,
-});
-const completeDelete=(db,card,workspace='w')=>db.finishDeletion(workspace,card.id,card.deletion.id,card.deletion.workerId);
-const rejectDelete=(db,card,uncertain=true,workspace='w')=>db.failDeletion(workspace,card.id,card.deletion.id,card.deletion.workerId,
-  {uncertain,error:'已核验的错误摘要'});
+// v1.0.17 compatibility fixtures. These reproduce its exact persisted
+// reservation/card shape without keeping any retired deletion entry point in
+// the current implementation. No official session operation is involved here.
+function seedLegacyDeletion(dir,card,{workspace='w',phase='pending',sessionCreatedAt=1234,generation=1}={}){
+  const raw=new DatabaseSync(join(dir,'board.sqlite'));
+  try {
+    const now='2026-11-02T03:04:05.678Z';
+    const deletion={id:'reservation-'+card.id,workerId:'worker-'+card.id,generation,phase,
+      deleteSession:true,sessionId:card.sessionId,sessionCreatedAt,createdAt:now,updatedAt:now};
+    if(phase!=='pending') deletion.error='已核验的历史错误摘要';
+    const {history,...body}=card;
+    const fixture={...body,deletion,version:card.version+1,updatedAt:now};
+    raw.exec('BEGIN IMMEDIATE');
+    if(phase!=='failed') raw.prepare(`
+      INSERT INTO board_session_deletions(session_id,workspace,card_id,reservation_id,worker_id,
+        session_created_at,generation,state,created_at,updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?)`).run(card.sessionId,workspace,card.id,deletion.id,deletion.workerId,
+        sessionCreatedAt,generation,phase,now,now);
+    raw.prepare('UPDATE board_cards SET body=? WHERE workspace=? AND id=?').run(JSON.stringify(fixture),workspace,card.id);
+    const event=phase==='pending'?'已登记删除任务及原关联会话，等待官方核验':
+      phase==='uncertain'?'关联会话删除结果待核验；任务保留':'删除预检查失败；未删除任务或会话';
+    raw.prepare('INSERT INTO board_events(card_id,at,text) VALUES (?,?,?)').run(card.id,now,event);
+    raw.exec('COMMIT');
+    return {...fixture,history:[...history,{at:now,text:event}]};
+  } finally {raw.close();}
+}
+const reservationRows=raw=>raw.prepare('SELECT * FROM board_session_deletions ORDER BY session_id').all();
+const abandonmentRows=raw=>raw.prepare('SELECT * FROM board_session_deletion_abandonments ORDER BY session_id').all();
 
-test('unchecked or unlinked deletion removes only the task, allows shared sessions, and leaves no session tombstone',t=>{
-  const {db,open}=setup(t);
-  let a=db.create('w',{title:'Linked task A',sessionId:'shared'});
-  const b=db.create('other',{title:'Linked task B',sessionId:'shared'});
-  blocked(409,()=>reserveDelete(db,a,true)); // shared globally despite workspace difference
-  assert.deepEqual(db.list('w'),[a]);
-  assert.deepEqual(reserveDelete(db,a,false),{deleted:true,sessionDeleted:false});
-  assert.deepEqual(db.list('other'),[b]);
-  const c=db.create('w',{title:'Same session remains usable',sessionId:'shared'});
-  assert.equal(c.sessionId,'shared');
+test('only explicit versioned task deletion exists; linked/shared and unlinked tasks delete without touching session records',t=>{
+  const {db,dir,open}=setup(t);
+  const a=db.create('w',{title:'Linked task A',sessionId:'shared'});
+  let b=db.create('other',{title:'Linked task B',sessionId:'shared'});
+  b=db.beginExecution('other',b.id,{version:b.version});
+  b=db.recordExecutionModel('other',b.id,b.execution.id,model);
+  b=db.claimSubmission('other',b.id,b.execution.id);
+  b=db.recordExecutionTurn('other',b.id,b.execution.id,61);
+  b=db.setExecutionPhase('other',b.id,b.execution.id,'finished');
+  // A historical handoff is equally unaffected.
+  b=db.recordExecutionSummary('other',b.id,b.execution.id,'Original verified result');
   const unlinked=db.create('w',{title:'Unlinked'});
-  assert.deepEqual(reserveDelete(db,unlinked,true,null),{deleted:true,sessionDeleted:false});
+  for(const name of ['reserveDeletion','finishDeletion','failDeletion','assertDeletionWorker'])
+    assert.equal(typeof db[name],'undefined',name+' is not a current store capability');
+  for(const extra of [{deleteSession:true},{deleteSession:false},{sessionId:a.sessionId},{sessionCreatedAt:1234}])
+    blocked(400,()=>db.remove('w',a.id,{version:a.version,...extra}));
+  blocked(409,()=>db.remove('w',a.id,{version:a.version+1}));
+  blocked(404,()=>db.remove('other',a.id,{version:a.version}));
+  assert.deepEqual(db.remove('w',a.id,{version:a.version}),{});
+  assert.deepEqual(db.remove('w',unlinked.id,{version:unlinked.version}),{});
+  assert.deepEqual(db.list('other'),[b]);
+  assert.equal(db.create('w',{title:'Session remains bindable',sessionId:'shared'}).sessionId,'shared');
+  const raw=new DatabaseSync(join(dir,'board.sqlite'));
+  try {
+    assert.deepEqual(reservationRows(raw),[]);
+    assert.deepEqual(abandonmentRows(raw),[]);
+  } finally {raw.close();}
   db.close();
   const restored=open();
-  assert.deepEqual(restored.list('w'),[c]);
   assert.deepEqual(restored.list('other'),[b]);
-  assert.deepEqual(restored.remove('w',c.id,{version:c.version}),{}); // old caller task-only
   assert.equal(restored.create('w',{title:'Still no retirement',sessionId:'shared'}).sessionId,'shared');
 });
 
-test('both delete choices block active/uncertain or unresolved legacy doing tasks, but allow definite terminal doing',t=>{
+test('task deletion still blocks every active/uncertain and unresolved legacy doing task, permits definite terminal doing',t=>{
   const {db}=setup(t);
   let current=start(db,db.create('w',{title:'Active task',sessionId:'active-s'}));
   for(const phaseName of ['preparing','submitted','running','waiting','uncertain']){
     assert.equal(current.execution.phase,phaseName);
-    for(const deleteSession of [false,true])blocked(409,()=>reserveDelete(db,current,deleteSession));
     blocked(409,()=>db.remove('w',current.id,{version:current.version}));
     if(phaseName==='preparing') current=claim(db,resolveModel(db,current));
     if(phaseName==='submitted') current=recordTurn(db,current,55);
@@ -1630,181 +1664,171 @@ test('both delete choices block active/uncertain or unresolved legacy doing task
     if(phaseName==='waiting') current=phase(db,current,'uncertain');
   }
   let legacy=move(db,db.create('w',{title:'Legacy unresolved',sessionId:'legacy-s'}),'doing');
-  for(const deleteSession of [false,true])blocked(409,()=>reserveDelete(db,legacy,deleteSession));
   blocked(409,()=>db.remove('w',legacy.id,{version:legacy.version}));
   legacy=move(db,legacy,'todo');
-  assert.deepEqual(reserveDelete(db,legacy,false),{deleted:true,sessionDeleted:false});
+  assert.deepEqual(db.remove('w',legacy.id,{version:legacy.version}),{});
   for(const terminal of ['failed','canceled']){
     let task=start(db,db.create('w',{title:terminal,sessionId:'s-'+terminal}));
     task=phase(db,task,terminal);
-    const result=reserveDelete(db,task,true);
-    assert.equal(result.deleted,false);
-    assert.equal(result.card.deletion.phase,'pending');
+    assert.deepEqual(db.remove('w',task.id,{version:task.version}),{});
   }
+  assert.deepEqual(db.list('w'),[current]);
 });
 
-test('linked deletion reservation is strict, freezes every mutation, globally blocks new binding and preserves official identity across retries/restart',t=>{
+test('actual v2 body shape remains intact, old pending/uncertain stay frozen until versioned task-only removal, original reservation and retirement facts survive',t=>{
   const {db,dir,open}=setup(t);
   let target=finishTask(db,db.create('w',{title:'Official completed task',sessionId:'exact-s'}),65);
   target=db.recordExecutionSummary('w',target.id,target.execution.id,'Prior verified result');
   target=comment(db,target,'Prior human comment');
-  for(const input of [{version:target.version,deleteSession:true,sessionId:'exact-s'}, // missing identity
-    {version:target.version,deleteSession:true,sessionId:'exact-s',sessionCreatedAt:-1},
-    {version:target.version,deleteSession:true,sessionId:'exact-s',sessionCreatedAt:'1234'},
-    {version:target.version,deleteSession:'true',sessionId:'exact-s',sessionCreatedAt:1234},
-    {version:target.version,deleteSession:true,sessionId:'exact-s',sessionCreatedAt:1234,force:true}])
-    blocked(400,()=>db.reserveDeletion('w',target.id,input));
-  blocked(409,()=>db.reserveDeletion('w',target.id,{version:target.version,deleteSession:true,sessionId:'wrong-s',sessionCreatedAt:1234}));
-  blocked(409,()=>db.reserveDeletion('w',target.id,{version:target.version-1,deleteSession:true,sessionId:'exact-s',sessionCreatedAt:1234}));
-  assert.deepEqual(db.list('w'),[target]);
-  const initial=reserveDelete(db,target,true,1234);
-  assert.equal(initial.deleted,false);
-  let pending=initial.card;
-  assert.equal(pending.version,target.version+1);
-  assert.equal(pending.deletion.phase,'pending');
-  assert.equal(pending.deletion.deleteSession,true);
-  assert.equal(pending.deletion.sessionId,target.sessionId);
-  assert.equal(pending.deletion.sessionCreatedAt,1234);
-  assert.equal(pending.deletion.generation,1);
-  assert.match(pending.deletion.id,/^[0-9a-f-]{36}$/);
-  assert.match(pending.deletion.workerId,/^[0-9a-f-]{36}$/);
-  assert.deepEqual(pending.history.slice(0,-1),target.history);
-  assert.deepEqual({...pending,version:target.version,updatedAt:target.updatedAt,history:target.history,deletion:target.deletion},target);
-
-  const attempt=target.execution.id;
-  for(const fn of [
-    ()=>db.update('w',pending.id,{version:pending.version,title:'freeze'}),
-    ()=>db.update('w',pending.id,{version:pending.version,status:'done'}),
-    ()=>db.update('w',pending.id,{version:pending.version,checklist:[]}),
-    ()=>db.update('w',pending.id,{version:pending.version,modelSelection:null}),
-    ()=>db.update('w',pending.id,{version:pending.version,priority:'low'}),
-    ()=>db.remove('w',pending.id,{version:pending.version}),
-    ()=>reserveDelete(db,pending,false),
-    ()=>db.beginExecution('w',pending.id,{version:pending.version}),
-    ()=>db.beginRework('w',pending.id,{version:pending.version,feedback:'freeze'}),
-    ()=>db.resumeExecution('w',pending.id,{version:pending.version}),
-    ()=>db.bindExecution('w',pending.id,attempt,'exact-s'),
-    ()=>db.recordExecutionModel('w',pending.id,attempt,model),
-    ()=>db.claimSubmission('w',pending.id,attempt),
-    ()=>db.recordExecutionTurn('w',pending.id,attempt,65),
-    ()=>db.setExecutionPhase('w',pending.id,attempt,'finished'),
-    ()=>db.recordExecutionSummary('w',pending.id,attempt,'Prior verified result'),
-    ()=>db.addComment('w',pending.id,{version:pending.version,text:'freeze'}),
-    ()=>db.setIntervention('w',pending.id,{version:pending.version,mode:'required'}),
-    ()=>db.submitForReview('w',pending.id,{version:pending.version,note:'freeze'}),
-    ()=>reserveDelete(db,pending,true,999999),
-  ])blocked(409,fn);
-  blocked(404,()=>completeDelete(db,pending,'other'));
-  blocked(409,()=>reserveDelete(db,target,true,1234)); // stale explicit replay
-  const externally=open();
-  blocked(409,()=>externally.create('other',{title:'Race new association',sessionId:'exact-s'}));
-  let candidate=externally.create('other',{title:'Candidate'});
-  blocked(409,()=>externally.update('other',candidate.id,{version:candidate.version,sessionId:'exact-s'}));
-  candidate=externally.beginExecution('other',candidate.id,{version:candidate.version});
-  blocked(409,()=>externally.bindExecution('other',candidate.id,candidate.execution.id,'exact-s'));
-
-  db.close();
-  db.close(); // idempotent close
-  const restarted=open();
-  assert.deepEqual(restarted.list('w'),[pending]);
-  const initialWorker=pending.deletion.workerId;
-  let notifications=0;
-  restarted.subscribeChanges(()=>notifications++);
-  assert.equal(restarted.assertDeletionWorker('w',pending.id,pending.deletion.id,initialWorker),undefined);
-  assert.equal(notifications,0);
-  assert.deepEqual(restarted.list('w'),[pending]);
-  pending=reserveDelete(restarted,pending,true,1234).card; // explicit restart recovery, same reservation
-  assert.equal(pending.deletion.id,initial.card.deletion.id);
-  assert.notEqual(pending.deletion.workerId,initialWorker);
-  assert.equal(pending.deletion.generation,2);
-  blocked(409,()=>completeDelete(externally,initial.card));
-  blocked(409,()=>rejectDelete(externally,initial.card,true));
-  blocked(409,()=>externally.assertDeletionWorker('w',initial.card.id,initial.card.deletion.id,initialWorker));
-  assert.equal(restarted.assertDeletionWorker('w',pending.id,pending.deletion.id,pending.deletion.workerId),undefined);
-  blocked(409,()=>rejectDelete(restarted,pending,false)); // recovered deletion cannot release lock
-  const uncertain=rejectDelete(restarted,pending,true);
-  assert.equal(uncertain.deletion.phase,'uncertain');
-  assert.equal(uncertain.deletion.error,'已核验的错误摘要');
-  assert.equal(uncertain.deletion.sessionCreatedAt,1234);
-  blocked(409,()=>completeDelete(restarted,pending)); // stale in-flight outcome after uncertain
-  blocked(409,()=>completeDelete(restarted,uncertain)); // explicit new worker required
-  blocked(409,()=>restarted.assertDeletionWorker('w',uncertain.id,uncertain.deletion.id,uncertain.deletion.workerId));
-  blocked(409,()=>reserveDelete(restarted,uncertain,false));
-  restarted.close();
-
-  const recoveredStore=open();
-  assert.deepEqual(recoveredStore.list('w'),[uncertain]);
-  const renewed=reserveDelete(recoveredStore,uncertain,true,1234).card;
-  assert.equal(renewed.deletion.id,initial.card.deletion.id);
-  assert.equal(renewed.deletion.generation,3);
-  assert.equal(renewed.deletion.error,undefined);
-  assert.deepEqual(completeDelete(recoveredStore,renewed),{deleted:true,sessionDeleted:true});
-  assert.deepEqual(recoveredStore.list('w'),[]);
-  blocked(409,()=>externally.create('other',{title:'Retired association',sessionId:'exact-s'}));
-  blocked(409,()=>externally.bindExecution('other',candidate.id,candidate.execution.id,'exact-s'));
-  recoveredStore.close();
-  const finalStore=open();
-  blocked(409,()=>finalStore.create('w',{title:'Retirement survives restart',sessionId:'exact-s'}));
+  const pending=seedLegacyDeletion(dir,target);
+  const uncertain=seedLegacyDeletion(dir,db.create('other',{title:'Prior unknown deletion',sessionId:'unknown-s'}),
+    {workspace:'other',phase:'uncertain',sessionCreatedAt:null,generation:3});
+  const failed=seedLegacyDeletion(dir,db.create('w',{title:'Prior preflight refusal',sessionId:'failed-s'}),{phase:'failed'});
+  let unrelated=finishTask(db,db.create('w',{title:'Unrelated retained task',sessionId:'preserved-s'}),66);
+  unrelated=db.recordExecutionSummary('w',unrelated.id,unrelated.execution.id,'Verified retained output');
   const raw=new DatabaseSync(join(dir,'board.sqlite'));
   try {
-    const tombstone=raw.prepare('SELECT * FROM board_session_deletions WHERE session_id=?').get('exact-s');
-    assert.equal(tombstone.state,'retired');
-    assert.equal(tombstone.session_created_at,1234);
-    assert.equal(tombstone.reservation_id,initial.card.deletion.id);
-    assert.equal(tombstone.card_id,target.id);
-    assert.equal(raw.prepare('SELECT COUNT(*) AS count FROM board_events WHERE card_id=?').get(target.id).count,0);
+    raw.prepare(`
+      INSERT INTO board_session_deletions(session_id,workspace,card_id,reservation_id,worker_id,
+        session_created_at,generation,state,created_at,updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?)`).run('retired-s','w','already-removed-card','historical-reservation',
+        'historical-worker',5678,1,'retired',target.createdAt,target.updatedAt);
+    const originals=reservationRows(raw);
+    assert.deepEqual(abandonmentRows(raw),[]);
+    const beforeCards=raw.prepare('SELECT * FROM board_cards ORDER BY rowid').all();
+    const beforeEvents=raw.prepare('SELECT * FROM board_events ORDER BY seq').all();
+    db.close();
+    raw.exec('DROP TABLE board_session_deletion_abandonments'); // old schema v2 on disk
+    assert.equal(raw.prepare('PRAGMA user_version').get().user_version,2);
+    const upgraded=open();
+    assert.equal(raw.prepare('PRAGMA user_version').get().user_version,2);
+    assert.deepEqual(raw.prepare('SELECT * FROM board_cards ORDER BY rowid').all(),beforeCards);
+    assert.deepEqual(raw.prepare('SELECT * FROM board_events ORDER BY seq').all(),beforeEvents);
+    assert.deepEqual(reservationRows(raw),originals);
+    assert.deepEqual(abandonmentRows(raw),[]);
+    assert.deepEqual(upgraded.list('w'),[unrelated,failed,pending]);
+    assert.deepEqual(upgraded.list('other'),[uncertain]);
+    assert.deepEqual(upgraded.pendingExecutions(),[]);
+    const notifications=[];
+    upgraded.subscribeChanges(()=>notifications.push(upgraded.revisionRows()));
+    const attempt=target.execution.id;
+    for(const fn of [
+      ()=>upgraded.update('w',pending.id,{version:pending.version,title:'freeze'}),
+      ()=>upgraded.update('w',pending.id,{version:pending.version,status:'done'}),
+      ()=>upgraded.update('w',pending.id,{version:pending.version,checklist:[]}),
+      ()=>upgraded.update('w',pending.id,{version:pending.version,priority:'low'}),
+      ()=>upgraded.beginExecution('w',pending.id,{version:pending.version}),
+      ()=>upgraded.beginRework('w',pending.id,{version:pending.version,feedback:'freeze'}),
+      ()=>upgraded.resumeExecution('w',pending.id,{version:pending.version}),
+      ()=>upgraded.bindExecution('w',pending.id,attempt,'exact-s'),
+      ()=>upgraded.recordExecutionModel('w',pending.id,attempt,model),
+      ()=>upgraded.claimSubmission('w',pending.id,attempt),
+      ()=>upgraded.recordExecutionTurn('w',pending.id,attempt,65),
+      ()=>upgraded.setExecutionPhase('w',pending.id,attempt,'finished'),
+      ()=>upgraded.recordExecutionSummary('w',pending.id,attempt,'Prior verified result'),
+      ()=>upgraded.addComment('w',pending.id,{version:pending.version,text:'freeze'}),
+      ()=>upgraded.setIntervention('w',pending.id,{version:pending.version,mode:'required'}),
+      ()=>upgraded.submitForReview('w',pending.id,{version:pending.version,note:'freeze'}),
+      ()=>upgraded.update('other',uncertain.id,{version:uncertain.version,title:'freeze'}),
+      ()=>upgraded.remove('w',pending.id,{version:target.version}), // stale prior version
+    ])blocked(409,fn);
+    blocked(404,()=>upgraded.remove('other',pending.id,{version:pending.version}));
+    blocked(400,()=>upgraded.remove('w',pending.id,{version:pending.version,deleteSession:true}));
+    for(const id of ['exact-s','unknown-s','retired-s'])
+      blocked(409,()=>upgraded.create('elsewhere',{title:'Unsafe old binding',sessionId:id}));
+    assert.deepEqual(notifications,[]);
+    assert.deepEqual(abandonmentRows(raw),[]);
+    // A prior pre-call failure had no pending reservation; that task does not
+    // create an abandonment record and its session is not treated as retired.
+    assert.deepEqual(upgraded.remove('w',failed.id,{version:failed.version}),{});
+    assert.equal(upgraded.create('w',{title:'Known prior preflight failed',sessionId:'failed-s'}).sessionId,'failed-s');
+    assert.deepEqual(upgraded.remove('w',pending.id,{version:pending.version}),{});
+    assert.deepEqual(upgraded.remove('other',uncertain.id,{version:uncertain.version}),{});
+    assert.equal(notifications.length,4);
+    blocked(404,()=>upgraded.remove('w',pending.id,{version:pending.version}));
+    const abandoned=abandonmentRows(raw);
+    assert.equal(abandoned.length,2);
+    for(const [row,old,workspace] of [[abandoned[0],pending,'w'],[abandoned[1],uncertain,'other']]){
+      assert.equal(row.session_id,old.sessionId);
+      assert.equal(row.workspace,workspace);
+      assert.equal(row.card_id,old.id);
+      assert.equal(row.reservation_id,old.deletion.id);
+      assert.equal(row.previous_error,old.deletion.error??null);
+      assert.ok(Number.isFinite(Date.parse(row.abandoned_at)));
+      assert.equal(raw.prepare('SELECT COUNT(*) AS count FROM board_events WHERE card_id=?').get(old.id).count,0);
+    }
+    assert.deepEqual(reservationRows(raw),originals); // no false retirement or identity changes
+    assert.deepEqual(upgraded.list('other'),[]);
+    assert.deepEqual(upgraded.list('w').find(card=>card.id===unrelated.id),unrelated);
+    upgraded.close();
+    const restored=open();
+    assert.deepEqual(abandonmentRows(raw),abandoned);
+    assert.deepEqual(reservationRows(raw),originals);
+    for(const id of ['exact-s','unknown-s','retired-s'])
+      blocked(409,()=>restored.create('w',{title:'Old ID remains guarded',sessionId:id}));
+    let candidate=restored.create('other',{title:'Candidate'});
+    blocked(409,()=>restored.update('other',candidate.id,{version:candidate.version,sessionId:'exact-s'}));
+    candidate=restored.beginExecution('other',candidate.id,{version:candidate.version});
+    blocked(409,()=>restored.bindExecution('other',candidate.id,candidate.execution.id,'unknown-s'));
+    assert.deepEqual(restored.list('w').find(card=>card.id===unrelated.id),unrelated);
   } finally {raw.close();}
 });
 
-test('session createdAt null is immutable absent identity; only provably pre-call first-worker failure releases reservation and task remains',t=>{
+test('legacy abandonment and task deletion commit atomically; rejection preserves task, audit, reservation and invalidation state',t=>{
   const {db,dir}=setup(t);
-  const target=db.create('w',{title:'Initially verified absent',sessionId:'old-absent'});
-  let pending=reserveDelete(db,target,true,null).card;
-  assert.equal(pending.deletion.sessionCreatedAt,null);
-  blocked(409,()=>reserveDelete(db,pending,true,1234)); // never adopt recreated session
-  const failed=rejectDelete(db,pending,false);
-  assert.equal(failed.deletion.phase,'failed');
-  assert.equal(failed.deletion.error,'已核验的错误摘要');
-  assert.equal(failed.status,target.status);
+  const target=seedLegacyDeletion(dir,db.create('w',{title:'Atomic old deletion',sessionId:'s'}));
+  const other=seedLegacyDeletion(dir,db.create('other',{title:'Other reserved task',sessionId:'other-s'}),
+    {workspace:'other',phase:'uncertain'});
+  const seen=[];
+  db.subscribeChanges(()=>seen.push(db.revisionRows()));
   const raw=new DatabaseSync(join(dir,'board.sqlite'));
   try {
-    assert.equal(raw.prepare('SELECT COUNT(*) AS count FROM board_session_deletions').get().count,0);
-    const second=db.create('other',{title:'Association allowed after known preflight-only refusal',sessionId:'old-absent'});
-    // Since deletion was not attempted, the owner can now choose card-only,
-    // or explicitly retry after resolving this new shared reference.
-    blocked(409,()=>reserveDelete(db,failed,true,null));
-    db.remove('other',second.id,{version:second.version});
-    pending=reserveDelete(db,failed,true,null).card;
-    assert.notEqual(pending.deletion.id,failed.deletion.id);
-    assert.equal(pending.deletion.generation,1);
-    assert.equal(pending.deletion.sessionCreatedAt,null);
-    const uncertain=rejectDelete(db,pending,true);
-    assert.equal(uncertain.deletion.phase,'uncertain');
-    const retry=reserveDelete(db,uncertain,true,null).card;
-    blocked(409,()=>rejectDelete(db,retry,false));
-    assert.equal(raw.prepare('SELECT state FROM board_session_deletions').get().state,'pending');
+    const originals=reservationRows(raw);
+    raw.exec("CREATE TRIGGER abandon_rollback BEFORE INSERT ON board_session_deletion_abandonments BEGIN SELECT RAISE(ABORT,'abandon rollback'); END");
+    assert.throws(()=>db.remove('w',target.id,{version:target.version}),/abandon rollback/);
+    assert.deepEqual(abandonmentRows(raw),[]);
+    assert.deepEqual(reservationRows(raw),originals);
+    assert.deepEqual(db.list('w'),[target]);
+    assert.deepEqual(seen,[]);
+    raw.exec('DROP TRIGGER abandon_rollback');
+    raw.exec("CREATE TRIGGER delete_rollback BEFORE DELETE ON board_cards BEGIN SELECT RAISE(ABORT,'delete rollback'); END");
+    assert.throws(()=>db.remove('w',target.id,{version:target.version}),/delete rollback/);
+    assert.deepEqual(abandonmentRows(raw),[]);
+    assert.deepEqual(reservationRows(raw),originals);
+    assert.deepEqual(db.list('w'),[target]);
+    assert.deepEqual(seen,[]);
+    raw.exec('DROP TRIGGER delete_rollback');
+    // A mismatched legacy record is never reassigned to another task or abandoned.
+    raw.prepare('UPDATE board_session_deletions SET worker_id=? WHERE session_id=?').run('wrong-worker','s');
+    blocked(409,()=>db.remove('w',target.id,{version:target.version}));
+    assert.deepEqual(abandonmentRows(raw),[]);
+    assert.deepEqual(db.list('w'),[target]);
+    raw.prepare('UPDATE board_session_deletions SET worker_id=? WHERE session_id=?').run(target.deletion.workerId,'s');
+    assert.deepEqual(db.remove('w',target.id,{version:target.version}),{});
+    assert.deepEqual(reservationRows(raw),originals);
+    assert.equal(abandonmentRows(raw).length,1);
+    assert.equal(abandonmentRows(raw)[0].card_id,target.id);
+    assert.deepEqual(seen,[[['other',other.id,other.version]]]);
+    assert.deepEqual(db.list('other'),[other]);
   } finally {raw.close();}
 });
 
-test('global deletion exclusivity includes historical verified session references and does not change shared cards on conflict',t=>{
+test('even an old malformed pending record cannot allow deletion of an active or unresolved legacy doing task',t=>{
   const {db,dir}=setup(t);
-  const a=db.create('w',{title:'Delete candidate',sessionId:'shared-historical'});
-  const b=db.create('other',{title:'Historic evidence only'});
+  const active=start(db,db.create('w',{title:'Active with invalid historic reservation',sessionId:'a'}));
+  const pendingActive=seedLegacyDeletion(dir,active);
+  const legacy=move(db,db.create('w',{title:'Unresolved with invalid historic reservation',sessionId:'b'}),'doing');
+  const pendingLegacy=seedLegacyDeletion(dir,legacy,{phase:'uncertain'});
+  for(const task of [pendingActive,pendingLegacy])blocked(409,()=>db.remove('w',task.id,{version:task.version}));
   const raw=new DatabaseSync(join(dir,'board.sqlite'));
   try {
-    const body=JSON.parse(raw.prepare('SELECT body FROM board_cards WHERE id=?').get(b.id).body);
-    body.handoffs=[{sessionId:a.sessionId,attemptId:'old',turn:2,at:b.createdAt,text:'Verified historical evidence'}];
-    raw.prepare('UPDATE board_cards SET body=? WHERE id=?').run(JSON.stringify(body),b.id);
-    const before=db.listAll();
-    blocked(409,()=>reserveDelete(db,a,true));
-    assert.deepEqual(db.listAll(),before);
-    assert.equal(raw.prepare('SELECT COUNT(*) AS count FROM board_session_deletions').get().count,0);
-    assert.deepEqual(reserveDelete(db,a,false),{deleted:true,sessionDeleted:false});
-    assert.equal(db.list('other')[0].handoffs[0].sessionId,a.sessionId);
+    assert.deepEqual(abandonmentRows(raw),[]);
+    assert.equal(reservationRows(raw).length,2);
+    assert.deepEqual(db.list('w'),[pendingLegacy,pendingActive]);
   } finally {raw.close();}
 });
 
-test('v2 migration adds reservation table without rewriting legacy card bodies/events; older binary refuses downgrade',async t=>{
+test('v1 migration remains additive v2 and downgrade to old schema reader is refused',async t=>{
   const dir=mkdtempSync(join(tmpdir(),'dsh-v1-migration-'));
   const {BoardStore:LegacyStore}=await import('./fixtures/v1.0.1/store.mjs');
   let legacy,newer,raw;
@@ -1822,70 +1846,44 @@ test('v2 migration adds reservation table without rewriting legacy card bodies/e
   assert.deepEqual(raw.prepare('SELECT * FROM board_events ORDER BY seq').all(),events);
   assert.equal(newer.list('w')[0].deletion,null);
   assert.equal(newer.list('w')[0].title,old.title);
-  const pending=reserveDelete(newer,newer.list('w')[0],true,88).card;
+  assert.deepEqual(reservationRows(raw),[]);
+  assert.deepEqual(abandonmentRows(raw),[]);
   newer.close();
   assert.throws(()=>new LegacyStore(dir),/需要更新版本/);
   newer=new BoardStore(dir);
-  assert.deepEqual(newer.list('w'),[pending]);
+  assert.equal(newer.list('w')[0].title,old.title);
 });
 
-test('reservation and retirement roll back atomically with failed audit/card deletion and notify only committed state',t=>{
+test('concurrent independent task-only deletion attempts on the same old reservation produce exactly one committed abandonment',async t=>{
   const {db,dir}=setup(t);
-  const target=db.create('w',{title:'Atomic deletion',sessionId:'s'});
-  const seen=[];
-  db.subscribeChanges(()=>seen.push(db.revisionRows()));
-  const raw=new DatabaseSync(join(dir,'board.sqlite'));
-  try {
-    raw.exec("CREATE TRIGGER reserve_rollback BEFORE INSERT ON board_events BEGIN SELECT RAISE(ABORT,'reserve rollback'); END");
-    assert.throws(()=>reserveDelete(db,target,true),/reserve rollback/);
-    assert.equal(raw.prepare('SELECT COUNT(*) AS count FROM board_session_deletions').get().count,0);
-    assert.deepEqual(db.list('w'),[target]);
-    assert.deepEqual(seen,[]);
-    raw.exec('DROP TRIGGER reserve_rollback');
-    const pending=reserveDelete(db,target,true).card;
-    assert.deepEqual(seen,[[['w',target.id,pending.version]]]);
-    raw.exec("CREATE TRIGGER finish_rollback BEFORE DELETE ON board_cards BEGIN SELECT RAISE(ABORT,'finish rollback'); END");
-    assert.throws(()=>completeDelete(db,pending),/finish rollback/);
-    assert.equal(raw.prepare('SELECT state FROM board_session_deletions').get().state,'pending');
-    assert.deepEqual(db.list('w'),[pending]);
-    assert.equal(seen.length,1);
-    raw.exec('DROP TRIGGER finish_rollback');
-    assert.deepEqual(completeDelete(db,pending),{deleted:true,sessionDeleted:true});
-    assert.equal(raw.prepare('SELECT state FROM board_session_deletions').get().state,'retired');
-    assert.deepEqual(seen,[[['w',target.id,pending.version]],[]]);
-  } finally {raw.close();}
-});
-
-test('concurrent independent writers cannot reserve linked session deletion and add a new binding to it',async t=>{
-  const {db,dir}=setup(t);
-  const target=db.create('w',{title:'Race target',sessionId:'race-s'});
+  const target=seedLegacyDeletion(dir,db.create('w',{title:'Race old intent',sessionId:'race-s'}));
   const moduleURL=new URL('../store.mjs',import.meta.url).href;
-  const run=op=>new Promise((resolve,reject)=>{
+  const run=()=>new Promise((resolve,reject)=>{
     const worker=new Worker(`
       const {workerData:d,parentPort}=require('node:worker_threads');
       (async()=>{
         const {BoardStore}=await import(d.moduleURL);
         const db=new BoardStore(d.dir);
         try {
-          if(d.op==='reserve') db.reserveDeletion('w',d.id,{version:1,deleteSession:true,sessionId:'race-s',sessionCreatedAt:123});
-          else db.create('other',{title:'Race binding',sessionId:'race-s'});
+          db.remove('w',d.id,{version:d.version});
           parentPort.postMessage(200);
         } catch(e){if(!e.status)throw e;parentPort.postMessage(e.status);}
         finally {db.close();}
       })().catch(e=>{throw e;});
-    `,{eval:true,workerData:{moduleURL,dir,id:target.id,op}});
+    `,{eval:true,workerData:{moduleURL,dir,id:target.id,version:target.version}});
     let result;
     worker.once('message',value=>result=value);
     worker.once('error',reject);
     worker.once('exit',code=>code===0?resolve(result):reject(Error('Worker code '+code)));
   });
-  const [reserved,associated]=await Promise.all([run('reserve'),run('associate')]);
-  assert.deepEqual([reserved,associated].sort(),[200,409]);
-  if(reserved===200){
-    assert.equal(db.list('w')[0].deletion.phase,'pending');
-    assert.deepEqual(db.list('other'),[]);
-  } else {
-    assert.equal(db.list('w')[0].deletion,null);
-    assert.equal(db.list('other')[0].sessionId,'race-s');
-  }
+  assert.deepEqual((await Promise.all([run(),run()])).sort(),[200,404]);
+  assert.deepEqual(db.list('w'),[]);
+  const raw=new DatabaseSync(join(dir,'board.sqlite'));
+  try {
+    assert.equal(abandonmentRows(raw).length,1);
+    assert.equal(reservationRows(raw).length,1);
+    assert.equal(reservationRows(raw)[0].state,'pending');
+    assert.equal(abandonmentRows(raw)[0].reservation_id,target.deletion.id);
+  } finally {raw.close();}
+  blocked(409,()=>db.create('other',{title:'No unsafe rebind after concurrent abandonment',sessionId:'race-s'}));
 });

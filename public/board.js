@@ -422,7 +422,6 @@ function renderCard(c) {
     body.append(row);
     if (c.execution?.error) body.append(node('p','execution-error',String(c.execution.error)));
   }
-  if (deleting(c)) body.append(node('span','pill deletion-badge','删除待核验'));
   const foot = node('div','card-foot'), indicators = node('div','indicators');
   if (c.checklist?.length) {
     const text = c.checklist.filter(i => i.done).length + '/' + c.checklist.length;
@@ -616,27 +615,16 @@ function openEditor(c) {
   requestModels();
   if (!c) (data.workspaces.length > 1 ? el('workspace') : el('title')).focus(); else el('close-editor').focus();
 }
-let confirmResolve, confirmDelete = false;
-function ask(title, msg, yes, deletionOption = null) {
+let confirmResolve;
+function ask(title, msg, yes, danger = false) {
   if (el('confirm').open) return Promise.resolve(false);
-  confirmDelete = deletionOption !== null;
-  const option = el('confirm-delete-option'), checkbox = el('confirm-delete-session');
-  option.hidden = !deletionOption?.sessionId;
-  checkbox.checked = !!deletionOption?.pending;
-  checkbox.disabled = option.hidden || !!deletionOption?.pending;
-  el('confirm-session-identity').textContent = deletionOption?.sessionId
-    ? '关联会话：' + (deletionOption.sessionTitle || '当前不可用') + '\n会话标识：' + deletionOption.sessionId : '';
-  el('confirm-delete-hint').textContent = deletionOption?.pending
-    ? '此前已明确选择删除本会话；该操作尚待核验，必须继续按原范围确认，不能改为仅删任务。'
-    : '默认保留会话。勾选后将永久删除此 DSH 会话及聊天记录；若另有任务共享或存在派生会话，服务端会拒绝一并删除。';
   el('confirm-heading').textContent = title; el('confirm-text').textContent = msg;
-  el('confirm-yes').textContent = yes;el('confirm-yes').classList.toggle('confirm-danger',confirmDelete);
+  el('confirm-yes').textContent = yes;el('confirm-yes').classList.toggle('confirm-danger',danger);
   el('confirm').showModal();
   return new Promise(resolve => { confirmResolve = resolve; });
 }
 function answer(value) {
-  const result = confirmDelete && value ? {deleteSession:!el('confirm-delete-option').hidden && el('confirm-delete-session').checked} : value;
-  if (el('confirm').open) el('confirm').close();confirmResolve?.(result);confirmResolve=null;confirmDelete=false;
+  if (el('confirm').open) el('confirm').close();confirmResolve?.(value);confirmResolve=null;
 }
 el('confirm-yes').addEventListener('click',() => answer(true)); el('confirm-no').addEventListener('click',() => answer(false));
 el('confirm').addEventListener('cancel', e => { e.preventDefault(); answer(false); });
@@ -759,36 +747,30 @@ function completeDeletion(intent) {
   if(el('detail').open&&sameCard(detailRef,intent.card)) {
     el('detail').close();detailRef=null;detailSignature='';el('detail-feedback').value='';
   }
-  notify('已确认任务删除'+(intent.deleteSession&&intent.result?.sessionDeleted===true?'，关联会话已删除':''));
-  if(intent.deleteSession&&intent.result?.sessionDeleted!==true)
-    notice('page-error','任务已不存在；关联会话删除结果未收到明确确认，请在 DSH 核对。');
+  notify('已确认任务删除。本次未删除会话。');
   if(!el('editor').open&&!el('detail').open&&!el('confirm').open)el('new').focus();
 }
 function reconcileDeletion(intent) {
   if(!loaded)return;
   if(!findCurrentCard(intent.card))completeDeletion(intent);
-  else deletionNotice(intent,(intent.error||'暂未确认删除完成。')+' 已同步服务器实际状态，请核对后再决定是否继续。');
+  else deletionNotice(intent,(intent.error||'暂未确认删除完成。')+' 已同步服务器实际状态，请核对后再决定是否继续。'+
+    (el('editor').open&&sameCard(current,intent.card)&&conflict?' 编辑内容已保留，请关闭编辑后重新打开任务。':''));
 }
 async function deleteCard(c,inEditor=false) {
   if(!canDelete(c)||changing||loading||!loaded||(inEditor&&conflict))return;
-  const pending=deleting(c), sessionId=pending?(c.deletion.sessionId||c.sessionId):c.sessionId;
-  const session=scopedSessions(c.workspaceId).find(s=>s.id===sessionId);
-  let message='将永久删除任务「'+c.title+'」及其任务记录，无法撤销。';
-  if(sessionId&&!pending)message+=' 未勾选时保留关联会话。';
+  let message='将永久删除任务「'+c.title+'」及其任务记录，无法撤销。此次只删除任务，不会删除关联 DSH 会话或聊天记录。';
+  if(deleting(c))message+=' 此前版本的会话删除结果尚未确认；本次不会继续原删除请求或重建会话。';
   if((inEditor&&dirty())||detailDraft())message+=' 尚未保存或发送的内容也将随任务一并丢弃。';
-  const choice=await ask(pending?'继续核验删除？':'永久删除任务？',message,pending?'继续核验并删除':'确认删除',
-    {sessionId,sessionTitle:session?.title,pending});
-  if(!choice)return;
+  if(!(await ask('永久删除任务？',message,'删除任务',true)))return;
   const fresh=findCurrentCard(c);
   const where=inEditor?'form-error':'detail-error';
-  if(!canDelete(fresh)||fresh.version!==c.version||deleting(fresh)!==pending||changing||loading||!loaded) {
+  if(!canDelete(fresh)||fresh.version!==c.version||changing||loading||!loaded) {
     notice(where,'任务状态已变化，请重新核对后再确认删除。');return;
   }
-  const intent={card:fresh,deleteSession:choice.deleteSession===true,result:null,error:''};
+  const intent={card:fresh,error:''};
   abandonBackgroundRead();changing=true;controlState();notice(where);
   try {
-    intent.result=await api(cardPath(fresh),'DELETE',{version:fresh.version,deleteSession:intent.deleteSession},fresh.workspaceId);
-    if(intent.result?.deleted!==true)intent.error='删除请求结果暂未确认。';
+    await api(cardPath(fresh),'DELETE',{version:fresh.version},fresh.workspaceId);
   } catch(err) {intent.error=err?.message||'删除请求结果暂未确认。';}
   // A response or a visual row removal alone is not proof. Reconcile the
   // authoritative card snapshot even after a network failure; never replay.
@@ -858,8 +840,8 @@ function renderDetail() {
   const permitted=editable(c), phase=c.execution?.phase, eligible=canRework(c), act=executionAction(c);
   el('detail-edit').hidden=!permitted||deleting(c);
   el('detail-delete').hidden=!permitted;
-  el('detail-delete').textContent=deleting(c)?'继续核验删除':'删除任务';
-  notice('detail-deletion-status',deleting(c)?'此前已请求同时删除关联会话，结果尚待核验。只能继续核验原删除请求；请勿再次执行或关联此会话。'+(c.deletion.error?' '+c.deletion.error:''):c.deletion?.phase==='failed'?'上次删除未完成。可重新确认删除范围。'+(c.deletion.error?' '+c.deletion.error:''):'');
+  el('detail-delete').textContent='删除任务';
+  notice('detail-deletion-status',deleting(c)?'此前版本的关联会话删除结果尚未确认；本版本不会继续删除会话或重建会话。可以仅删除任务，不会对会话进行操作。':'');
   el('detail-open-session').hidden=!insideHarness||!permitted||deleting(c)||!c.sessionId||!scopedSessions(c.workspaceId).some(s=>s.id===c.sessionId);
   const executeButton=el('detail-execute');
   executeButton.hidden=!insideHarness||!act;
@@ -871,7 +853,6 @@ function renderDetail() {
   el('detail-title').textContent=c.title;
   const statusBadge=node('span','pill detail-status',stages[c.status]?.label||'状态待确认');
   const badges=[statusBadge];
-  if(deleting(c))badges.push(node('span','pill deletion-badge','删除待核验'));
   if (phase&&phaseLabels[phase]) {
     const executionBadge=node('span','execution-badge detail-phase',phaseLabel(c,phase));
     executionBadge.dataset.phase=phase;
@@ -884,7 +865,7 @@ function renderDetail() {
   readText('detail-prompt',c.executionPrompt);
   renderDetailChecklist(c);
   renderMessages(c);
-  el('feedback-status').textContent=deleting(c)?'会话删除结果尚待核验，暂不可发送修改意见或确认验收。':eligible
+  el('feedback-status').textContent=deleting(c)?'此前版本的会话状态待确认；请先核对 DSH 实际会话。':eligible
     ? (canApprove(c)?(checklistComplete(c)?'可以确认验收，或填写修改意见退回返工。':'请先勾选全部验收项，或填写修改意见退回返工。'):'') + '发送修改意见只会在原关联会话发送本次文字；不会重发标题或执行 Prompt。'
     : canApprove(c) ? (checklistComplete(c)?'如果已核对交付成果，可在这里人工验收通过。':'请先勾选全部验收项，再确认人工验收。')
     : active(c) ? '任务仍在执行或等待用户；本轮结束前不能发送新的返工意见。'

@@ -186,10 +186,11 @@ test('real official DSH Desktop authentication: fixed create/patch/delete via fo
   assert.equal((await f(itemPath(card.id),'DELETE',{version:changed.data.version},{'Origin':'https://foreign.invalid','X-Board-Request':'local'})).status,403);
   assert.deepEqual(store.list('wa'),saved);
   // The legacy manual doing state is now explicitly unresolved; neither
-  // checkbox option may silently remove the execution tracking.
+  // current deletion request may silently remove the execution tracking;
+  // legacy checked requests are rejected outright.
   for(const deleteSession of [false,true]){
     const busy=await f(itemPath(card.id),'DELETE',{version:changed.data.version,deleteSession});
-    assert.equal(busy.status,409,JSON.stringify(busy.data));
+    assert.equal(busy.status,deleteSession?400:409,JSON.stringify(busy.data));
     assert.deepEqual(store.list('wa'),saved);
   }
   const settled=await f(itemPath(card.id),'PATCH',{version:changed.data.version,status:'review'});

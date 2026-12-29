@@ -10,7 +10,7 @@ export const name='dsh-taskboard';
 const LEGACY_PACKAGE='dsh-taskboard-studio';
 const RENAME_BLOCKED='检测到旧版 dsh-taskboard-studio 仍安装或在本次启动中加载。请在同一 DSH profile 卸载旧插件，保留 taskboard-studio-data，不删除任务或会话，然后完全退出并重新启动 DSH。';
 const PROFILE_UNCONFIRMED='无法确认 DSH profile 的旧插件状态。为保护任务数据，本插件暂未启动。请检查插件管理、卸载旧版 dsh-taskboard-studio 并重启。';
-export const inject=['profileContext','webServer','connection','connection:authentication','workspaceRegistry','tools','sessions','sessionProjections','sessionController','sessionQuery','sessionPersistence','agents','llm'];
+export const inject=['profileContext','webServer','connection','connection:authentication','workspaceRegistry','tools','sessions','sessionProjections','sessionController','sessionQuery','agents','llm'];
 const here=path.dirname(fileURLToPath(import.meta.url));
 const files=new Map([['/studio-taskboard','index.html'],['/studio-taskboard/','index.html'],['/studio-taskboard/index.html','index.html'],['/studio-taskboard/board.css','board.css'],['/studio-taskboard/board.js','board.js'],['/studio-taskboard/markdown.js','markdown.js'],['/studio-taskboard/vendor/markdown-it.min.js','vendor/markdown-it.min.js']]);
 const mime={html:'text/html; charset=utf-8',js:'text/javascript; charset=utf-8',css:'text/css; charset=utf-8'};

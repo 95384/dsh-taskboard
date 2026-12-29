@@ -315,7 +315,7 @@ test('renamed package rejects legacy dependency, selected bundle or startup laye
  assert.equal((await checkRenameProfile({dir,startedBundles:'dsh-taskboard-studio'})).ready,false);
 });
 
-test('DELETE checkbox is owner-local only, never accepts a caller-supplied session ID or wrong workspace',async t=>{
+test('Task-only DELETE is owner-local and rejects old true option, caller-supplied session ID and wrong workspace',async t=>{
  const store=setup(t), owner={principal:{kind:'owner'},signal:new AbortController().signal};
  const origin='http://127.0.0.1:4317', ws={id:'wa',title:'A',getSessionHeaders:()=>[{id:'sa',origin:'human'}]},other={id:'wb',title:'B',getSessionHeaders:()=>[]};
  const ctx={logger:{warn(){}},webServer:{getOrigin:()=>origin},workspaceRegistry:{list:()=>[ws,other],get:id=>[ws,other].find(w=>w.id===id),archivedSessionIds:[]},sessions:{get:()=>undefined},sessionProjections:{}};
@@ -330,7 +330,8 @@ test('DELETE checkbox is owner-local only, never accepts a caller-supplied sessi
  assert.equal((await send(checked,'wa',headers,null)).status,403);
  assert.equal((await send(checked,'wa',{...headers,origin:'https://foreign.invalid'})).status,403);
  assert.equal((await send(checked,'wa',{...headers,'x-board-request':undefined})).status,403);
- assert.equal((await send(checked,'wb')).status,404);
+ assert.equal((await send({version:1},'wb')).status,404);
+ assert.equal((await send(checked)).status,400);
  assert.equal((await send({...checked,sessionId:'sa'})).status,400);
  assert.equal((await send({version:1,deleteSession:'yes'})).status,400);
  assert.deepEqual(store.list('wa').map(c=>[c.id,c.version,c.sessionId]),[[card.id,1,'sa']]);

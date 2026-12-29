@@ -1,3 +1,57 @@
+# v1.0.18 仅删除任务
+
+用户仓库 main `65b4ddc4462e0d8df1c3a15930e0bb1d11aa1d08` 的基线 34/34 文件与正式 v1.0.17 源码包逐字一致。
+本版按用户明确要求关闭此前的会话删除，仅保留详情/编辑中的任务删除入口和确认。
+确认框仅说明永久删除任务及其看板记录、此操作不删除关联会话/聊天记录，无关联会话删除选项。
+当前客户端 DELETE JSON 仅 `{version}`，兼容旧无勾选请求；任何旧客户端发送 `deleteSession:true` 均拒绝。
+宿主不再注入会话持久化服务用于删除，也无 DSH 会话删除、归档、重启解锁或旧预约恢复执行代码。
+唯一删除事务为本机 owner 的版本约束 SQLite task-only remove；共享会话及普通热闲置会话不会被改动。
+真实任务正在执行、等待、待核实结束或无可信执行证据的旧进行中状态仍禁止删除。
+保留 schema v2 与原删除预约/退休记录，旧 pending/uncertain 卡仍冻结而不自动继续会话操作；
+若用户重新确认仅删任务，增量审计表记录旧删除意图已放弃，原预约和其他记录不改写，不推断或重建其原会话。
+
+验证在临时 Linux x64、Node.js 24.24.0、真实官方 DSH 0.4.0-rc.1、Chromium 和本地确定性模型环境，
+不使用用户真实 profile、项目、API 密钥或外部模型；未在用户 Windows Electron 实机执行。
+- Node **82/82**（store 53/53、执行/宿主/原生 client 29/29），包括严格不调用任何 native 会话服务的 Proxy 断言、
+  旧 true 请求拒绝、版本与所有者鉴权、双重提交、旧 schema/预约行保留和显式放弃的事务一致性。
+- 真实官方 Desktop HTTP 认证与流式转发 **4/4**；独立 Chromium UI **PASS（37 次写入、5 次合成派发）**：
+  详情/编辑确认无会话选项、精确请求体、原会话保留、共享/无关联、旧 pending/uncertain/failed、
+  取消、版本冲突、丢失响应及自动 GET 恢复、草稿、窄窗和之前全部功能。Markdown **PASS**，零外部请求。
+
+- **正式包真实原生删除专项 EXIT0（8 PASS）**：详情与编辑的真实确认无会话选项、请求仅 `{version}`；
+  取消无写入；直接删热的手工会话关联任务/已完成或已取消自动任务，不重启，独立官方
+  session/list、session/state、session/events 的真实历史与状态原样保留。共享会话两卡各删不影响会话；
+  无关联正常删；正在等待且存在独立手工排队消息的会话由 DSH 继续持有、对应队列和消息均不改动。
+  真正运行中的本卡任务和不确定执行仍保护；旧 true 返回400，旧 false 兼容，重复/陈旧版本/伪造关联/跨工作区拒绝。
+  完整宿主重启后所有预期会话历史原样，已删任务不复生，仅6次明确本地合成调用，删卡/重启未发模型。
+- **完整真实原生执行回归 EXIT0**：原全高/SSE/断线恢复/滚动草稿、验收、反馈返工、重开、重试、取消、
+  Markdown、真实完整重启等流程全部通过。独立官方 durable user/message 精确10条，每UUID一次、逐字一致。
+- **v1.0.17→v1.0.18 实际官方同 profile 安装升级 EXIT0（4 PASS）**：使用正式旧包及其已安装 BoardStore，
+  停止宿主后构造合成的 uncertain-present、pending-missing、retired 三种旧历史记录（一条真实本地合成消息，无 native 删除）。
+  更新后保留 schema2、旧 card body、审计、预约与退休记录逐字一致，新增弃置审计初始为空，未创建遗失会话。
+  旧 pending/uncertain 不能编辑/执行/true 删除；从真实界面显式仅删卡后，旧预约/退休记录不改写，
+  两条弃置标记确切保存，已存在的原会话及消息仍在，缺失/已退休会话未重建，原不确定 ID 不重新绑定。第二次实际完整宿主重启保留原聊天历史、弃置及退休审计，没有任务/会话复生、没有自动模型派发。
+
+正式包 `dsh-taskboard-1.0.18.tgz` SHA1
+`f71f5697f15aca1724320174015b130035aae8e7`，SHA256
+`a62ee8f5a06c886536c638233b09a13c2a21cb9060b481b5c82124a035413861`。
+
+---
+
+当前版本复验（预先安装官方固定运行时及 Chromium）：
+
+```sh
+node --test tests/store.test.mjs tests/host-policy.test.mjs tests/client-execution.test.mjs tests/execution.test.mjs
+npm pack --ignore-scripts
+python tests/frontend-ui-smoke.py
+python tests/markdown-render-smoke.py
+python tests/native-deletion-smoke.py ./dsh-taskboard-1.0.18.tgz
+python tests/native-delete-upgrade-smoke.py /path/to/dsh-taskboard-1.0.17.tgz ./dsh-taskboard-1.0.18.tgz
+python tests/native-execution-smoke.py ./dsh-taskboard-1.0.18.tgz
+```
+
+## 历史版本验证记录（仅对应历史 Git 提交，不代表当前功能）
+
 # v1.0.17 删除任务及可选删除会话
 
 基线用户仓库 main `17c709b5a73ef433a3133199e873bf3de028f47e` 的 32/32 源码文件与原 v1.0.16 源码包逐字匹配。

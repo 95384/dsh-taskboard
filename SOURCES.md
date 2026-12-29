@@ -77,7 +77,7 @@ Markdown 采用本地固定 [markdown-it 15.2.2](https://registry.npmjs.org/mark
 v1.0.10 同时将用户人工验收与反馈返工入口收拢到详情交接区；看板拖动仍只引导到
 相应明确确认，不直接绕过人工验收或必填反馈。没有新的任务状态或服务权限。
 
-## v1.0.17 任务与可选关联会话删除
+## v1.0.17 历史实现（v1.0.18 已停用会话删除）
 
 核对实际固定 npm `@deepseek-ai/dsh-workspace@0.4.0-rc.1` 的公开服务
 `WorkspaceRegistry.deleteSession(sessionId)`、`workspace/session-activity` 事件，以及相同版本
@@ -90,3 +90,10 @@ v1.0.10 同时将用户人工验收与反馈返工入口收拢到详情交接区
 不暴露其所有者持有的 `AgentHandle.dispose()`；`dsh-agent/src/archive-admission.ts` 的官方
 `workspace/session-stop` 监听仅取消正在运行的普通 Agent，不释放闲置 holder。插件不越权拆卸
 其他所有者的 scope、写句柄或文件，热会话拒绝删除并引导完整退出重启后显式重试。
+
+## v1.0.18 仅删除任务
+
+按用户确定的新范围移除会话删除选择与执行逻辑。当前删除路由仅执行本地 owner 版本约束的
+SQLite 任务删除事务，不调用 DSH 会话删除、归档、取消或持久化服务；旧客户端显式要求删除会话的请求拒绝。
+兼容 schema v2，保留旧会话删除历史。显式删除此前结果未明的旧任务时增量记录旧意图已放弃，
+不重试会话操作，不修改或重建 DSH 会话。

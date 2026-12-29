@@ -29,110 +29,17 @@ export function sessionInWorkspace(ctx,workspaceId,sessionId){
   const w=ctx.workspaceRegistry.get(workspaceId);
   return Boolean(w&&!ctx.workspaceRegistry.archivedSessionIds.includes(sessionId)&&w.getSessionHeaders().some(h=>h.id===sessionId&&h.origin!=='subagent'));
 }
+// Historical v1.0.17 unresolved deletion records remain read-only;
+// this release never resumes a native session deletion. Old clients with
+// deleteSession:true are refused, not silently interpreted as another action.
 const deleting=card=>['pending','uncertain'].includes(card?.deletion?.phase);
-const COLD_SESSION_REQUIRED='此闲置会话仍由当前 DSH 宿主持有，官方版本暂不能安全释放它。请完全退出并重新启动 DSH，不要打开或继续原会话，回到任务看板勾选后重试；也可取消勾选，仅删除任务。';
 function assertDeleteRequest(input){
   if(!input||typeof input!=='object'||Array.isArray(input)||
      Object.keys(input).some(k=>!['version','deleteSession'].includes(k))||
      !Number.isSafeInteger(input.version)||input.version<1||
      Object.hasOwn(input,'deleteSession')&&typeof input.deleteSession!=='boolean')
-    throw fail(400,'删除请求无效。');
-}
-// Cold sessions may still carry durable queued inputs. Replay the queue
-// splices without resolving an Agent (which could start work). Unknown or
-// malformed replay is not permission to delete.
-export function hasUnsettledSessionEvents(events){
-  if(!Array.isArray(events))return true;
-  const queues={'next-turn':[],'next-step':[]};
-  let open=null;
-  for(const event of events){
-    const d=event?.data??{};
-    if(event?.type==='turn/start'){
-      if(open!==null||!Number.isSafeInteger(d.turn))return true;
-      open=d.turn;
-    }else if(event?.type==='turn/end'){
-      if(open!==d.turn)return true;
-      open=null;
-    }else if(event?.type==='agent/inbox/spliced'){
-      const q=queues[d.target], n=d.removedCount??0;
-      if(!q||!Array.isArray(d.inserted)||!Number.isSafeInteger(d.start)||
-        !Number.isSafeInteger(n)||n<0||d.start<0||d.start+n>q.length)return true;
-      q.splice(d.start,n,...d.inserted);
-    }
-  }
-  return open!==null||Object.values(queues).some(q=>q.length>0);
-}
-function accountedBy(ctx,sessionId){
-  return ctx.workspaceRegistry.list().filter(w=>
-    w.sessionIds?.includes(sessionId)||w.getSessionHeaders().some(h=>h.id===sessionId));
-}
-function ensureLiveIdle(ctx,sessionId){
-  const agent=ctx.agents.get(sessionId);
-  if(agent&&(agent.status!=='idle'||queueOf(agent).length))
-    throw fail(409,'关联会话正在运行、等待操作或还有排队消息，请先在 DSH 中核实并结束后再删除。');
-  const live=ctx.sessions.get(sessionId);
-  if(!agent&&live&&hasUnsettledSessionEvents(live.snapshotEvents()))
-    throw fail(409,'关联会话仍有未确认的执行或排队消息，请先打开 DSH 会话核实。');
-}
-// Official RC1 workspaceRegistry.deleteSession cascades side/subagent children
-// and stops live holders. It has no atomic require-idle option. Probe the same
-// official persistence and activity services used by DSH, refuse any tree,
-// shared account or activity, and repeat admission before the destructive call.
-// Never archive as a lock (archive triggers additional effects).
-async function inspectDeletionSession(ctx,workspaceId,sessionId,identity){
-  let stored,stat,liveHeaders;
-  try{
-    [stored,stat]=await Promise.all([ctx.sessionPersistence.list(),ctx.sessionPersistence.stat(sessionId)]);
-    liveHeaders=ctx.sessions.list().map(s=>s.header);
-  }catch{throw fail(409,'无法读取 DSH 会话元数据，任务与会话未删除，请稍后重试。');}
-  const headers=[...stored.map(s=>s.header),...liveHeaders,...(stat?[stat.header]:[])];
-  const root=headers.filter(h=>h?.id===sessionId);
-  const accounts=accountedBy(ctx,sessionId);
-  if(headers.some(h=>h?.parentSession===sessionId&&['subagent','side'].includes(h.origin)))
-    throw fail(409,'此会话有子代理或侧边会话，DSH 会连同它们永久删除。为避免误删，请取消勾选，仅删除任务；如需删除整棵会话，请先在 DSH 核对处理。');
-  if(!root.length){
-    if(accounts.length||ctx.sessions.get(sessionId)||ctx.agents.get(sessionId)||
-       ctx.workspaceRegistry.archivedSessionIds.includes(sessionId)||
-       ctx.workspaceRegistry.pinnedSessionIds?.includes(sessionId))
-      throw fail(409,'DSH 会话记录与工作区状态不一致，无法确认已删除。请刷新或重启 DSH 后核对。');
-    return {absent:true,sessionCreatedAt:identity??null};
-  }
-  if(accounts.length!==1||accounts[0].id!==workspaceId||
-     !accounts[0].getSessionHeaders().some(h=>h.id===sessionId&&h.origin!=='subagent'))
-    throw fail(409,'无法确认关联会话只属于当前工作区，未删除会话。请核对关联或仅删除任务。');
-  const createdAt=root[0].createdAt;
-  if(!Number.isSafeInteger(createdAt)||createdAt<0||
-     root.some(h=>h.createdAt!==createdAt||h.origin==='subagent')||
-     identity!==undefined&&(identity===null||identity!==createdAt))
-    throw fail(409,'关联会话身份发生变化或无法核实，未删除其他会话。');
-  if(!ctx.sessionPersistence.capabilities().delete)
-    throw fail(409,'当前 DSH 会话存储不支持永久删除。请取消勾选，仅删除任务。');
-  let events,activity;
-  try{
-    // An active Agent is checked both before and after the async checks.
-    ensureLiveIdle(ctx,sessionId);
-    const live=ctx.sessions.get(sessionId);
-    events=live?live.snapshotEvents():(await ctx.sessionQuery.readSession(sessionId)).events;
-    activity=await ctx.waterfall('workspace/session-activity',{sessionId},()=>Promise.resolve([]));
-  }catch(e){
-    if(e?.status===409)throw e;
-    throw fail(409,'无法确认 DSH 会话没有正在运行的工作，请在原会话核对后重试。');
-  }
-  if(!Array.isArray(activity)||activity.length||hasUnsettledSessionEvents(events))
-    throw fail(409,'关联会话仍有运行、排队或待核验工作，请先在 DSH 中结束后再删除。');
-  ensureLiveIdle(ctx,sessionId);
-  const finalAccounts=accountedBy(ctx,sessionId);
-  if(finalAccounts.length!==1||finalAccounts[0].id!==workspaceId||
-     ctx.sessions.list().some(s=>s.header?.parentSession===sessionId&&['subagent','side'].includes(s.header.origin)))
-    throw fail(409,'关联会话或其工作区刚刚发生变化，未删除会话。请重新核对。');
-  // In RC1 the API SessionController discards its ordinary AgentHandle
-  // disposer; workspace/session-stop only cancels running normal Agents.
-  // The official persistence writer therefore remains owned while this
-  // ordinary Session is live, even idle. Do not forcibly dispose a scope we
-  // do not own or remove files. A full host exit releases that native handle.
-  if(ctx.agents.get(sessionId)||ctx.sessions.get(sessionId))
-    throw fail(409,COLD_SESSION_REQUIRED);
-  return {absent:false,sessionCreatedAt:createdAt};
+    throw fail(400,'删除任务请求无效。');
+  if(input.deleteSession===true)throw fail(400,'此版本只支持删除任务，不会删除或修改关联会话。请刷新看板后重新确认。');
 }
 function assertRequest(body){
   if(!body||Array.isArray(body)||typeof body!=='object'||Object.keys(body).some(k=>!['version','retry','resume'].includes(k))||
@@ -396,67 +303,14 @@ export class BoardExecution {
   async deleteTask(workspaceId,id,input){
     assertDeleteRequest(input);
     const key=this.key(workspaceId,id);
-    if(this.running.has(key))throw fail(409,'此任务正在执行、核验或删除，请稍候。');
-    this.running.set(key,true);
-    let reservation,enteredNative=false,recovering=false,stage='reservation';
-    try{
-      const card=this.card(workspaceId,id),wantSession=input.deleteSession===true;
-      if(card.version!==input.version)throw fail(409,'任务已更新，请刷新后重新确认删除。');
-      if(PENDING.has(card.execution?.phase)||card.status==='doing'&&!card.execution)
-        throw fail(409,'任务正在执行或尚未核实结束，请先取消或核对执行结果。');
-      recovering=deleting(card);
-      if(recovering&&!wantSession)
-        throw fail(409,'此前已明确请求删除关联会话，结果待核实；请勾选同时删除关联会话并重新确认。');
-      const sessionId=card.sessionId??null;
-      // Old clients without the checkbox and all task-only requests never call
-      // any official deletion or read unrelated session state.
-      if(!wantSession||!sessionId)return this.store.reserveDeletion(workspaceId,id,{
-        version:input.version,deleteSession:wantSession,sessionId,sessionCreatedAt:null,
-      });
-      if(recovering&&card.deletion.sessionId!==sessionId)
-        throw fail(409,'待删除会话的关联已变化，已停止操作。');
-      const identity=recovering?card.deletion.sessionCreatedAt:undefined;
-      const observed=await inspectDeletionSession(this.ctx,workspaceId,sessionId,identity);
-      // SQLite IMMEDIATE reservation rechecks version and all board references,
-      // and locks new associations across workspaces until final retirement.
-      const reserved=this.store.reserveDeletion(workspaceId,id,{
-        version:input.version,deleteSession:true,sessionId,sessionCreatedAt:observed.sessionCreatedAt,
-      });
-      reservation=reserved.card?.deletion;
-      if(!reservation||reserved.deleted)throw fail(409,'未能确认安全删除预约，任务未删除。');
-      const pre=await inspectDeletionSession(this.ctx,workspaceId,sessionId,reservation.sessionCreatedAt);
-      if(!pre.absent){
-        this.lifetime.signal.throwIfAborted();
-        ensureLiveIdle(this.ctx,sessionId);
-        this.store.assertDeletionWorker(workspaceId,id,reservation.id,reservation.workerId);
-        enteredNative=true;stage='native';
-        // Actual supported DSH API. Never delete or rename raw session files.
-        const ids=await this.ctx.workspaceRegistry.deleteSession(sessionId);
-        if(!Array.isArray(ids)||ids.length!==1||ids[0]!==sessionId)
-          throw fail(409,'DSH 返回的删除范围与已确认会话不一致，请在 DSH 核对。');
-        stage='post-verify';
-        const post=await inspectDeletionSession(this.ctx,workspaceId,sessionId,reservation.sessionCreatedAt);
-        if(!post.absent)throw fail(409,'DSH 尚未确认关联会话已删除，请核对并重试。');
-      }
-      // If native succeeded but task commit or response was lost, only a later
-      // explicit checked request reconciles confirmed absence; never re-dispatch.
-      stage='commit';
-      return this.store.finishDeletion(workspaceId,id,reservation.id,reservation.workerId);
-    }catch(e){
-      if(!reservation)throw e;
-      // Log only a bounded native error class, not provider details, paths or
-      // session data. Owner-visible errors remain safe and actionable.
-      const kind=typeof e?.name==='string'&&/^[A-Za-z][A-Za-z0-9_]{0,79}$/.test(e.name)?e.name:'Error';
-      this.ctx.logger?.warn('Taskboard deletion '+stage+': '+kind+(e?.status===409?' (pre/postcondition not confirmed)':''));
-      const uncertainty=enteredNative||recovering;
-      const message=uncertainty?
-        (kind==='SessionAlreadyOwnedError'||kind==='WorkspaceSessionReleaseTimeoutError'?
-          'DSH 尚未释放关联会话写锁，任务已保留待核验。请完全退出并重新启动 DSH，不要打开或继续原会话，再回到任务看板明确勾选同时删除关联会话重试。':
-          '未能确认关联会话与任务均已删除。任务已保留待核验；请检查原会话，再明确勾选同时删除关联会话重试。'):
-        (e?.status===409?e.message:'删除前核验失败，未调用 DSH 删除会话。请重新确认。');
-      try{this.store.failDeletion(workspaceId,id,reservation.id,reservation.workerId,{uncertain:uncertainty,error:message});}catch{/* durable reservation still protects a lost commit */}
-      throw fail(409,message);
-    }finally{this.running.delete(key);}
+    if(this.running.has(key))throw fail(409,'此任务正在执行或核验，请稍候。');
+    // This is a synchronous SQLite CAS transaction. No DSH session services,
+    // archives, persistence/network I/O or model calls are used. The legacy
+    // false option remains accepted for cached earlier clients; true is
+    // refused above. A historical unresolved deletion may only be closed by
+    // this new explicit card-only operation, recording its abandonment.
+    this.store.remove(workspaceId,id,{version:input.version});
+    return {deleted:true,sessionDeleted:false};
   }
   async cancel(workspaceId,id,input){
     assertCancelRequest(input);

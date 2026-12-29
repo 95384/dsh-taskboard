@@ -191,9 +191,3 @@ dialog::backdrop{background:#12191370}#editor{width:min(600px,calc(100vw - 28px)
 #detail-delete.danger:hover:enabled{color:var(--danger);background:var(--danger-bg);border-color:var(--danger)}
 #confirm-yes.confirm-danger{background:var(--danger);color:var(--paper)}
 #confirm-yes.confirm-danger:hover:enabled{background:color-mix(in srgb,var(--danger),var(--ink) 15%)}
-#confirm-delete-option{border:1px solid var(--line);border-radius:8px;padding:12px;margin:0 0 16px;background:var(--panel);overflow-wrap:anywhere}
-#confirm-delete-option #confirm-session-identity{margin:0 0 10px;color:var(--body);font-size:12px;white-space:pre-wrap}
-.delete-choice{display:flex;align-items:flex-start;gap:9px;cursor:pointer;font-size:13px;font-weight:600;line-height:1.5}
-.delete-choice input{flex:none;width:16px;height:16px;margin:2px 0 0;accent-color:var(--danger)}
-#confirm-delete-option .delete-choice-hint{margin:6px 0 0;font-size:12px;line-height:1.5}
-.deletion-badge{color:var(--danger);background:var(--danger-bg)}

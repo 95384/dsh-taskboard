@@ -117,27 +117,13 @@ def run(top,url):
                     if is_check and failure["checklist"]=="get-fail":
                         failure["checklist"]=None;failure["state"]="block"
                 else:
-                    assert m=="DELETE" and set(body)=={"version","deleteSession"} and isinstance(body["deleteSession"],bool)
+                    assert m=="DELETE" and set(body)=={"version"}, "Task deletion must never carry a session-delete request"
                     assert (c.get("execution") or {}).get("phase") not in ("preparing","submitted","running","waiting","uncertain")
-                    pending=(c.get("deletion") or {}).get("phase") in ("pending","uncertain")
-                    if pending: assert body["deleteSession"] is True
-                    sid=c.get("sessionId")
-                    if body["deleteSession"]:
-                        assert sid
-                        if any(x is not c and x.get("sessionId")==sid for group in state.values() for x in group):
-                            route.fulfill(status=409,json={"error":"关联会话由其他任务共享，请取消勾选后仅删除任务。"});return
                     fail=failure["delete"];failure["delete"]=None
                     if fail=="before": route.abort();return
-                    if fail=="failed":
-                        assert body["deleteSession"] and sid==sessions[wid]
-                        c["deletion"]={"phase":"failed","deleteSession":True,"sessionId":sid,"error":"会话删除尚未开始"};c["version"]+=1
-                        route.fulfill(status=409,json={"error":"官方会话状态暂不允许删除"});return
-                    if fail=="pending":
-                        assert body["deleteSession"] and sid==sessions[wid]
-                        c["deletion"]={"phase":"uncertain","deleteSession":True,"sessionId":sid,"error":"会话删除结果未确认"};c["version"]+=1
-                        sessions.pop(wid);route.abort();return
-                    if body["deleteSession"] and sessions.get(wid)==sid:sessions.pop(wid)
-                    rows.pop(idx);result={"deleted":True,"sessionDeleted":body["deleteSession"]}
+                    # v118 never modifies the actual session registry, including
+                    # a historical pending/uncertain deletion reservation.
+                    rows.pop(idx);result={"deleted":True}
                     if fail=="after-get-block":failure["state"]="block";route.abort();return
         route.fulfill(status=200,json=result)
 
@@ -738,93 +724,117 @@ def run(top,url):
     expect(q("#form-error")).to_contain_text("重新打开",timeout=12000);expect(q("#execution-prompt")).to_have_value("待复制的修改")
     expect(q("#save")).to_be_disabled()
     page.click("#cancel");page.click("#confirm-yes");close_detail()
-    # Both detail and the existing editor delete use the same explicit,
-    # optional session-deletion confirmation. A cancel preserves the feedback
-    # and editor drafts and does not send any DELETE whatsoever.
+    # Detail and editor both use the same card-only confirmation. Nothing
+    # concerning session deletion remains in the DOM, including hidden inputs.
+    def verify_delete_confirm(title,legacy=False):
+        expect(q("#confirm-heading")).to_have_text("永久删除任务？")
+        expect(q("#confirm-text")).to_contain_text(title)
+        expect(q("#confirm-text")).to_contain_text("此次只删除任务，不会删除关联 DSH 会话或聊天记录")
+        expect(q("#confirm-yes")).to_have_text("删除任务")
+        assert not q("#confirm input,#confirm-delete-option,#confirm-delete-session,#confirm-session-identity,#confirm-delete-hint").count()
+        if legacy:
+            expect(q("#confirm-text")).to_contain_text("此前版本的会话删除结果尚未确认")
+            expect(q("#confirm-text")).to_contain_text("不会继续原删除请求或重建会话")
+        else:
+            assert "尚未确认" not in q("#confirm-text").inner_text()
     view_card(a);page.fill("#detail-feedback","待保留返工草稿")
-    before_delete=len(writes);page.click("#detail-delete")
-    expect(q("#confirm-text")).to_contain_text("甲任务")
-    expect(q("#confirm-text")).to_contain_text("永久删除")
-    expect(q("#confirm-session-identity")).to_contain_text("甲项目会话")
-    expect(q("#confirm-session-identity")).to_contain_text("a-session")
-    expect(q("#confirm-delete-session")).not_to_be_checked()
+    before_delete=len(writes);page.click("#detail-delete");verify_delete_confirm("甲任务")
     assert len(writes)==before_delete
-    q("#confirm-delete-session").check();page.click("#confirm-no")
-    expect(q("#detail-feedback")).to_have_value("待保留返工草稿");assert len(writes)==before_delete
+    page.click("#confirm-no");expect(q("#detail-feedback")).to_have_value("待保留返工草稿");assert len(writes)==before_delete
     page.click("#detail-edit");page.fill("#execution-prompt","删除前编辑草稿")
-    page.click("#delete");expect(q("#confirm-delete-session")).not_to_be_checked()
-    page.click("#confirm-no");expect(q("#execution-prompt")).to_have_value("删除前编辑草稿")
-    assert len(writes)==before_delete
-    page.click("#delete");expect(q("#confirm-delete-session")).not_to_be_checked();page.click("#confirm-yes")
+    page.click("#delete");verify_delete_confirm("甲任务");page.click("#confirm-no")
+    expect(q("#execution-prompt")).to_have_value("删除前编辑草稿");assert len(writes)==before_delete
+    # Stale editor version preserves the draft and asks the owner to reopen.
+    failure["delete"]="stale";page.click("#delete");page.click("#confirm-yes")
+    expect(q("#form-error")).to_contain_text("关闭编辑后重新打开任务")
+    expect(q("#execution-prompt")).to_have_value("删除前编辑草稿");expect(q("#delete")).to_be_disabled()
+    page.click("#cancel");page.click("#confirm-yes");expect(q("#editor")).to_be_hidden()
+    expect(q("#detail-feedback")).to_have_value("待保留返工草稿")
+    page.click("#detail-edit");page.click("#delete");verify_delete_confirm("甲任务");page.click("#confirm-yes")
     expect(a).to_have_count(0);expect(q("#editor")).to_be_hidden();expect(q("#detail")).to_be_hidden()
-    assert writes[-1][1]=="DELETE" and writes[-1][2]["deleteSession"] is False and sessions["A"]=="a-session"
-    assert len(writes)==before_delete+1
+    assert writes[-1][1]=="DELETE" and set(writes[-1][2])=={"version"} and sessions["A"]=="a-session"
+    assert len(writes)==before_delete+2
 
-    # Shared session checkbox is visible/default false. The server rejects a
-    # session deletion conflict; an explicit second card-only confirmation may
-    # safely remove this task without removing shared chat or another task.
+    # Both shared and unique associations are left intact. Deleting either
+    # task never affects the other task or the actual DSH session registry.
     state["A"].extend([card("A","delete-shared",title="共享会话任务一",sessionId="a-session"),
         card("A","delete-exclusive",title="共享会话任务二",sessionId="a-session"),
         card("A","delete-plain",title="无会话任务")])
     shared=q('.card[data-id=delete-shared]');other=q('.card[data-id=delete-exclusive]');plain=q('.card[data-id=delete-plain]')
     expect(shared).to_have_count(1,timeout=12000)
     assert not shared.get_by_role("button",name="删除任务",exact=True).count()
-    view_card(shared);page.click("#detail-delete");expect(q("#confirm-delete-session")).not_to_be_checked()
-    q("#confirm-delete-session").check();page.click("#confirm-yes")
-    expect(q("#detail-error")).to_contain_text("其他任务共享")
-    expect(shared).to_have_count(1);expect(other).to_have_count(1);assert sessions["A"]=="a-session"
-    page.click("#detail-delete");expect(q("#confirm-delete-session")).not_to_be_checked();page.click("#confirm-yes")
+    session_snapshot=dict(sessions)
+    view_card(shared);page.click("#detail-delete");verify_delete_confirm("共享会话任务一");page.click("#confirm-yes")
     expect(shared).to_have_count(0);expect(q("#detail")).to_be_hidden();expect(other).to_have_count(1)
-    assert writes[-1][2]["deleteSession"] is False and sessions["A"]=="a-session"
-    view_card(other);page.click("#detail-delete");q("#confirm-delete-session").check();page.click("#confirm-yes")
-    expect(other).to_have_count(0);expect(q("#detail")).to_be_hidden();assert "A" not in sessions
-    assert writes[-1][2]["deleteSession"] is True
-    expect(q("#announce")).to_contain_text("关联会话已删除")
-    view_card(plain);page.click("#detail-delete");expect(q("#confirm-delete-option")).to_be_hidden()
-    expect(q("#confirm-delete-session")).not_to_be_checked();before_plain=len(writes)
+    assert set(writes[-1][2])=={"version"} and sessions==session_snapshot
+    view_card(other);page.click("#detail-delete");verify_delete_confirm("共享会话任务二");page.click("#confirm-yes")
+    expect(other).to_have_count(0);expect(q("#detail")).to_be_hidden();assert sessions==session_snapshot
+    assert set(writes[-1][2])=={"version"}
+    expect(q("#announce")).to_contain_text("本次未删除会话")
+    view_card(plain);page.click("#detail-delete");verify_delete_confirm("无会话任务");before_plain=len(writes)
     page.click("#confirm-no");expect(plain).to_have_count(1);assert len(writes)==before_plain
     # Lost response plus failed reconciliation freezes the last known row.
     failure["delete"]="after-get-block";page.click("#detail-delete");page.click("#confirm-yes")
     expect(q("#detail-error")).to_contain_text("不会自动重试删除")
     expect(q("#detail-delete")).to_be_disabled();expect(plain).to_have_count(1)
-    assert len(writes)==before_plain+1 and writes[-1][2]["deleteSession"] is False
+    assert len(writes)==before_plain+1 and set(writes[-1][2])=={"version"}
     failure["state"]=None;expect(plain).to_have_count(0,timeout=12000);expect(q("#detail")).to_be_hidden()
-    assert len(writes)==before_plain+1
+    assert len(writes)==before_plain+1 and sessions==session_snapshot
 
-    # A stale version and a lost request must preserve draft and actual row.
-    # A durably pending joint deletion cannot switch back to card-only, open the
-    # disappearing session, execute, edit, approve, or silently replay.
-    sessions["A"]="a-session-2"
-    state["A"].append(card("A","delete-pending",title="删除核验任务",status="review",sessionId="a-session-2"))
-    pending=q('.card[data-id=delete-pending]');expect(pending).to_have_count(1,timeout=12000)
-    view_card(pending);page.fill("#detail-feedback","保留的修改意见")
-    failure["delete"]="stale";page.click("#detail-delete");q("#confirm-delete-session").check();page.click("#confirm-yes")
+    # A stale version and a lost request leave the ordinary task and feedback
+    # draft intact. Explicitly retrying card-only deletion is the only write.
+    state["A"].append(card("A","delete-conflict",title="删除冲突任务",status="review",sessionId="a-session"))
+    conflict_task=q('.card[data-id=delete-conflict]');expect(conflict_task).to_have_count(1,timeout=12000)
+    view_card(conflict_task);page.fill("#detail-feedback","保留的修改意见")
+    failure["delete"]="stale";page.click("#detail-delete");page.click("#confirm-yes")
     expect(q("#detail-error")).to_contain_text("任务已更新")
-    expect(q("#detail-feedback")).to_have_value("保留的修改意见");expect(pending).to_have_count(1)
-    failure["delete"]="before";page.click("#detail-delete");q("#confirm-delete-session").check();page.click("#confirm-yes")
+    expect(q("#detail-feedback")).to_have_value("保留的修改意见");expect(conflict_task).to_have_count(1)
+    failure["delete"]="before";page.click("#detail-delete");page.click("#confirm-yes")
     expect(q("#detail-error")).to_contain_text("实际状态")
-    expect(q("#detail-feedback")).to_have_value("保留的修改意见");expect(pending).to_have_count(1)
-    failure["delete"]="failed";page.click("#detail-delete");q("#confirm-delete-session").check();page.click("#confirm-yes")
-    expect(q("#detail-error")).to_contain_text("官方会话状态暂不允许删除")
-    expect(q("#detail-deletion-status")).to_contain_text("上次删除未完成")
-    page.click("#detail-delete");expect(q("#confirm-delete-session")).not_to_be_checked();expect(q("#confirm-delete-session")).to_be_enabled();page.click("#confirm-no")
-    failure["delete"]="pending";page.click("#detail-delete");q("#confirm-delete-session").check();page.click("#confirm-yes")
-    expect(q("#detail-delete")).to_have_text("继续核验删除")
-    expect(q("#detail-deletion-status")).to_contain_text("尚待核验")
-    expect(q("#detail-edit")).to_be_hidden();expect(q("#detail-open-session")).to_be_hidden();expect(q("#detail-execute")).to_be_hidden()
-    expect(q("#feedback-approve")).to_be_hidden();expect(q("#feedback-send")).to_be_disabled()
-    expect(q("#detail-feedback")).to_have_value("保留的修改意见");expect(pending).to_have_attribute("draggable","false")
-    failed_count=len(writes);wait_poll();assert len(writes)==failed_count
-    page.click("#detail-delete");expect(q("#confirm-delete-session")).to_be_checked();expect(q("#confirm-delete-session")).to_be_disabled()
-    expect(q("#confirm-session-identity")).to_contain_text("a-session-2")
-    page.click("#confirm-no");assert len(writes)==failed_count
-    page.click("#detail-delete");expect(q("#confirm-delete-session")).to_be_checked();page.click("#confirm-yes")
-    expect(pending).to_have_count(0);expect(q("#detail")).to_be_hidden()
-    assert len(writes)==failed_count+1 and writes[-1][2]["deleteSession"] is True
+    expect(q("#detail-feedback")).to_have_value("保留的修改意见");expect(conflict_task).to_have_count(1)
+    before_retry=len(writes);wait_poll();assert len(writes)==before_retry
+    page.click("#detail-delete");verify_delete_confirm("删除冲突任务");page.click("#confirm-yes")
+    expect(conflict_task).to_have_count(0);expect(q("#detail")).to_be_hidden()
+    assert len(writes)==before_retry+1 and sessions==session_snapshot
+
+    # Historical v117 pending and uncertain rows remain frozen. One existing
+    # association and one missing association exercise both migration states.
+    # The same ordinary card-only delete can remove either card without
+    # replaying old deletion, re-creating a missing session, or modifying chat.
+    for phase,sid in (("pending","a-session"),("uncertain","missing-old-session")):
+        cid="legacy-delete-"+phase;title="历史会话删除待定 "+phase
+        state["A"].append(card("A",cid,title=title,status="review",sessionId=sid,
+            deletion={"phase":phase,"deleteSession":True,"sessionId":sid,"error":"旧版等待核验"}))
+        frozen=q('.card[data-id='+cid+']');expect(frozen).to_have_count(1,timeout=12000)
+        view_card(frozen);expect(q("#detail-delete")).to_have_text("删除任务");expect(q("#detail-delete")).to_be_enabled()
+        expect(q("#detail-deletion-status")).to_contain_text("此前版本的关联会话删除结果尚未确认")
+        expect(q("#detail-deletion-status")).to_contain_text("不会继续删除会话或重建会话")
+        expect(q("#detail-edit")).to_be_hidden();expect(q("#detail-open-session")).to_be_hidden();expect(q("#detail-execute")).to_be_hidden()
+        expect(q("#feedback-approve")).to_be_hidden();expect(q("#feedback-send")).to_be_disabled()
+        expect(frozen).to_have_attribute("draggable","false")
+        assert not frozen.locator(".deletion-badge").count()
+        frozen_before=len(writes);page.click("#detail-delete");verify_delete_confirm(title,legacy=True);page.click("#confirm-no")
+        expect(frozen).to_have_count(1);assert len(writes)==frozen_before
+        page.click("#detail-delete");verify_delete_confirm(title,legacy=True);page.click("#confirm-yes")
+        expect(frozen).to_have_count(0);expect(q("#detail")).to_be_hidden();assert sessions==session_snapshot
+        assert len(writes)==frozen_before+1 and set(writes[-1][2])=={"version"}
+
+    # A definitive old failed pre-call reservation is not a new deletion or
+    # frozen operation. Legacy executing tasks and uncertain executions stay
+    # protected by the same active guard.
+    state["A"].extend([card("A","legacy-delete-failed",title="旧删除已失败",sessionId="a-session",deletion={"phase":"failed","deleteSession":True,"sessionId":"a-session"}),
+                       card("A","legacy-doing",title="旧进行中任务",status="doing",sessionId="a-session")])
+    failed=q('.card[data-id=legacy-delete-failed]');doing=q('.card[data-id=legacy-doing]')
+    expect(failed).to_have_count(1,timeout=12000);view_card(failed)
+    expect(q("#detail-deletion-status")).to_be_hidden();expect(q("#detail-edit")).to_be_visible();expect(q("#detail-execute")).to_have_text("开始执行")
+    page.click("#detail-delete");verify_delete_confirm("旧删除已失败");page.click("#confirm-yes")
+    expect(failed).to_have_count(0);expect(q("#detail")).to_be_hidden();assert sessions==session_snapshot
+    view_card(doing);expect(q("#detail-delete")).to_be_disabled();close_detail()
+    state["A"].clear();expect(doing).to_have_count(0,timeout=12000)
     projects.pop("A");expect(q("#project-count")).to_contain_text("1 个可用",timeout=12000)
     page.click("#new");expect(q("#workspace")).to_have_value("B");expect(q("#workspace")).to_be_disabled();page.click("#cancel")
     assert len(executions)==5 and len(reworks)==2 and not errors, errors
-    print(f"PASS: detail/editor delete confirmation, optional default-off linked session deletion, shared/conflict/pending/network recovery, no implicit delete or replay, simulated document visibility pause/immediate resume, live polling/failure recovery without manual controls, full-height independent lanes, scroll and draft preservation, no priority UI/body/order influence, text-only checklist editor preserves row flags/new false, interactive review checklist immediate persistence, stale/network/sync recovery, busy guard, detail-only execution/retry/recovery with busy, error and unavailable-model guards, passive reopen to todo, feedback-only restart and drag, legacy doing+finished support, title/Prompt-only UI and search, legacy description retained but hidden without fallback, chat-only approval/rework and safe drag focus, readonly detail/edit status, safe assistant Markdown and plain human text, equal empty/card row heights and inline geometry at 1200/820/760/360, compact default, keyboard/body toggle, explicit detail, retained expansion, wide read detail, real wait, chronological chat bubbles, genuine handoff, explicit rework/drag/focus, conflict and network uncertainty, cancel ack, global board, exact execution Prompt field, model and reasoning, explicit start click/drop/detail, retry/resume, review, scoped sessions, conflict and mobile. {len(writes)} writes, {len(executions)} simulated dispatches (no models).")
+    print(f"PASS: detail/editor task-only delete confirmation, no session-delete UI or requests, shared/unique chat retained, legacy pending and uncertain card-only cleanup, conflict/network recovery, no implicit delete or replay, simulated document visibility pause/immediate resume, live polling/failure recovery without manual controls, full-height independent lanes, scroll and draft preservation, no priority UI/body/order influence, text-only checklist editor preserves row flags/new false, interactive review checklist immediate persistence, stale/network/sync recovery, busy guard, detail-only execution/retry/recovery with busy, error and unavailable-model guards, passive reopen to todo, feedback-only restart and drag, legacy doing+finished support, title/Prompt-only UI and search, legacy description retained but hidden without fallback, chat-only approval/rework and safe drag focus, readonly detail/edit status, safe assistant Markdown and plain human text, equal empty/card row heights and inline geometry at 1200/820/760/360, compact default, keyboard/body toggle, explicit detail, retained expansion, wide read detail, real wait, chronological chat bubbles, genuine handoff, explicit rework/drag/focus, conflict and network uncertainty, cancel ack, global board, exact execution Prompt field, model and reasoning, explicit start click/drop/detail, retry/resume, review, scoped sessions, conflict and mobile. {len(writes)} writes, {len(executions)} simulated dispatches (no models).")
 
 
 if __name__=="__main__":

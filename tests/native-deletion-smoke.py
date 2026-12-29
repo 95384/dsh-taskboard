@@ -1,16 +1,15 @@
-"""Real pinned DSH 0.4.0-rc.1 + installed taskboard deletion acceptance.
+"""Real official DSH 0.4.0-rc.1 task-only deletion acceptance.
 
-    CHROMIUM_PATH=/path/to/chromium python tests/native-deletion-smoke.py /path/to/dsh-taskboard-1.0.17.tgz
+    CHROMIUM_PATH=/path/to/chromium python tests/native-deletion-smoke.py /path/to/dsh-taskboard-1.0.18.tgz
 
 No personal profile, external models, paid requests or remote browser traffic.
-Uses official owner RPC for independent session verification and synthetic old
-session/workspace fixtures. Actual card deletion always goes through the real
-native iframe except deliberate malformed/stale/duplicate/active API probes.
+Checks actual native iframe owner action and independent official Session RPCs.
 """
 import os
 import sys
 import json
 import socket
+import subprocess
 import tempfile
 import time
 import uuid
@@ -108,10 +107,23 @@ def create_owner_card(page,workspace,data):
       return {status:r.status,body:await r.json()};
     }''',{'w':workspace,'body':data})
 
-def request_delete(page,card,session=False,version=None,workspace=None,extra=None):
+def official_history(page,session):
+    return rpc(page,'session/events',{'address':{'kind':'session','sessionId':session},'maxMessages':100})['records']
+
+
+def session_snapshot(page,session):
+    rows=official_sessions(page);assert session in rows
+    return {'row':rows[session],'state':official_state(page,session),'history':official_history(page,session)}
+
+
+def request_delete(page,card,choice=None,version=None,workspace=None,extra=None):
     source=dict(card)
     if workspace is not None:source['workspaceId']=workspace
-    return native.api_write(page,source,'',{'version':card['version'] if version is None else version,'deleteSession':session,**(extra or {})},'DELETE')
+    body={'version':card['version'] if version is None else version}
+    if choice is not None:body['deleteSession']=choice
+    body.update(extra or {})
+    return native.api_write(page,source,'',body,'DELETE')
+
 
 def open_delete(board,title,editor=False):
     native.close_detail(board)
@@ -120,18 +132,15 @@ def open_delete(board,title,editor=False):
     else:
         native.detail(board,title);action=board.locator('#detail-delete')
     expect(action).to_be_visible();expect(action).to_be_enabled()
+    expect(action).to_have_text('删除任务')
     action.click();expect(board.locator('#confirm')).to_be_visible()
-    return board.locator('#confirm-delete-session')
+    assert not board.locator('#confirm-delete-session,#confirm-delete-option,#confirm-session-identity').count(), 'Removed session-deletion controls still exist'
+    expect(board.locator('#confirm-text')).to_contain_text('会话')
+    assert '勾选' not in board.locator('#confirm').inner_text()
 
-def delete_ui(board,page,card,delete_session=False,cancel=False,editor=False,expected=200):
-    checkbox=open_delete(board,card['title'],editor)
-    if card.get('sessionId'):
-        expect(checkbox).to_be_visible()
-        expect(checkbox).not_to_be_checked()
-        if delete_session:checkbox.check()
-    else:
-        expect(checkbox).not_to_be_visible()
-        assert not delete_session
+
+def delete_ui(board,page,card,cancel=False,editor=False,expected=200):
+    open_delete(board,card['title'],editor)
     matched=lambda request:request.method=='DELETE' and request.url.split('?')[0].endswith('/cards/'+card['id'])
     if cancel:
         seen=[]
@@ -139,29 +148,21 @@ def delete_ui(board,page,card,delete_session=False,cancel=False,editor=False,exp
             if matched(req):seen.append(req)
         page.on('request',observe)
         try:
-            board.locator('#confirm-no').click()
-            expect(board.locator('#confirm')).not_to_be_visible()
-            page.wait_for_timeout(220)
+            board.locator('#confirm-no').click();expect(board.locator('#confirm')).not_to_be_visible()
+            page.wait_for_timeout(150)
             assert not seen,'Canceling confirmation initiated a deletion request'
             assert record(page,card)==card
         finally:page.remove_listener('request',observe)
         if editor:
             board.locator('#cancel').click();expect(board.locator('#editor')).not_to_be_visible()
-        native.close_detail(board)
-        return
-    with page.expect_response(lambda r:matched(r.request),timeout=22000) as result:
+        native.close_detail(board);return
+    with page.expect_response(lambda r:matched(r.request)) as result:
         board.locator('#confirm-yes').click()
-    response=result.value
-    assert response.request.post_data_json=={'version':card['version'],'deleteSession':delete_session},response.request.post_data_json
-    payload=response.json()
-    if response.status!=expected:
-        print('Unexpected checked deletion status:',response.status,payload,'latest card:',record(page,card),flush=True)
-        if card.get('sessionId'):
-            print('Official list/state after result:',exists(page,card['sessionId']),rpc(page,'session/state',{'sessionId':card['sessionId']},require_ok=False),flush=True)
+    response=result.value;payload=response.json()
+    assert response.request.post_data_json=={'version':card['version']},response.request.post_data_json
     assert response.status==expected,payload
     if expected==200:
-        assert payload.get('deleted') is True or payload.get('ok') is True,payload
-        assert payload.get('sessionDeleted') is delete_session,payload
+        assert payload=={'deleted':True,'sessionDeleted':False},payload
         expect(native.task_card(board,card['title'])).to_have_count(0,timeout=20000)
         assert record(page,card) is None
         expect(board.locator('#detail')).not_to_be_visible()
@@ -169,11 +170,12 @@ def delete_ui(board,page,card,delete_session=False,cancel=False,editor=False,exp
     else:
         assert payload.get('error'),payload
         expect(native.task_card(board,card['title'])).to_be_visible()
-        wait_for(page,lambda:record(page,card),'failed deletion retains original card')
+        assert record(page,card) is not None
         if editor:
             board.locator('#cancel').click();expect(board.locator('#editor')).not_to_be_visible()
         native.close_detail(board)
     return payload
+
 
 def confirm_active_block(board,page,card):
     native.detail(board,card['title'])
@@ -181,12 +183,13 @@ def confirm_active_block(board,page,card):
     if button.is_visible():expect(button).to_be_disabled()
     native.close_detail(board)
     before=record(page,card)
-    for choice in [False,True]:
-        refused=request_delete(page,before,session=choice)
+    for choice in [None,False]:
+        refused=request_delete(page,before,choice)
         assert refused['status']==409,refused
         assert record(page,card)==before
-        assert exists(page,before['sessionId'])
-
+    refusal=request_delete(page,before,True)
+    assert refusal['status']==400,refusal
+    assert record(page,card)==before and exists(page,before['sessionId'])
 
 def open_board(browser,origin,login):
     ctx=util.context_for(browser,origin)
@@ -203,31 +206,27 @@ def open_board(browser,origin,login):
     return ctx,page,board
 
 
+
 def acceptance(browser,origin,login,base,log):
     ctx,page,board=open_board(browser,origin,login)
-    deleted=set();preserved=set();deleted_cards=set();cold_targets=[]
+    deleted_cards=set();preserved=set()
     try:
         workspace=native.state(page)['workspaces'][0]['id']
-        # Standalone task, detail Delete + Cancel, then confirm. No linked
-        # Session can be created/deleted by this branch.
         plain=native.create(board,page,unique('Standalone deletion fixture'),'fixture-success')
         before=official_sessions(page);calls=native.read_calls(log)
-        delete_ui(board,page,plain,cancel=True)
+        delete_ui(board,page,plain,cancel=True);delete_ui(board,page,plain)
+        deleted_cards.add(plain['id'])
         assert official_sessions(page)==before and native.read_calls(log)==calls
-        delete_ui(board,page,plain);deleted_cards.add(plain['id'])
-        assert official_sessions(page)==before and native.read_calls(log)==calls
-        print('PASS: actual detail Delete, cancel zero writes, standalone deletion has no checkbox/no session effect.',flush=True)
-        # An independently created ordinary DSH session with durable content.
-        keep_prompt=unique('Fixture success');keep=manual_session(page,workspace,keep_prompt,log=log)
+        print('PASS: actual detail Delete confirmation has no checkbox, Cancel zero writes, standalone task-only DELETE body exactly {version}.',flush=True)
+        keep=manual_session(page,workspace,unique('Fixture success'),log=log)
         kept=fixture_card(board,page,workspace,unique('Keep manual DSH session fixture'),keep)
-        calls=native.read_calls(log)
-        delete_ui(board,page,kept,delete_session=False,editor=True)
+        evidence=session_snapshot(page,keep);calls=native.read_calls(log)
+        assert evidence['state']['active'] and not evidence['state']['running'] and evidence['history']
+        delete_ui(board,page,kept,cancel=True,editor=True)
+        delete_ui(board,page,kept,editor=True)
         deleted_cards.add(kept['id']);preserved.add(keep)
-        assert exists(page,keep) and native.read_calls(log)==calls
-        print('PASS: editor Delete optional checkbox defaults unchecked; associated actual manual DSH session retained.',flush=True)
-        # Actual card-created active execution cannot be erased from the board
-        # before its known official result exists. After exact own cancel, the
-        # explicitly selected checkbox may remove its Session.
+        assert session_snapshot(page,keep)==evidence and native.read_calls(log)==calls
+        print('PASS: actual editor Delete removes linked card immediately while hot manual Session, exact independent official history/state, remain unchanged, no Host restart.',flush=True)
         pending=native.create(board,page,unique('Fixture waits'),'fixture-waiting')
         native.start(board,pending['title']);pending=native.await_card(page,pending['title'],'waiting')
         confirm_active_block(board,page,pending)
@@ -236,170 +235,139 @@ def acceptance(browser,origin,login,base,log):
         native.board_action(board,pending['title'],selector='.cancel-action')
         expect(board.locator('#confirm')).to_be_visible();board.locator('#confirm-yes').click()
         canceled=native.await_card(page,pending['title'],'canceled')
-        wait_for(page,lambda:not official_state(page,canceled['sessionId'])['running'],'canceled session idle')
-        calls=native.read_calls(log)
-        hot=delete_ui(board,page,canceled,delete_session=True,expected=409)
-        assert ('重新启动' in hot['error'] or '重启' in hot['error']) and '不要打开' in hot['error'],hot
-        assert record(page,canceled)==canceled and exists(page,canceled['sessionId'])
-        assert native.read_calls(log)==calls
-        cold_targets.append(canceled)
-        print('PASS: both API branches reject active task; after actual own cancellation the live DSH holder is safely refused with restart instructions, task/session remain unchanged.',flush=True)
-        # Actual successful task; retain an ordinary official fork which must
-        # not be included in official cascaded side/subagent deletion set.
+        wait_for(page,lambda:not official_state(page,canceled['sessionId'])['running'],'canceled official Session idle')
+        evidence=session_snapshot(page,canceled['sessionId']);calls=native.read_calls(log)
+        delete_ui(board,page,canceled)
+        deleted_cards.add(canceled['id']);preserved.add(canceled['sessionId'])
+        assert session_snapshot(page,canceled['sessionId'])==evidence and native.read_calls(log)==calls
+        print('PASS: active own task rejects default/legacy false, forged true=400; after actual native cancel task-only delete preserves original hot Session and canceled history.',flush=True)
         run=native.create(board,page,unique('Fixture success'),'fixture-success')
         native.start(board,run['title']);run=native.await_card(page,run['title'],'finished')
         run=native.assert_handoff(board,page,run,run['title'])
-        fork=rpc(page,'session/fork',{'sessionId':run['sessionId']})['sessionId']
-        wait_for(page,lambda:exists(page,fork),'ordinary official fork listed');preserved.add(fork)
-        calls=native.read_calls(log)
-        delete_ui(board,page,run,delete_session=True,cancel=True)
-        assert exists(page,run['sessionId']) and record(page,run)==run
-        # Both original and fork are genuine independently retained Sessions.
-        # RC1 cannot close an API-created live holder individually; only a full
-        # Host restart yields a cold, safely deletable original.
-        cold_targets.append(run)
-        assert exists(page,fork) and exists(page,keep) and native.read_calls(log)==calls
-        print('PASS: completed execution, checked confirmation cancel preserves all; ordinary fork exists independently for later cold deletion test.',flush=True)
-        # Shared manually created session: no checkbox selected can detach
-        # one card, but true must never remove the other card\'s conversation.
-        shared_prompt=unique('Fixture success');shared=manual_session(page,workspace,shared_prompt,log=log)
+        sid=run['sessionId'];evidence=session_snapshot(page,sid);calls=native.read_calls(log)
+        # Explicit old deletion intent MUST be refused, not downgraded.
+        rejected=request_delete(page,run,True);assert rejected['status']==400,rejected
+        assert record(page,run)==run and session_snapshot(page,sid)==evidence
+        delete_ui(board,page,run)
+        assert session_snapshot(page,sid)==evidence and native.read_calls(log)==calls
+        deleted_cards.add(run['id']);preserved.add(sid)
+        print('PASS: completed automatic task-linked live Session and all actual official messages preserved; legacy deleteSession:true=400, only explicit current task confirm succeeds.',flush=True)
+        shared=manual_session(page,workspace,unique('Fixture success'),log=log)
         a=fixture_card(board,page,workspace,unique('Shared fixture A'),shared)
         b=fixture_card(board,page,workspace,unique('Shared fixture B'),shared)
-        print('PASS: two tasks linked to the same genuine manual DSH conversation, ready for cold shared/exclusive checks.',flush=True)
-        # A non-task live conversation with a pending manual queue must not be
-        # canceled or have queued work discarded by a task deletion.
-        wait_prompt=unique('Fixture waits');manual=manual_session(page,workspace,wait_prompt,'fixture-waiting',log=log)
+        evidence=session_snapshot(page,shared);calls=native.read_calls(log)
+        delete_ui(board,page,a)
+        assert record(page,b)==b and session_snapshot(page,shared)==evidence
+        deleted_cards.add(a['id'])
+        # Backwards compatible false is intentionally safe. First update a
+        # real visible title, then probe old version and invalid target body.
+        older=b;changed=native.api_write(page,b,'',{'version':b['version'],'title':b['title']+' changed'},'PATCH')
+        assert changed['status']==200,changed;b=changed['body']
+        assert request_delete(page,older)['status']==409
+        assert request_delete(page,b,extra={'sessionId':keep})['status']==400
+        assert record(page,b)==b and session_snapshot(page,shared)==evidence
+        outcomes=page.evaluate('''async c=>await Promise.all([1,2].map(async()=>{
+          const r=await fetch('/studio-taskboard-api/cards/'+c.id+'?workspace='+encodeURIComponent(c.workspaceId),
+            {method:'DELETE',headers:{'Content-Type':'application/json','X-Board-Request':'local'},body:JSON.stringify({version:c.version,deleteSession:false})});
+          return {status:r.status,body:await r.json()};
+        }))''',b)
+        assert sorted(x['status'] for x in outcomes) in ([200,404],[200,409]),outcomes
+        assert [x['body'] for x in outcomes if x['status']==200]==[{'deleted':True,'sessionDeleted':False}],outcomes
+        assert record(page,b) is None and session_snapshot(page,shared)==evidence and native.read_calls(log)==calls
+        deleted_cards.add(b['id']);preserved.add(shared)
+        print('PASS: shared linked Session never affected by either card deletion; real version conflict + forged target rejected, concurrent legacy false at most one success.',flush=True)
+        # Card-only action must never stop unrelated manual work or toss its
+        # Inbox, even while the manually linked Session is waiting for input.
+        manual=manual_session(page,workspace,unique('Fixture waits'),'fixture-waiting',log=log)
         queue_card=fixture_card(board,page,workspace,unique('External manual running and queued work'),manual)
-        queue_prompt=unique('Fixture success');queued_id=send_prompt(page,manual,queue_prompt)
+        queued_id=send_prompt(page,manual,unique('Fixture success'))
         queue=wait_for(page,lambda:next((i for i in (official_state(page,manual)['queue'] or []) if i.get('rpcId')==queued_id),None),'official manual queued item')
-        calls=native.read_calls(log)
-        delete_ui(board,page,queue_card,delete_session=True,expected=409)
-        after=official_state(page,manual)
-        assert after['running'] and any(i['id']==queue['id'] for i in after['queue']),after
-        assert record(page,queue_card)==queue_card and native.read_calls(log)==calls
-        # Native official stop keeps Inbox. If this release leaves a paused
-        # queue, prove the independent cold/idle queue guard after stopping.
+        evidence=session_snapshot(page,manual);calls=native.read_calls(log)
+        delete_ui(board,page,queue_card)
+        assert session_snapshot(page,manual)==evidence and native.read_calls(log)==calls
+        deleted_cards.add(queue_card['id']);preserved.add(manual)
+        # Only the synthetic test owner now separately cancels and removes
+        # its exact native pending message, never through task deletion.
         rpc(page,'session/cancel',{'sessionId':manual})
         idle=wait_for(page,lambda:(lambda s:s if not s['running'] else None)(official_state(page,manual)),'manual turn stopped')
-        queued=[i for i in idle['queue'] or [] if i['id']==queue['id']]
-        assert queued,'Official manual cancel unexpectedly consumed the queued work'
-        refused=request_delete(page,queue_card,True)
-        assert refused['status']==409,refused
-        assert any(i['id']==queue['id'] for i in official_state(page,manual)['queue'])
+        assert any(i['id']==queue['id'] for i in idle['queue'])
         rpc(page,'session/updateQueue',{'sessionId':manual,'itemId':queue['id'],'action':{'kind':'remove'}})
-        wait_for(page,lambda:not (official_state(page,manual)['queue'] or []),'explicit native owner queue removal')
+        wait_for(page,lambda:not (official_state(page,manual)['queue'] or []),'explicit native queue removal')
         assert native.read_calls(log)==calls
-        # Once manual work is stopped and queue cleared, a cold restart is
-        # still necessary for an API-created live Session in pinned RC1.
-        cold_targets.append(queue_card)
-        print('PASS: checked deletion refuses independent manual running/queued work including idle queue, preserves exact native queue until owner removes it; no extra prompt.',flush=True)
-        # A second official Workspace and Session cannot be targeted through a
-        # first-workspace card or wrong workspace URL. Preserve them at restart.
+        print('PASS: card-only deletion leaves actual unrelated manual waiting turn, queued request, history and Session unchanged; no cancel/queue modification by board.',flush=True)
         other_dir=base/'other-project';other_dir.mkdir()
         other=rpc(page,'workspace/create',{'path':str(other_dir)})['workspace']['workspaceId']
         assert other!=workspace
         other_session=manual_session(page,other,unique('Fixture success'),log=log)
         other_card=fixture_card(board,page,other,unique('Other project unaffected fixture'),other_session)
-        keep_card=fixture_card(board,page,workspace,unique('Retained task fixture'),keep)
-        wrong=request_delete(page,keep_card,True,workspace=other)
+        keep_card=fixture_card(board,page,workspace,unique('Retained unsettled execution fixture'),keep)
+        wrong=request_delete(page,keep_card,workspace=other)
         assert wrong['status'] in (400,404,409),wrong
         invalid=create_owner_card(page,workspace,{'title':'Foreign session binding rejected','sessionId':other_session})
         assert invalid['status'] in (400,409),invalid
         assert record(page,other_card)==other_card and record(page,keep_card)==keep_card
         preserved.add(other_session)
-        assert len([c for c in native.read_calls(log) if c['purpose'] is None])==6,'Deletion unexpectedly dispatched/duplicated an actual local model request'
-        assert not (set(official_sessions(page)) & deleted)
+        assert len([c for c in native.read_calls(log) if c['purpose'] is None])==6
         assert preserved.issubset(set(official_sessions(page)))
-        print('PASS: authoritative project and identity boundary rejects cross-workspace targeting; other task/session preserved.',flush=True)
-        return {'deletedSessions':deleted,'preservedSessions':preserved,'deletedCards':deleted_cards,
-            'retained':{c['id']:c for c in native.state(page)['cards']},'calls':native.read_calls(log),
-            'coldTargets':cold_targets,'sharedA':a,'sharedB':b,'keep':keep}
+        print('PASS: cross-workspace target mismatch refused, unrelated other project card/session retained. Exactly six synthetic requests, none from deletion.',flush=True)
+        return {'deletedCards':deleted_cards,'preservedSessions':preserved,'histories':{s:official_history(page,s) for s in preserved},
+            'retained':{c['id']:c for c in native.state(page)['cards']},'calls':native.read_calls(log),'unresolved':keep_card}
     finally:ctx.close()
 
 
-def cold_deletion(browser,origin,login,observed,log):
+def seed_unresolved(profile,card,env,cwd):
+    # Actual installed store in stopped disposable profile. Simulate an
+    # interrupted preparation, not an official prompt or consumed model turn.
+    entry=profile/'node_modules/dsh-taskboard/store.mjs';db=profile/'taskboard-studio-data'
+    code="""import {pathToFileURL} from 'node:url';
+const [entry,db,w,id,v]=process.argv.slice(1);const {BoardStore}=await import(pathToFileURL(entry).href);const s=new BoardStore(db);
+try{const c=s.beginExecution(w,id,{version:Number(v)});const r=s.setExecutionPhase(w,id,c.execution.id,'uncertain','Synthetic interrupted preparation; no official input appended.');console.log(JSON.stringify(r));}finally{s.close();}"""
+    proc=subprocess.run(['node','--no-warnings','--input-type=module','-e',code,str(entry),str(db),card['workspaceId'],card['id'],str(card['version'])],cwd=cwd,env=env,capture_output=True,text=True,timeout=25)
+    assert proc.returncode==0,proc.stderr
+    return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+def restart_acceptance(browser,origin,login,observed,seed,log):
     ctx,page,board=open_board(browser,origin,login)
-    deleted=observed['deletedSessions'];deleted_cards=observed['deletedCards'];preserved=observed['preservedSessions']
-    keep=observed['keep'];a=observed['sharedA'];b=observed['sharedB'];shared=a['sessionId']
     try:
-        assert {c['id']:c for c in native.state(page)['cards']}==observed['retained']
-        for card in observed['coldTargets']+[a,b]:
-            # Passive official state proves we are no longer holding an Agent,
-            # rather than bypassing the RC1 ownership lock. Never open any
-            # target Session in between shutdown and checked deletion.
-            assert not official_state(page,card['sessionId'])['active'],card['title']
-            assert record(page,card)==card
-        calls=native.read_calls(log);assert calls==observed['calls']
-        print('PASS: full actual Host stop/restart leaves target Sessions cold, same task versions, no resumed models.',flush=True)
-        for card in observed['coldTargets']:
-            delete_ui(board,page,card,delete_session=True)
-            absent(page,card['sessionId']);deleted.add(card['sessionId']);deleted_cards.add(card['id'])
-            assert preserved.issubset(set(official_sessions(page))) and native.read_calls(log)==calls
-        print('PASS: after restart confirmed checked deletion removes cold canceled/completed task sessions and cold existing manual session; ordinary fork and other Sessions remain.',flush=True)
-        calls=native.read_calls(log)
-        delete_ui(board,page,a,delete_session=True,expected=409)
-        assert record(page,a)==a and record(page,b)==b and exists(page,shared)
-        delete_ui(board,page,a,delete_session=False)
-        assert record(page,b)==b and exists(page,shared)
-        deleted_cards.add(a['id'])
-        # Stale and forged deletion requests must not remove a card/call the
-        # official registry. Mutate its title for a real stale owner version.
-        older=b;new_title=b['title']+' changed'
-        changed=native.api_write(page,b,'',{'version':b['version'],'title':new_title},'PATCH')
-        assert changed['status']==200,changed
-        b=changed['body'];assert b['version']>older['version']
-        stale=request_delete(page,older,True)
-        assert stale['status']==409,stale
-        forged=request_delete(page,b,True,extra={'sessionId':keep})
-        assert forged['status'] in (400,409),forged
-        assert record(page,b)==b and exists(page,shared) and exists(page,keep)
-        # Two concurrent authentic requests for the same exact card version.
-        outcomes=page.evaluate('''async c=>await Promise.all([1,2].map(async()=>{
-          const r=await fetch('/studio-taskboard-api/cards/'+c.id+'?workspace='+encodeURIComponent(c.workspaceId),
-            {method:'DELETE',headers:{'Content-Type':'application/json','X-Board-Request':'local'},body:JSON.stringify({version:c.version,deleteSession:true})});
-          return {status:r.status,body:await r.json()};
-        }))''',b)
-        assert sorted(x['status'] for x in outcomes) in ([200,404],[200,409]),outcomes
-        assert [x['body'].get('sessionDeleted') for x in outcomes if x['status']==200]==[True],outcomes
-        absent(page,shared);deleted.add(shared);deleted_cards.add(b['id'])
-        assert exists(page,keep) and record(page,b) is None and native.read_calls(log)==calls
-        print('PASS: shared checked 409 protects both cards/session; unchecked detaches only one. Checked exclusive manual Session deleted once under concurrent duplicate, stale/forged requests refused.',flush=True)
-        assert native.read_calls(log)==observed['calls']
-        observed['retained']={c['id']:c for c in native.state(page)['cards']}
-        return observed
+        assert observed['preservedSessions'].issubset(set(official_sessions(page)))
+        for sid,history in observed['histories'].items():
+            assert official_history(page,sid)==history,'Previously linked Session history changed after task-only deletion/restart'
+        current={c['id']:c for c in native.state(page)['cards']}
+        assert set(current)==set(observed['retained']) and not (set(current)&observed['deletedCards'])
+        for cid,c in observed['retained'].items():
+            if cid!=seed['id']:assert current[cid]==c
+        uncertain=current[seed['id']]
+        assert uncertain['execution']==seed['execution'] and uncertain['version']==seed['version'] and uncertain['execution']['phase']=='uncertain'
+        assert not uncertain['execution'].get('submittedAt')
+        confirm_active_block(board,page,uncertain)
+        assert record(page,uncertain)==uncertain and exists(page,uncertain['sessionId'])
+        page.wait_for_timeout(800)
+        assert native.read_calls(log)==observed['calls'],'Host restart/deletion dispatched new model request'
+        print('PASS: real full Host restart retains every intended Session with identical official history, no deleted task resurrection, unresolved attempt protected and not dispatched.',flush=True)
     finally:ctx.close()
 
 
 def run(tgz):
     cli=util.executable();assert cli[0]=='node'
     node_modules=Path(cli[-1]).resolve().parents[3]
-    llm=node_modules/'@deepseek-ai'/'dsh-llm'/'lib'/'index.js';assert llm.is_file()
-    with tempfile.TemporaryDirectory(prefix='dsh-native-delete-') as tmp:
-        base=Path(tmp);ws=base/'workspace';ws.mkdir();env=util.isolated_env(base)
-        log=base/'local-model-calls.jsonl'
+    llm=node_modules/'@deepseek-ai/dsh-llm/lib/index.js';assert llm.is_file()
+    with tempfile.TemporaryDirectory(prefix='dsh-task-only-delete-') as tmp:
+        base=Path(tmp);ws=base/'workspace';ws.mkdir();env=util.isolated_env(base);log=base/'local-model-calls.jsonl'
         env.update({'STUDIO_TEST_CALL_LOG':str(log),'STUDIO_TEST_LLM_MODULE':str(llm)})
         patch=base/'test-only.patch.yml'
         patch.write_text('- id: llm-pi-ai\n  disabled: true\n- id: llm-deepseek\n  disabled: true\n- id: llm-deepseek-account\n  disabled: true\n- id: session-title-llm\n  disabled: true\n- id: agent-default-model\n  config:\n    provider: studio-local-fixture\n    model: fixture-success\n    reasoningEffort: fixture-quick\n- insert:\n    - id: test-local-mock-provider\n      name: '+json.dumps(str(native.fixture))+'\n')
         util.cli_cmd(cli,ws,env,'--profile',util.PROFILE,'--from-default-profile','web','--help')
         util.cli_cmd(cli,ws,env,'plugin','--profile',util.PROFILE,'add',str(tgz))
+        profile=base/'dsh/profiles'/util.PROFILE
         with socket.socket() as sock:sock.bind((util.LOOP,0));port=sock.getsockname()[1]
         origin=f'http://{util.LOOP}:{port}'
         with sync_playwright() as pw:
             browser=pw.chromium.launch(executable_path=os.getenv('CHROMIUM_PATH') or None,args=['--no-proxy-server','--disable-background-networking'])
             try:
                 with native.boot(cli,ws,env,base,port,patch) as login:observed=acceptance(browser,origin,login,base,log)
-                with native.boot(cli,ws,env,base,port,patch) as login:observed=cold_deletion(browser,origin,login,observed,log)
-                with native.boot(cli,ws,env,base,port,patch) as login:
-                    ctx,page,board=open_board(browser,origin,login)
-                    try:
-                        for sid in observed['deletedSessions']:absent(page,sid)
-                        assert observed['preservedSessions'].issubset(set(official_sessions(page)))
-                        assert {c['id']:c for c in native.state(page)['cards']}==observed['retained']
-                        assert not ({c['id'] for c in native.state(page)['cards']}&observed['deletedCards'])
-                        page.wait_for_timeout(1000)
-                        assert native.read_calls(log)==observed['calls'],'Restart caused another model request'
-                    finally:ctx.close()
-                print('PASS: real official Host restart retains only intended cards/Sessions, deleted session history cannot be opened, no residual/recreated board rows or duplicate model calls.',flush=True)
+                seed=seed_unresolved(profile,observed['unresolved'],env,ws)
+                with native.boot(cli,ws,env,base,port,patch) as login:restart_acceptance(browser,origin,login,observed,seed,log)
             finally:browser.close()
 
 if __name__=='__main__':

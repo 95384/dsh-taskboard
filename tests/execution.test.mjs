@@ -330,125 +330,46 @@ test('accepted old request can reconcile exact original UUID without another pro
  assert.deepEqual(calls[1].content,[{type:'text',text:'Current\n\nPure Prompt'}]);
 });
 
-function deletionFixture(t){
-  const dir=mkdtempSync(join(tmpdir(),'board-deletion-'));
-  const store=new BoardStore(dir),sessions=new Map(),agents=new Map(),stored=new Map(),calls=[];
-  const workspaces=new Map([['w',[]],['other',[]]]);
-  let activity=[],deleteMode='success',readFault=false,release;
-  const workspace=id=>({id,get sessionIds(){return workspaces.get(id).map(x=>x.id);},getSessionHeaders:()=>workspaces.get(id)});
-  const forget=id=>{
-    stored.delete(id);sessions.delete(id);agents.delete(id);
-    for(const h of workspaces.values()){const i=h.findIndex(x=>x.id===id);if(i>=0)h.splice(i,1);}
-  };
-  const make=(id,w='w',events=[],extra={},live=false)=>{
-    const header={id,createdAt:123,...extra};
-    workspaces.get(w).push(header);stored.set(id,{header,events});
-    if(live){sessions.set(id,{header,snapshotEvents:()=>events});agents.set(id,{status:'idle',inbox:{nextTurn:[],nextStep:[]}});}
-    return header;
-  };
-  const ctx={
-    sessions:{get:id=>sessions.get(id),list:()=>[...sessions.values()]},agents,
-    sessionPersistence:{async list(){if(readFault)throw Error('unavailable');return [...stored.values()];},
-      async stat(id){if(readFault)throw Error('unavailable');return stored.get(id);},capabilities:()=>({delete:true})},
-    sessionQuery:{async readSession(id){return {events:stored.get(id).events};}},
-    waterfall:async()=>activity,
-    workspaceRegistry:{
-      list:()=>[...workspaces.keys()].map(workspace),get:id=>workspaces.has(id)?workspace(id):undefined,
-      archivedSessionIds:[],pinnedSessionIds:[],
-      async deleteSession(id){
-        calls.push(id);
-        if(deleteMode==='hold')await new Promise(resolve=>{release=resolve;});
-        if(deleteMode==='failure')throw Error('official failed');
-        forget(id);
-        if(deleteMode==='lost')throw Error('official response lost');
-        if(deleteMode==='wrong')return [id,'unexpected'];
-        return [id];
-      },
-    },
-  };
-  const engine=new BoardExecution(ctx,store);
-  t.after(()=>{engine.close();store.close();rmSync(dir,{recursive:true,force:true});});
-  const card=(id,w='w')=>store.create(w,{title:'Delete fixture',...(id?{sessionId:id}:{})});
-  const get=c=>store.list('w').find(x=>x.id===c.id);
-  return {store,engine,ctx,make,forget,card,get,calls,stored,sessions,agents,workspaces,
-    setActivity:x=>{activity=x;},setDelete:x=>{deleteMode=x;},setReadFault:x=>{readFault=x;},
-    release:()=>release()};
-}
-test('optional task deletion: default/unchecked never calls native, shared retains session, selected deletes exactly linked chat',async t=>{
-  const f=deletionFixture(t),{store,engine,calls,make,card,stored}=f;
-  make('same');make('unrelated','other');
-  let a=card('same'),b=card('same');
-  await assert.rejects(engine.deleteTask('w',a.id,{version:a.version,deleteSession:true}),{status:409,message:/其他任务/});
-  assert.equal(calls.length,0);
-  assert.deepEqual(await engine.deleteTask('w',a.id,{version:a.version}),{deleted:true,sessionDeleted:false});
-  assert.ok(stored.has('same'));assert.equal(store.list('w').length,1);
-  assert.deepEqual(await engine.deleteTask('w',b.id,{version:b.version,deleteSession:true}),{deleted:true,sessionDeleted:true});
-  assert.deepEqual(calls,['same']);assert.equal(stored.has('same'),false);assert.ok(stored.has('unrelated'));
-  const standalone=card(null);
-  assert.deepEqual(await engine.deleteTask('w',standalone.id,{version:1,deleteSession:true}),{deleted:true,sessionDeleted:false});
-  assert.deepEqual(calls,['same']);assert.equal(store.list('w').length,0);
+test('v1.0.18 explicit task deletion never touches any native DSH service; old true refuses',async t=>{
+ const dir=mkdtempSync(join(tmpdir(),'board-task-only-delete-')),store=new BoardStore(dir);
+ // Any attempt to read or invoke a native provider, session controller,
+ // persistence service, archive or deletion API is itself a test failure.
+ const prohibited=new Proxy({}, {get(_target,key){throw Error('Task-only delete touched DSH: '+String(key));}});
+ const engine=new BoardExecution(prohibited,store);
+ t.after(()=>{engine.close();store.close();rmSync(dir,{recursive:true,force:true});});
+ const a=store.create('w',{title:'One',sessionId:'same'}),b=store.create('w',{title:'Two',sessionId:'same'}),
+  other=store.create('other',{title:'Other',sessionId:'other'}),plain=store.create('w',{title:'Standalone'});
+ const before=store.listAll();
+ for(const body of [{version:1,deleteSession:true},{version:1,deleteSession:'true'},
+  {version:1,sessionId:'same'},{version:0}]){
+   await assert.rejects(engine.deleteTask('w',a.id,body),{status:400});
+   assert.deepEqual(store.listAll(),before);
+ }
+ await assert.rejects(engine.deleteTask('w',a.id,{version:2}),{status:409});
+ await assert.rejects(engine.deleteTask('other',a.id,{version:1}),{status:404});
+ assert.deepEqual(await engine.deleteTask('w',a.id,{version:1}),{deleted:true,sessionDeleted:false});
+ assert.deepEqual(await engine.deleteTask('w',plain.id,{version:1,deleteSession:false}),{deleted:true,sessionDeleted:false});
+ assert.deepEqual(store.listAll().map(c=>[c.id,c.sessionId]),[[other.id,'other'],[b.id,'same']]);
+ await assert.rejects(engine.deleteTask('w',a.id,{version:1}),{status:404});
+ assert.deepEqual(await engine.deleteTask('w',b.id,{version:1}),{deleted:true,sessionDeleted:false});
 });
-test('deletion preflight refuses wrong account, native descendants, running/queued/cold/unresolved work and storage fault',async t=>{
-  const f=deletionFixture(t),{engine,store,make,card,calls,get,agents}=f;
-  make('cross','other');make('parent');make('child','w',[],{origin:'side',parentSession:'parent'});
-  make('running','w',[],{},true);agents.get('running').status='running';
-  make('queued','w',[],{},true);agents.get('queued').inbox.nextTurn.push(msg('own'));
-  make('cold-queued','w',[log('q')[0]]);make('cold-running','w',[ev('turn/start',{turn:7})]);
-  make('unknown');make('active');
-  const locked=store.beginExecution('w',card('active').id,{version:1});
-  for(const sid of ['cross','parent','running','queued','cold-queued','cold-running']){
-    const a=card(sid);await assert.rejects(engine.deleteTask('w',a.id,{version:a.version,deleteSession:true}),{status:409});assert.equal(get(a).version,a.version);
-  }
-  for(const deleteSession of [true,false])await assert.rejects(engine.deleteTask('w',locked.id,{version:locked.version,deleteSession}),{status:409});
-  const unknown=card('unknown');f.setActivity([{kind:'schedule'}]);
-  await assert.rejects(engine.deleteTask('w',unknown.id,{version:1,deleteSession:true}),{status:409});
-  f.setActivity([]);f.setReadFault(true);
-  await assert.rejects(engine.deleteTask('w',unknown.id,{version:1,deleteSession:true}),{status:409});
-  assert.equal(calls.length,0);assert.equal(get(unknown).version,1);
-});
-test('native deletion failure/response loss keeps reservation and prevents new binding; explicit retry verifies absence',async t=>{
-  const f=deletionFixture(t),{engine,store,card,make,get,calls}=f;
-  make('fail');let a=card('fail');
-  f.setDelete('failure');
-  await assert.rejects(engine.deleteTask('w',a.id,{version:1,deleteSession:true}),{status:409});
-  let saved=get(a);assert.equal(saved.deletion.phase,'uncertain');assert.ok(f.stored.has('fail'));assert.deepEqual(calls,['fail']);
-  assert.throws(()=>store.create('other',{title:'Steal',sessionId:'fail'}),{status:409});
-  await assert.rejects(engine.deleteTask('w',a.id,{version:saved.version,deleteSession:false}),{status:409});
-  await assert.rejects(engine.start('w',a.id,{version:saved.version}),{status:409});
-  f.setDelete('lost');
-  await assert.rejects(engine.deleteTask('w',a.id,{version:saved.version,deleteSession:true}),{status:409});
-  saved=get(a);assert.equal(saved.deletion.phase,'uncertain');assert.equal(f.stored.has('fail'),false);
-  assert.deepEqual(calls,['fail','fail']);
-  assert.deepEqual(await engine.deleteTask('w',a.id,{version:saved.version,deleteSession:true}),{deleted:true,sessionDeleted:true});
-  assert.deepEqual(calls,['fail','fail']);assert.equal(get(a),undefined);
-  assert.throws(()=>store.create('other',{title:'Stale',sessionId:'fail'}),{status:409});
-});
-test('deletion identity, duplicate click, task version and cross-request binding guarded during official call',async t=>{
- const f=deletionFixture(t),{engine,store,card,make,get,calls}=f;
- make('held');const a=card('held');
- await assert.rejects(engine.deleteTask('w',a.id,{version:2,deleteSession:true}),{status:409});
- await assert.rejects(engine.deleteTask('w',a.id,{version:1,deleteSession:'true'}),{status:400});
- f.setDelete('hold');const p=engine.deleteTask('w',a.id,{version:1,deleteSession:true});
- while(!calls.length)await new Promise(r=>setTimeout(r,0));
- const pending=get(a);assert.equal(pending.deletion.phase,'pending');
- await assert.rejects(engine.deleteTask('w',a.id,{version:pending.version,deleteSession:true}),{status:409});
- assert.throws(()=>store.create('w',{title:'Cross',sessionId:'held'}),{status:409});
- f.release();assert.equal((await p).sessionDeleted,true);
- assert.deepEqual(calls,['held']);
- make('identity');const another=card('identity');f.setDelete('failure');
- await assert.rejects(engine.deleteTask('w',another.id,{version:1,deleteSession:true}),{status:409});
- f.forget('identity');make('identity','w',[],{createdAt:124});let still=get(another);
- await assert.rejects(engine.deleteTask('w',another.id,{version:still.version,deleteSession:true}),{status:409,message:/身份/});
- assert.equal(f.stored.get('identity').header.createdAt,124);
- assert.deepEqual(calls,['held','identity']);
-});
-test('live idle ordinary RC1 session is not forcibly disposed; cold retry or unchecked delete remains explicit',async t=>{
- const f=deletionFixture(t),{engine,make,card,get,calls,sessions,agents}=f;
- make('warm','w',log('finished'),{},true);const a=card('warm');
- await assert.rejects(engine.deleteTask('w',a.id,{version:1,deleteSession:true}),{status:409,message:/完全退出并重新启动 DSH/});
- assert.equal(get(a).version,1);assert.equal(get(a).deletion??null,null);assert.equal(calls.length,0);
- // Simulate the owning host exiting, not a plugin disposal of another owner’s handle.
- sessions.delete('warm');agents.delete('warm');
- assert.deepEqual(await engine.deleteTask('w',a.id,{version:1,deleteSession:true}),{deleted:true,sessionDeleted:true});
- assert.deepEqual(calls,['warm']);
+test('task-only deletion refuses in-flight host operation, unresolved/manual doing and active task attempts',async t=>{
+ const dir=mkdtempSync(join(tmpdir(),'board-task-only-guard-')),store=new BoardStore(dir);
+ const engine=new BoardExecution(new Proxy({}, {get(){throw Error('Unexpected DSH call');}}),store);
+ t.after(()=>{engine.close();store.close();rmSync(dir,{recursive:true,force:true});});
+ let a=store.create('w',{title:'Active',sessionId:'same'});
+ a=store.beginExecution('w',a.id,{version:1});
+ let b=store.create('w',{title:'Manual doing'});
+ b=store.update('w',b.id,{version:1,status:'doing'});
+ const before=store.listAll();
+ for(const c of [a,b])await assert.rejects(engine.deleteTask('w',c.id,{version:c.version}),{status:409});
+ assert.deepEqual(store.listAll(),before);
+ let c=store.create('w',{title:'Owner deletion while start entering'});
+ const key=engine.key('w',c.id);engine.running.set(key,true);
+ await assert.rejects(engine.deleteTask('w',c.id,{version:1}),{status:409});
+ assert.equal(store.list('w')[0].id,c.id);
+ engine.running.delete(key);
+ const results=await Promise.allSettled([engine.deleteTask('w',c.id,{version:1}),engine.deleteTask('w',c.id,{version:1})]);
+ assert.equal(results.filter(x=>x.status==='fulfilled').length,1);
+ assert.equal(results.find(x=>x.status==='rejected').reason.status,404);
 });
