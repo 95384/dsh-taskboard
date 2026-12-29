@@ -30,7 +30,6 @@ const stages = {
   review: {label:'待验收', next:'done', action:'人工验收', accepts:['doing','done'], empty:'暂无待验收任务'},
   done:   {label:'已完成', next:'todo', action:'重新打开', accepts:['todo'], empty:'暂无已完成任务'}
 };
-const priorities = {high:'高优先级', normal:'普通', low:'低优先级'};
 const insideHarness = window.parent !== window;
 let data = {cards:[],sessions:[],workspaces:[]};
 let loading = true, loaded = false, changing = false, current = null, initial = '', conflict = false;
@@ -254,12 +253,11 @@ function renderCard(c) {
   a.dataset.workspace = c.workspaceId;
   a.dataset.unavailable = String(!editable(c));
   a.draggable = editable(c) && allowedTargets(c).length > 0;
-  const meta = node('div','card-meta'), pill = node('span','pill',priorities[c.priority] || '普通');
-  pill.dataset.priority = c.priority;
+  const meta = node('div','card-meta');
   const date = node('time','',stateDate(c.updatedAt));
   if (c.updatedAt) date.dateTime = c.updatedAt;
   date.title = '更新于 ' + stateDate(c.updatedAt,true);
-  meta.append(pill,date);
+  meta.append(date);
   const key=cardKey(c), body=node('div','card-body');
   body.id='card-body-'+encodeURIComponent(key);
   const title = btn('','card-title',e => {
@@ -364,10 +362,9 @@ function render() {
   }
   const focused=document.activeElement?.closest('.card-title');
   const focusCard=focused?.closest('.card')?.dataset;
-  const term = el('search').value.trim().toLowerCase(), priority = el('priority-filter').value;
-  const filtered = !!(term || priority);
-  const visible = data.cards.filter(c => (!priority || c.priority === priority) &&
-    (!term || (c.title + '\n' + (c.executionPrompt || '')).toLowerCase().includes(term)));
+  const term = el('search').value.trim().toLowerCase();
+  const filtered = !!term;
+  const visible = data.cards.filter(c => !term || (c.title + '\n' + (c.executionPrompt || '')).toLowerCase().includes(term));
   el('project-count').textContent = loaded ? '全部项目 · ' + data.workspaces.length + ' 个可用' : '全部项目';
   el('reset').hidden = !filtered;
   const lanes = Object.entries(stages).map(([id,stage]) => {
@@ -405,28 +402,29 @@ function render() {
   if(focusCard&&!el('detail').open&&!el('editor').open&&!el('confirm').open)titleFocus(focusCard.id,focusCard.workspace);
 }
 function updateChecks() {
-  const rows = [...el('checklist').children];
-  el('check-empty').hidden = rows.length > 0;
-  el('check-count').textContent = rows.length ? rows.filter(r => r.querySelector('input').checked).length + '/' + rows.length : '';
-  el('add-check').disabled = blockedFields(current) || rows.length >= 100;
+  const rows=[...el('checklist').children];
+  el('check-empty').hidden=rows.length>0;
+  el('check-count').textContent=rows.length+' 项';
+  el('add-check').disabled=blockedFields(current)||rows.length>=100;
 }
-function addCheck(text = '', done = false, focus = false) {
-  const row = node('div','check-row'), cb = node('input'), input = node('input');
-  cb.type = 'checkbox'; cb.checked = done; cb.setAttribute('aria-label','已核对检查项');
-  cb.addEventListener('change',updateChecks);
-  input.type = 'text'; input.value = text; input.required = true; input.maxLength = 300;
-  input.placeholder = '填写检查项'; input.setAttribute('aria-label','检查项内容');
-  const remove = btn('','icon-btn',() => { row.remove(); updateChecks(); el('add-check').focus(); },'close');
+function addCheck(text='',done=false,focus=false) {
+  const row=node('div','check-row'), input=node('input');
+  // A text row keeps its own persisted completion flag. Removing or editing a
+  // neighboring row cannot transfer that flag; newly created rows start false.
+  row.dataset.done=String(done===true);
+  input.type='text';input.value=text;input.required=true;input.maxLength=300;
+  input.placeholder='填写检查项';input.setAttribute('aria-label','检查项内容');
+  const remove=btn('','icon-btn',()=>{row.remove();updateChecks();el('add-check').focus();},'close');
   remove.setAttribute('aria-label','移除检查项');
-  cb.disabled = input.disabled = remove.disabled = blockedFields(current);
-  row.append(cb,input,remove); el('checklist').append(row); updateChecks();
-  if (focus) input.focus();
+  input.disabled=remove.disabled=blockedFields(current);
+  row.append(input,remove);el('checklist').append(row);updateChecks();
+  if(focus)input.focus();
 }
 function fields() {
   return {
-    title:el('title').value.trim(), executionPrompt:el('execution-prompt').value, priority:el('priority').value,
+    title:el('title').value.trim(), executionPrompt:el('execution-prompt').value,
     sessionId:el('session').value || null, modelSelection:selectedModel(),
-    checklist:[...el('checklist').children].map(r => ({text:r.querySelector('[type=text]').value.trim(),done:r.querySelector('[type=checkbox]').checked}))
+    checklist:[...el('checklist').children].map(r => ({text:r.querySelector('[type=text]').value.trim(),done:r.dataset.done==='true'}))
   };
 }
 function draft() { return JSON.stringify({workspaceId:editorWorkspace(), ...fields()}); }
@@ -457,10 +455,9 @@ function openEditor(c) {
   el('editor-heading').textContent = c ? '任务详情' : '新建任务';
   el('title').value = c?.title || '';
   el('execution-prompt').value = c?.executionPrompt || '';
-  el('priority').value = c?.priority || 'normal'; el('status').value = c?.status || 'todo'; el('status').disabled = true;
+  el('status').value = c?.status || 'todo'; el('status').disabled = true;
   for (const opt of el('status').options) opt.disabled = opt.value !== el('status').value;
   for (const id of ['title','execution-prompt']) el(id).disabled = blockedFields(c);
-  el('priority').disabled = done || unavailable;
   renderModels(c?.modelSelection || null); renderSessions(c?.sessionId);
   el('checklist').replaceChildren(); (c?.checklist || []).forEach(item => addCheck(item.text,item.done)); updateChecks();
   const history = (c?.history || []).slice().reverse();
@@ -663,7 +660,7 @@ function renderDetail() {
   detailSignature=signature;
   el('detail-title').textContent=c.title;
   const statusBadge=node('span','pill detail-status',stages[c.status]?.label||'状态待确认');
-  const badges=[statusBadge,node('span','pill',priorities[c.priority]||'普通')];
+  const badges=[statusBadge];
   if (phase&&phaseLabels[phase]) {
     const executionBadge=node('span','execution-badge detail-phase',phaseLabel(c,phase));
     executionBadge.dataset.phase=phase;
@@ -888,8 +885,8 @@ el('feedback-form').addEventListener('submit',async e=>{
   changing=false;controlState();
 });
 el('new').addEventListener('click',() => openEditor(null));
-el('search').addEventListener('input',render); el('priority-filter').addEventListener('change',render);
-el('reset').addEventListener('click',() => { el('search').value = ''; el('priority-filter').value = ''; render(); el('search').focus(); });
+el('search').addEventListener('input',render);
+el('reset').addEventListener('click',() => { el('search').value = ''; render(); el('search').focus(); });
 el('refresh').addEventListener('click',refresh);
 el('workspace').addEventListener('change',() => {
   if (!current) {

@@ -31,7 +31,6 @@
     </header>
     <section aria-label="筛选任务" class="filters">
       <label class="search"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><span class="sr-only">搜索任务</span><input id="search" type="search" placeholder="搜索标题或执行 Prompt…" autocomplete="off"></label>
-      <label class="filter-label"><span class="sr-only">筛选优先级</span><select id="priority-filter"><option value="">全部优先级</option><option value="high">高优先级</option><option value="normal">普通优先级</option><option value="low">低优先级</option></select></label>
       <button id="reset" type="button" class="plain" hidden>清除筛选</button>
       <div class="toolbar-actions"><button type="button" class="primary" id="new" disabled><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>新建任务</button><button id="refresh" class="icon-btn refresh" type="button" title="刷新看板" aria-label="刷新看板"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg></button></div>
     </section>
@@ -92,10 +91,7 @@
         <label id="project-field" class="field">所属项目 <select id="workspace" required></select></label>
         <label class="field">任务标题 <input id="title" required maxlength="200" placeholder="这项任务要完成什么？" autocomplete="off"></label>
         <div class="field"><label for="execution-prompt">执行 Prompt（可选）</label><textarea id="execution-prompt" rows="3" maxlength="12000" aria-describedby="execution-prompt-hint" placeholder="补充本次执行的指令"></textarea><p id="execution-prompt-hint" class="empty-hint">实际发送的消息仅由标题与非空执行 Prompt 组成，两者之间空一行，不附加其他内容。</p></div>
-        <div class="pair">
-          <label class="field">状态 <select id="status" disabled><option value="todo">待办</option><option value="doing">进行中</option><option value="review">待验收</option><option value="done">已完成</option></select></label>
-          <label class="field">优先级 <select id="priority"><option value="normal">普通</option><option value="high">高</option><option value="low">低</option></select></label>
-        </div>
+        <label class="field">状态 <select id="status" disabled><option value="todo">待办</option><option value="doing">进行中</option><option value="review">待验收</option><option value="done">已完成</option></select></label>
         <section id="model-section" class="list-section" aria-labelledby="model-heading">
           <div class="section-head"><h3 id="model-heading">执行模型</h3><button type="button" class="plain" id="refresh-models">刷新模型</button></div>
           <div class="field"><label for="model">模型</label><select id="model"><option value="">使用 DSH 默认模型</option></select></div>

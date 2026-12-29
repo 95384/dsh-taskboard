@@ -36,7 +36,7 @@ def run(top,url):
                 "intervention":{"mode":"auto","note":""},"comments":[],"handoffs":[],
                 "updatedAt":"2025-01-01T00:00:00Z","history":[{"at":"2025-01-01T00:00:00Z","text":"创建任务"}],**values}
     legacy_description="只保存在历史数据库中的旧描述，不应显示或搜索"
-    state["B"].append(card("B","old-b",title="乙的旧任务",sessionId="b-session",description=legacy_description))
+    state["B"].append(card("B","old-b",title="乙的旧任务",sessionId="b-session",description=legacy_description,priority="high",checklist=[{"text":"旧已核对","done":True},{"text":"旧未核对","done":False}]))
     state["O"].append(card("O","orphan",title="孤立任务",status="done",sessionId="missing"))
 
     def api(route):
@@ -55,7 +55,7 @@ def run(top,url):
         else:
             wid=parse_qs(u.query)["workspace"][0]
             assert wid in projects and req.headers["x-board-request"]=="local"
-            body=req.post_data_json;assert "workspaceId" not in body and "description" not in body
+            body=req.post_data_json;assert "workspaceId" not in body and "description" not in body and "priority" not in body
             if body.get("sessionId"): assert body["sessionId"]==sessions[wid]
             writes.append((wid,m,body))
             rows=state[wid]
@@ -89,7 +89,7 @@ def run(top,url):
                     assert not (c["status"] in ("todo","review") and body.get("status")=="doing"), "Start/rework must not PATCH status"
                     if c["status"]=="done" and "status" in body:
                         assert body["status"]=="todo" and set(body)=={"version","status"}, "Reopen must be passive done→todo"
-                    is_check=set(body)=={"version","checklist"}
+                    is_check=set(body)=={"version","checklist"} and [i["text"] for i in body["checklist"]]==[i["text"] for i in c["checklist"]]
                     if is_check:
                         assert c["status"]=="review" and [i["text"] for i in body["checklist"]]==[i["text"] for i in c["checklist"]]
                         if failure["checklist"]=="before":
@@ -161,9 +161,10 @@ def run(top,url):
     assert q(".intro").count()==0 and q("#summary").count()==0
     assert q(".foot").inner_text().startswith("已同步")
     assert q(".filters #new").count()==1 and q(".filters #refresh").count()==1
-    boxes=[q(x).bounding_box() for x in ("#search","#priority-filter","#new","#refresh")]
+    assert not q("#priority-filter,#priority,[data-priority]").count()
+    boxes=[q(x).bounding_box() for x in ("#search","#new","#refresh")]
     assert max(b["y"] for b in boxes)-min(b["y"] for b in boxes)<8, boxes
-    assert boxes[2]["x"] < boxes[3]["x"]
+    assert boxes[0]["x"] < boxes[1]["x"] < boxes[2]["x"]
     assert q("#lanes").bounding_box()["y"] < 140, "Removed hero must not leave excess blank space"
     expect(q("#app select#workspace")).to_have_count(0)
     # Four lanes: every dashed placeholder is exactly the same height as a
@@ -174,6 +175,8 @@ def run(top,url):
     state["A"].append(card("A","geometry",title=long_title,workspaceTitle=long_project,status="doing"))
     page.click("#refresh")
     expect(q(".card[data-id=geometry]")).to_be_visible()
+    # Normal-priority fixture A remains before high-priority fixture B in API order.
+    assert q("[data-status=doing] .card").evaluate_all("(els)=>els.map(e=>e.dataset.id)")==["geometry","old-b"]
     def verify_geometry():
         short=q(".card[data-id=old-b]");long=q(".card[data-id=geometry]")
         for tile in (short,long):
@@ -213,9 +216,19 @@ def run(top,url):
     assert legacy_description not in q("#detail").inner_text()
     page.click("#detail-edit");expect(q("#execution-prompt")).to_have_value("")
     assert not q("#description").count()
-    page.select_option("#priority","high");page.click("#save")
-    assert writes[-1][2].keys()=={"version","priority"}
-    assert state["B"][0]["description"]==legacy_description and "executionPrompt" not in state["B"][0]
+    assert not q("#priority,#priority-filter,[data-priority]").count()
+    assert "高优先级" not in q("#detail-meta").inner_text()
+    # Removing a checked earlier row must not transfer true to the later
+    # unchecked row, even if a new item reuses the deleted text.
+    assert q(".check-row").evaluate_all("(els)=>els.map(e=>e.dataset.done)")==["true","false"]
+    q(".check-row").first.get_by_role("button",name="移除检查项").click()
+    expect(q(".check-row input[type=text]")).to_have_value("旧未核对")
+    page.click("#add-check");q(".check-row input[type=text]").last.fill("旧已核对")
+    assert q(".check-row").evaluate_all("(els)=>els.map(e=>e.dataset.done)")==["false","false"]
+    page.fill("#title","乙的旧任务已编辑");page.click("#save")
+    assert writes[-1][2].keys()=={"version","title","checklist"}
+    assert state["B"][0]["checklist"]==[{"text":"旧未核对","done":False},{"text":"旧已核对","done":False}]
+    assert state["B"][0]["priority"]=="high" and state["B"][0]["description"]==legacy_description and "executionPrompt" not in state["B"][0]
     close_detail();legacy.locator(".card-title").click();expect(legacy).to_have_attribute("data-expanded","false")
     page.fill("#search",legacy_description);expect(legacy).to_have_count(0);page.click("#reset")
     state["B"][0]["executionPrompt"]="历史保留的执行Prompt关键词";state["B"][0]["version"]+=1
@@ -239,21 +252,26 @@ def run(top,url):
     page.select_option("#workspace","B");page.select_option("#session","b-session")
     page.select_option("#workspace","A");expect(q("#session")).to_have_value("")
     assert q("#session option").evaluate_all("(opts)=>opts.map(o=>o.value)")==["","a-session"]
-    page.fill("#title","<img onerror=test> 甲任务");page.fill("#execution-prompt","执行原文\n\n第二段  ");page.select_option("#priority","high")
+    page.fill("#title","<img onerror=test> 甲任务");page.fill("#execution-prompt","执行原文\n\n第二段  ")
     wanted=json.dumps(["fixture-provider","thinker"],separators=(",",":"))
     simple=json.dumps(["fixture-provider","simple"],separators=(",",":"))
     page.select_option("#model",wanted);expect(q("#effort-field")).to_be_visible();page.select_option("#reasoning","high")
     page.select_option("#model",simple);expect(q("#effort-field")).to_be_hidden()
     page.select_option("#model",wanted);expect(q("#reasoning")).to_have_value("");page.select_option("#reasoning","high")
     page.click("#add-check");q(".check-row input[type=text]").fill("核对成果")
-    page.click("#add-check");q(".check-row input[type=text]").last.fill("确认可交付");page.click("#save")
+    page.click("#add-check");q(".check-row input[type=text]").last.fill("确认可交付")
+    assert not q("#editor input[type=checkbox],#priority").count()
+    expect(q("#check-count")).to_have_text("2 项")
+    assert q(".check-row").evaluate_all("(els)=>els.map(e=>e.dataset.done)")==["false","false"]
+    page.click("#save")
     a=q(".card[data-workspace=A]"); b=q(".card[data-id=old-b]")
     expect(a.locator(".card-title")).to_have_text("<img onerror=test> 甲任务")
     expect(a.locator(".card-project")).to_have_text("甲项目"); assert not a.locator("img").count()
     assert writes[-1][2]["executionPrompt"]=="执行原文\n\n第二段  "
     assert writes[-1][2]["modelSelection"]=={"provider":"fixture-provider","model":"thinker","reasoningEffort":"high"}
     assert executions==[], "Saving a new todo must not execute"
-    assert "description" not in writes[-1][2]
+    assert "description" not in writes[-1][2] and "priority" not in writes[-1][2]
+    assert writes[-1][2]["checklist"]==[{"text":"核对成果","done":False},{"text":"确认可交付","done":False}]
 
     # Newly created and pre-existing cards show only project/title by default.
     expect(a).to_have_attribute("data-expanded","false")
@@ -408,6 +426,27 @@ def run(top,url):
     assert state["A"][0]["checklist"][0]["done"] is False
     first.click();expect(first).to_be_checked();expect(q("#feedback-approve")).to_be_enabled()
     assert state["A"][0]["checklist"][0]["done"] is True and len(executions)==1
+    # Clear first item, then delete it in editor. Existing checked second row
+    # moves to index 0 and text changes, but retains its own done flag. A new
+    # identical text in its place must be false (not inherit the neighboring flag).
+    first.click();expect(first).not_to_be_checked();expect(first).to_be_enabled()
+    page.click("#detail-edit");expect(q("#editor")).to_be_visible()
+    assert not q("#editor input[type=checkbox],#priority").count()
+    expect(q("#check-count")).to_have_text("2 项")
+    assert q(".check-row").evaluate_all("(els)=>els.map(e=>e.dataset.done)")==["false","true"]
+    q(".check-row").first.get_by_role("button",name="移除检查项").click()
+    q(".check-row input[type=text]").first.fill("确认可交付（已修订）")
+    page.click("#add-check");q(".check-row input[type=text]").last.fill("核对成果")
+    assert q(".check-row").evaluate_all("(els)=>els.map(e=>e.dataset.done)")==["true","false"]
+    expect(q("#check-count")).to_have_text("2 项")
+    page.click("#save");expect(q("#editor")).to_be_hidden()
+    assert set(writes[-1][2])=={"version","checklist"}
+    assert state["A"][0]["checklist"]==[{"text":"确认可交付（已修订）","done":True},{"text":"核对成果","done":False}]
+    expect(q("#detail-check-count")).to_contain_text("1/2")
+    expect(page.get_by_role("checkbox",name="确认可交付（已修订）",exact=True)).to_be_checked()
+    expect(q("#feedback-approve")).to_be_disabled()
+    expect(q("#detail-feedback")).to_have_value("尚未发送的意见")
+    first.click();expect(first).to_be_checked();expect(q("#feedback-approve")).to_be_enabled()
     page.click("#feedback-approve");expect(q("#detail-error")).to_contain_text("还有未发送")
     assert state["A"][0]["status"]=="review"
     page.fill("#detail-feedback","");before=len(writes);close_detail()
@@ -438,15 +477,15 @@ def run(top,url):
     expect(q("[data-status=review] .card[data-workspace=A]")).to_have_count(1,timeout=8000)
     # Drag review→done opens and focuses approval in chat, with no status write.
     view_card(a)
-    second_checkbox=page.get_by_role("checkbox",name="确认可交付",exact=True)
+    second_checkbox=page.get_by_role("checkbox",name="确认可交付（已修订）",exact=True)
     if second_checkbox.is_checked():
         second_checkbox.click();expect(second_checkbox).not_to_be_checked();expect(second_checkbox).to_be_enabled()
     close_detail();before_approval=len(writes)
     a.drag_to(q("[data-status=done]"))
     expect(q("#detail")).to_be_visible();expect(q("#feedback-approve")).to_be_disabled()
-    expect(page.get_by_role("checkbox",name="确认可交付",exact=True)).to_be_focused()
+    expect(page.get_by_role("checkbox",name="确认可交付（已修订）",exact=True)).to_be_focused()
     assert len(writes)==before_approval and state["A"][0]["status"]=="review" and not q("#editor").is_visible()
-    second_checkbox=page.get_by_role("checkbox",name="确认可交付",exact=True)
+    second_checkbox=page.get_by_role("checkbox",name="确认可交付（已修订）",exact=True)
     second_checkbox.click();expect(second_checkbox).to_be_checked();expect(q("#feedback-approve")).to_be_enabled()
     assert state["A"][0]["status"]=="review" and len(writes)==before_approval+1
     page.click("#feedback-approve");page.click("#confirm-yes")
@@ -531,7 +570,7 @@ def run(top,url):
     assert writes[-1][2]["modelSelection"]["reasoningEffort"]=="medium"
     assert writes[-1][2]["executionPrompt"]=="更新的 Prompt\n保持换行"
 
-    page.select_option("#priority-filter","low");expect(q(".card")).to_have_count(0);page.click("#reset")
+    page.fill("#search","高优先级");expect(q(".card")).to_have_count(0);page.click("#reset")
     page.fill("#search","乙");expect(q(".card")).to_have_count(1);page.click("#reset")
     expect(q(".card")).to_have_count(4)
     top.set_viewport_size({"width":360,"height":740})
@@ -540,7 +579,7 @@ def run(top,url):
     b.locator(".card-title").click();expect(b.locator(".card-body")).to_be_hidden()
     b.locator(".card-title").click();expect(b.locator(".card-body")).to_be_visible()
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-    for control in ("#search","#priority-filter","#new","#refresh","#sync-indicator"):
+    for control in ("#search","#new","#refresh","#sync-indicator"):
         expect(q(control)).to_be_visible()
     orphan=q(".card[data-workspace=O]"); assert not orphan.locator(".execute-action,.session-link").count()
     expect(orphan).to_have_attribute("data-expanded","false")
@@ -554,7 +593,7 @@ def run(top,url):
     projects.pop("A");page.click("#refresh");expect(q("#project-count")).to_contain_text("1 个可用")
     page.click("#new");expect(q("#workspace")).to_have_value("B");expect(q("#workspace")).to_be_disabled();page.click("#cancel")
     assert len(executions)==5 and len(reworks)==2 and not errors, errors
-    print(f"PASS: interactive review checklist immediate persistence, stale/network/sync recovery, busy guard, detail-only execution/retry/recovery with busy, error and unavailable-model guards, passive reopen to todo, feedback-only restart and drag, legacy doing+finished support, title/Prompt-only UI and search, legacy description retained but hidden without fallback, chat-only approval/rework and safe drag focus, readonly detail/edit status, safe assistant Markdown and plain human text, equal empty/card row heights and inline geometry at 1200/820/760/360, compact default, keyboard/body toggle, explicit detail, retained expansion, wide read detail, real wait, chronological chat bubbles, genuine handoff, explicit rework/drag/focus, conflict and network uncertainty, cancel ack, global board, exact execution Prompt field, model and reasoning, explicit start click/drop/detail, retry/resume, review, scoped sessions, conflict and mobile. {len(writes)} writes, {len(executions)} simulated dispatches (no models).")
+    print(f"PASS: no priority UI/body/order influence, text-only checklist editor preserves row flags/new false, interactive review checklist immediate persistence, stale/network/sync recovery, busy guard, detail-only execution/retry/recovery with busy, error and unavailable-model guards, passive reopen to todo, feedback-only restart and drag, legacy doing+finished support, title/Prompt-only UI and search, legacy description retained but hidden without fallback, chat-only approval/rework and safe drag focus, readonly detail/edit status, safe assistant Markdown and plain human text, equal empty/card row heights and inline geometry at 1200/820/760/360, compact default, keyboard/body toggle, explicit detail, retained expansion, wide read detail, real wait, chronological chat bubbles, genuine handoff, explicit rework/drag/focus, conflict and network uncertainty, cancel ack, global board, exact execution Prompt field, model and reasoning, explicit start click/drop/detail, retry/resume, review, scoped sessions, conflict and mobile. {len(writes)} writes, {len(executions)} simulated dispatches (no models).")
 
 
 if __name__=="__main__":

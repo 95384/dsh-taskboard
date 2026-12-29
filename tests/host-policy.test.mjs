@@ -196,12 +196,14 @@ test('detail, explicit rework and cancel routes retain owner/local/workspace/ver
 });
 
 
-test('linked agent task tool exposes title and optional prompt, never hidden description or another session/workspace',t=>{
+test('linked agent task tool exposes title and optional prompt, never hidden description, legacy priority or another session/workspace',t=>{
  const store=setup(t);
- const mine=store.create('w',{title:'Mine',description:'Historical hidden desc',executionPrompt:'Visible Prompt',sessionId:'s',checklist:[{text:'Check',done:false}]});
+ const mine=store.create('w',{title:'Mine',description:'Historical hidden desc',executionPrompt:'Visible Prompt',priority:'high',sessionId:'s',checklist:[{text:'Check',done:false}]});
  store.create('w',{title:'Another session',description:'other private',sessionId:'s2'});
  store.create('other',{title:'Other project',sessionId:'s'});
  const rows=linkedTaskView(store,'w','s');
  assert.deepEqual(rows,[{id:mine.id,title:'Mine',executionPrompt:'Visible Prompt',status:'todo',version:1,checklist:mine.checklist}]);
  assert.equal(store.list('w').find(c=>c.id===mine.id).description,'Historical hidden desc');
+ assert.equal(store.list('w').find(c=>c.id===mine.id).priority,'high');
+ assert.ok(!rows.some(c=>Object.hasOwn(c,'priority')));
 });

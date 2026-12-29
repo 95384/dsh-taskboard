@@ -364,7 +364,7 @@ test('model selection is strict; owner cannot forge execution metadata or bypass
 test('execution snapshots canonical task, model and actual route; owner edits cannot change active content; only actual completion reaches review', t => {
   const { db,open } = setup(t);
   let c = db.create('w', {title:'Task title',description:'Multiline instruction\nCheck output',executionPrompt:'User-only prompt  \nSecond line',
-    checklist:[{text:'First criterion',done:true},{text:'Second criterion',done:false}],sessionId:'s',modelSelection:model});
+    checklist:[{text:'First criterion',done:false},{text:'Second criterion',done:false}],sessionId:'s',modelSelection:model});
   c = move(db,c,'doing');
   assert.equal(c.execution,null); // passive/manual legacy state never starts execution
   c = start(db,c);
@@ -1342,4 +1342,89 @@ test('an empty review checklist does not invent mandatory criteria',t=>{
   c=move(db,c,'done');
   assert.equal(c.status,'done');
   assert.deepEqual(c.checklist,[]);
+});
+
+test('new task starts with all criteria unchecked, including legacy creates supplying done=true',t=>{
+  const {db,open}=setup(t);
+  const supplied=[{text:' 第一项 ',done:true},{text:'第二项',done:false},{text:'第三项',done:true}];
+  const oldInput=structuredClone(supplied);
+  const c=db.create('w',{title:'New task',sessionId:'s',checklist:supplied});
+  const unchecked=[{text:'第一项',done:false},{text:'第二项',done:false},{text:'第三项',done:false}];
+  assert.deepEqual(c.checklist,unchecked);
+  assert.deepEqual(supplied,oldInput); // validation/normalization never mutates caller data
+  assert.equal(c.priority,'normal'); // current UI omits the old compatibility field
+  assert.equal(c.execution,null);
+  assert.equal(c.history.length,1);
+  db.close();
+  const restored=open();
+  assert.deepEqual(restored.list('w'),[c]);
+  let r=finishTask(restored,c);
+  assert.equal(r.status,'review');
+  assert.deepEqual(r.checklist,unchecked);
+  blocked(409,()=>move(restored,r,'done'));
+  r=restored.update('w',r.id,{version:r.version,checklist:r.checklist.map(item=>({...item,done:true}))});
+  assert.equal(move(restored,r,'done').status,'done');
+});
+
+test('priority is a legacy compatibility field only; insertion order never depends on it and new-style edits preserve old values',t=>{
+  const {db,open}=setup(t);
+  const first=db.create('w',{title:'Old low',priority:'low'});
+  const second=db.create('w',{title:'Old high',priority:'high'});
+  const third=db.create('w',{title:'New default'});
+  const fourth=db.create('w',{title:'Newest low',priority:'low'});
+  const elsewhere=db.create('other',{title:'Other project high',priority:'high'});
+  assert.deepEqual(db.list('w').map(c=>c.id),[fourth.id,third.id,second.id,first.id]);
+  assert.deepEqual(db.listAll().map(c=>c.id),[elsewhere.id,fourth.id,third.id,second.id,first.id]);
+  assert.equal(third.priority,'normal');
+  // Current UI never includes priority, so saving title/prompt/checklist does
+  // not overwrite a previous version's stored value.
+  const edited=db.update('w',second.id,{version:second.version,title:'Edited old high',
+    executionPrompt:'Task text',checklist:[{text:'New unchecked criterion',done:false}]});
+  assert.equal(edited.priority,'high');
+  assert.ok(!edited.history.at(-1).text.includes('优先级'));
+  // Deliberate legacy owner API writes remain valid, but cannot reorder.
+  const explicitLegacy=db.update('w',first.id,{version:first.version,priority:'high'});
+  assert.equal(explicitLegacy.priority,'high');
+  assert.deepEqual(db.list('w').map(c=>c.id),[fourth.id,third.id,second.id,first.id]);
+  assert.deepEqual(db.listAll().map(c=>c.id),[elsewhere.id,fourth.id,third.id,second.id,first.id]);
+  db.close();
+  const saved=open().list('w');
+  assert.deepEqual(saved,[fourth,third,edited,explicitLegacy]);
+});
+
+test('existing checked rows and priority stay on disk unchanged; editor-style PATCH preserves existing row flags and leaves added criteria unchecked',t=>{
+  const {db,dir,open}=setup(t);
+  const draft=db.create('w',{title:'Previous release task',priority:'high',sessionId:'existing-session',
+    checklist:[{text:'Already reviewed',done:false},{text:'Not yet reviewed',done:false}]});
+  db.close();
+  const raw=new DatabaseSync(join(dir,'board.sqlite'));
+  try {
+    const old=JSON.parse(raw.prepare('SELECT body FROM board_cards WHERE id=?').get(draft.id).body);
+    old.checklist[0].done=true; // legal historical row from pre-v1.0.14
+    raw.prepare('UPDATE board_cards SET body=? WHERE id=?').run(JSON.stringify(old),draft.id);
+    const cardsBefore=raw.prepare('SELECT * FROM board_cards ORDER BY rowid').all();
+    const eventsBefore=raw.prepare('SELECT * FROM board_events ORDER BY seq').all();
+    const restored=open();
+    const [legacy]=restored.list('w');
+    assert.deepEqual(legacy.checklist,[{text:'Already reviewed',done:true},{text:'Not yet reviewed',done:false}]);
+    assert.equal(legacy.priority,'high');
+    assert.deepEqual(raw.prepare('SELECT * FROM board_cards ORDER BY rowid').all(),cardsBefore);
+    assert.deepEqual(raw.prepare('SELECT * FROM board_events ORDER BY seq').all(),eventsBefore);
+    assert.equal(raw.prepare('PRAGMA user_version').get().user_version,1);
+    // This mirrors the new text-only editor: row identity carries the old
+    // flag even if its text is amended, and newly appended rows are false.
+    const edited=restored.update('w',legacy.id,{version:legacy.version,title:'Updated title',
+      checklist:[{...legacy.checklist[0],text:'Already reviewed - revised text'},
+                 legacy.checklist[1],{text:'New criterion',done:false}]});
+    assert.deepEqual(edited.checklist,[{text:'Already reviewed - revised text',done:true},
+      {text:'Not yet reviewed',done:false},{text:'New criterion',done:false}]);
+    assert.equal(edited.priority,'high');
+    assert.equal(edited.history.at(-1).text,'修改了标题；更新验收清单（1/3）');
+    const review=finishTask(restored,edited);
+    assert.deepEqual(review.checklist,edited.checklist);
+    blocked(409,()=>move(restored,review,'done'));
+    restored.close();
+    const persisted=open().list('w')[0];
+    assert.deepEqual(persisted,review);
+  } finally {raw.close();}
 });

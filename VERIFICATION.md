@@ -1,3 +1,59 @@
+# v1.0.14 创建/编辑清单只录入文本，移除优先级界面
+
+开发前读取 GitHub 固定提交 `01bb9a6233b8fe2e8eefd89df39a8ffe9ca11f4f`（v1.0.13），
+与上一交付 31/31 文件逐字节一致。清单新建和编辑不提供复选框，只显示项目数；
+原行的完成标志保留，新增行未核对，真实核对只能由详情交接中的待验收复选操作完成。
+存储新建卡片额外防止旧客户端提前勾选，旧行和 SQLite schema 保持不变。
+优先级搜索/筛选/表单/标签/元信息移除，原排序（SQLite 行创建顺序）未涉及此字段；
+旧值和历史审计保留，仅显式旧 owner API 兼容，不参与新界面请求或 Agent 输出。
+
+## 本版测试
+
+独立 Linux x64 云端、Node.js 24.24.0、官方 DSH npm 0.4.0-rc.1、Chromium；
+临时 profile/工作区及本地确定性合成模型，不使用用户实际项目与凭据。
+
+- Node **64/64**（store 42/42）：创建包含 done=true 的旧请求也全未核对；
+  旧行读取不迁移，编辑原已核对行保留标志，新增项未核对；部分清单阻止提前验收，版本、状态、
+  会话与真实执行全部回归。旧高/低值仍保留、不影响顺序，新的编辑请求不覆盖。
+  旧高优先级任务的 Agent 工具视图无 priority；代理、执行服务及模型消息不依赖该字段。
+- 官方 Desktop HTTP 认证 **3/3**；Markdown Chromium **PASS**，危险 HTML/链接/图片不执行，零外部请求。
+
+- 独立 Chromium UI fixture **PASS（退出码 0，28 次写入、5 次模拟派发，无真实模型）**。
+  新建两项仅文本与删除，显示 2 项，无 checkbox，发送的两项都 false；编辑既有清单同样无 checkbox，
+  删除一个已勾/未勾行不会将完成标志错误移到后一行，保留的已核对行修改文字仍保留原标志，
+  新增与旧文字相同的行仍 false；旧 high 值不因新界面编辑而覆盖，高/低不影响顺序、搜索，
+  没有可见优先级控件或提交字段。原待验收实时勾选、完整性门槛、冲突和网络恢复、
+  保留反馈草稿、布局与所有原执行/验收/返工流程均回归。
+
+- 正式官方 DSH 0.4.0-rc.1 + Chromium 安装确切最终 v1.0.14 TGZ 后全量测试
+  **PASS（退出码 0）**。实际新建/编辑只显示文本和删除，不含 priority 提交；
+  两个新清单项都 false，只有待验收交接中的真实 checkbox 才进行核对。
+  混合旧高/普/低三卡 UI 顺序始终为 API 返回顺序，无优先级筛选或标签，真实旧 API 并发更新
+  不改变卡片顺序且产生真实旧版本409并正确回滚，保留草稿及既有历史 priority。
+  实际勾选两个原项后编辑文字保留 true，新第三项 false；保存 2/3 阻止验收，
+  真实待验收复选补第三项到 3/3，明确人工验收成功；另一卡 1/2。
+  全宿主重启后已完成 3/3 只读、待验收 1/2 禁验收，历史字段不丢。
+  独立官方持久化 **10 条 user/message** 每 UUID 一次逐字匹配，旧描述、验收清单、内部 ID
+  未混入任何模型消息；原重开、纯反馈、重试、真实等待取消、Markdown、重启回归全通过。
+  未运行用户真实 Windows Electron 外壳，无外部模型费用。
+
+包校验：最终 TGZ 的 17/17 运行文件与源码逐字一致，SHA1
+`4da7fcbea8b4601c20a19d7f341209f26f079489`。
+
+## 复验本版
+
+```sh
+node --test tests/store.test.mjs tests/host-policy.test.mjs tests/client-execution.test.mjs tests/execution.test.mjs
+npm pack --ignore-scripts
+python tests/markdown-render-smoke.py
+python tests/frontend-ui-smoke.py
+python tests/native-execution-smoke.py ./dsh-taskboard-studio-1.0.14.tgz
+```
+
+正式 Desktop HTTP 专项和环境准备见历史验证。
+
+---
+
 # v1.0.13 详情交接中的可勾选验收清单
 
 开发前读取 GitHub 固定提交 `1fec5dc1a11471ead575cd63302b7432b6e8cdf7`（v1.0.12），

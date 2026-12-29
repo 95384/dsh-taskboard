@@ -251,6 +251,9 @@ export class BoardStore {
     const changes = cleanChanges(objectFields(fields, mutable));
     if (!has(changes, 'title')) fail(400, '请填写任务标题。');
     if (changes.status && changes.status !== 'todo') fail(400, '新建任务只能从待办开始。');
+    // New criteria have not yet been reviewed. Normalize even requests from
+    // older owner clients; never rewrite checked states of existing cards.
+    if (has(changes, 'checklist')) changes.checklist = changes.checklist.map(item => ({ ...item, done: false }));
     return this.#tx(true, () => {
       const now = new Date().toISOString();
       const card = { id: randomUUID(), description: '', executionPrompt: '', status: 'todo', priority: 'normal', checklist: [], sessionId: null,
