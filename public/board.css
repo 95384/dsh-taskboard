@@ -139,14 +139,22 @@ dialog::backdrop{background:#12191370}#editor{width:min(600px,calc(100vw - 28px)
 #execution-records{margin-top:12px}
 @media(max-width:450px){.chat-message{max-width:93%}.chat-stream{max-height:330px}}
 
-/* Cards read compactly by default; only their own expanded section reveals controls. */
-.card .card-project{margin-top:0}
-.card .card-title{display:flex;align-items:flex-start;gap:8px;justify-content:space-between;margin:3px 0 0;line-height:1.45;overflow:visible}
-.card-title-text{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden;overflow-wrap:anywhere;min-width:0}
-.card .card-title::after{content:"";flex:none;width:6px;height:6px;border-right:1.5px solid var(--muted);border-bottom:1.5px solid var(--muted);transform:rotate(45deg);margin:5px 2px 0 0;transition:transform .15s}
-.card[data-expanded=true] .card-title::after{transform:rotate(225deg);margin-top:8px}
-.card[data-expanded=false]{padding-top:9px;padding-bottom:9px}
-.card-body{margin-top:9px;border-top:1px solid var(--soft-line);padding-top:8px}
+/* One compact row for cards and the empty-lane placeholders. */
+:root{--compact-row-height:42px}
+.card[data-expanded=false]{height:var(--compact-row-height);min-height:var(--compact-row-height);max-height:var(--compact-row-height);padding:0 10px}
+.card[data-expanded=true]{padding:0 10px 10px}
+.card-header{display:flex;align-items:center;gap:7px;min-width:0;width:100%;height:calc(var(--compact-row-height) - 2px)}
+.card .card-title{display:flex;align-items:center;flex:1 1 0;min-width:0;width:auto;margin:0;padding:0;line-height:1.35;overflow:hidden}
+.card-title-text{display:block;min-width:0;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;overflow-wrap:normal}
+.card .card-project{display:flex;flex:0 1 auto;max-width:42%;min-width:0;margin:0;text-align:right}
+.card .card-project span{display:block;min-width:0;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.card-chevron{position:relative;display:block;width:9px;height:12px;flex:none}
+.card-chevron::after{content:"";position:absolute;top:1px;left:1px;width:6px;height:6px;border-right:1.5px solid var(--muted);border-bottom:1.5px solid var(--muted);transform:rotate(45deg);transition:transform .15s}
+.card[data-expanded=true] .card-chevron::after{top:5px;transform:rotate(225deg)}
+.card-body{margin-top:0;border-top:1px solid var(--soft-line);padding-top:8px}
 .card-body .card-meta{margin-bottom:5px}
 .card-detail{border:1px solid var(--line);padding:3px 6px;white-space:nowrap}
 .card[data-unavailable=true]{cursor:pointer}
+.lane-empty{box-sizing:border-box;display:flex;align-items:center;justify-content:center;gap:5px;height:var(--compact-row-height);min-height:var(--compact-row-height);max-height:var(--compact-row-height);padding:0 7px;white-space:nowrap;overflow:hidden}
+.lane-empty>span{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.lane-empty .plain{flex:none;white-space:nowrap;font-size:11px;padding:2px 0}

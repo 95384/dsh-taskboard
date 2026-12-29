@@ -2,7 +2,7 @@
 No real provider/model calls; the one-off test profile disables built-in network
 adapters and enables only a local test adapter. Install real DSH 0.4.0-rc.1,
 playwright/Chromium; set DSH_TEST_CLI and CHROMIUM_PATH, then run:
-  python tests/native-execution-smoke.py /path/to/dsh-taskboard-studio-1.0.7.tgz
+  python tests/native-execution-smoke.py /path/to/dsh-taskboard-studio-1.0.8.tgz
 """
 import os, sys, re, socket, time, json, signal, subprocess, tempfile, uuid, shutil, hashlib
 from pathlib import Path
@@ -155,6 +155,79 @@ def close_detail(board):
 def task_card(board,title):
     return board.locator('article.card').filter(has=board.get_by_role('button',name=title,exact=True))
 
+def empty_geometry(board):
+    return board.locator('.lane-empty').evaluate_all('''els=>els.map(el=>{
+      const rect=el.getBoundingClientRect(),cta=el.querySelector('button'),button=cta?.getBoundingClientRect();
+      return {lane:el.closest('.lane').dataset.status,height:rect.height,dashed:getComputedStyle(el).borderTopStyle,
+        cta:button?{height:button.height,inside:button.top>=rect.top&&button.bottom<=rect.bottom}:null};
+    })''')
+
+def empty_baselines(board,page):
+    original=page.viewport_size
+    result={}
+    try:
+        for width in [original['width'],760]:
+            page.set_viewport_size({'width':width,'height':original['height']})
+            expect(board.locator('.lane-empty')).to_have_count(4)
+            rows=empty_geometry(board)
+            assert {r['lane'] for r in rows}=={'todo','doing','review','done'},rows
+            assert all(abs(r['height']-42)<=1 and r['dashed']=='dashed' for r in rows),rows
+            todo=next(r for r in rows if r['lane']=='todo')
+            assert todo['cta'] and todo['cta']['inside'] and todo['cta']['height']>0,todo
+            result[width]={'todo':todo,'rows':rows,'panelWidth':board.locator('body').evaluate('el=>el.ownerDocument.defaultView.innerWidth')}
+        assert result[760]['panelWidth']<result[original['width']]['panelWidth'],result
+    finally:
+        page.set_viewport_size(original)
+    return result
+
+def compact_card_geometry(board,page,record,baselines):
+    original=page.viewport_size
+    tile=task_card(board,record['title'])
+    # Test actual page geometry, not screenshots or inferred CSS values.
+    # Temporarily stress text layout in the disposable DOM and restore it
+    # synchronously; no card/DB edit and no additional provider requests.
+    probe='''card=>{
+      const t=card.querySelector('.card-title-text'), p=card.querySelector('.card-project > span'),
+        project=card.querySelector('.card-project'), arrow=card.querySelector('.card-chevron'),
+        header=card.querySelector('.card-header');
+      const r=e=>{const b=e.getBoundingClientRect(); return {left:b.left,right:b.right,height:b.height,top:b.top,bottom:b.bottom,midY:(b.top+b.bottom)/2};};
+      const clipping=e=>{const css=getComputedStyle(e);return {width:e.clientWidth,scroll:e.scrollWidth,whiteSpace:css.whiteSpace,overflow:css.textOverflow};};
+      const geometry=()=>({card:r(card),header:r(header),title:r(t),project:r(project),projectText:r(p),arrow:r(arrow),
+        titleClip:clipping(t),projectClip:clipping(p)});
+      const standard=geometry(), savedTitle=t.textContent,savedProject=p.textContent;
+      let stressed;
+      try {
+        t.textContent='Very long synthetic task title '.repeat(40);
+        p.textContent='Very long synthetic project name '.repeat(40);
+        stressed=geometry();
+      } finally {t.textContent=savedTitle;p.textContent=savedProject;}
+      return {standard,stressed};
+    }'''
+    def verify_box(g):
+        assert abs(g['card']['height']-42)<=1,g
+        assert abs(g['title']['midY']-g['projectText']['midY'])<=2,g
+        assert g['title']['left']>=g['card']['left'] and g['title']['right']<=g['project']['left']+1,g
+        assert g['project']['right']<=g['arrow']['left']+1 and g['arrow']['right']<=g['card']['right']+1,g
+        assert g['arrow']['right']>=g['card']['right']-18,g
+        assert g['titleClip']['width']>0 and g['projectClip']['width']>0,g
+    try:
+        for width in [original['width'],760]:
+            page.set_viewport_size({'width':width,'height':original['height']})
+            assert_collapsed(board,tile)
+            expect(board.locator('.lane-empty')).to_have_count(3)
+            metrics=tile.evaluate(probe)
+            verify_box(metrics['standard']);verify_box(metrics['stressed'])
+            for label in ['titleClip','projectClip']:
+                clip=metrics['stressed'][label]
+                assert clip['whiteSpace']=='nowrap' and clip['overflow']=='ellipsis' and clip['scroll']>clip['width'],metrics
+            rows=empty_geometry(board)
+            assert all(abs(row['height']-metrics['standard']['card']['height'])<=1 and row['dashed']=='dashed' for row in rows),rows
+            assert abs(baselines[width]['todo']['height']-metrics['standard']['card']['height'])<=1
+            panel=board.locator('body').evaluate('el=>el.ownerDocument.defaultView.innerWidth')
+            print(f'PASS: actual {panel}px DSH panel, collapsed card / all dashed empty lanes incl. todo CTA = {metrics["standard"]["card"]["height"]:.0f}px; title left, project right, chevron far right; both long labels ellipsize.',flush=True)
+    finally:
+        page.set_viewport_size(original)
+
 def assert_collapsed(board,tile):
     expect(tile).to_have_attribute('data-expanded','false')
     expect(tile.locator('.card-title')).to_have_attribute('aria-expanded','false')
@@ -297,10 +370,12 @@ def acceptance(browser,origin,login,log):
         expect(panel).to_be_visible()
         board=page.frame_locator('iframe[title="任务看板内容"]')
         expect(board.locator('#new')).to_be_enabled()
+        empty_sizes=empty_baselines(board,page)
         first='Fixture success '+uuid.uuid4().hex[:5]
         before=read_calls(log)
         card=create(board,page,first,'fixture-success',checklist=True)
         assert read_calls(log)==before,'Creating a task issued a model request'
+        compact_card_geometry(board,page,card,empty_sizes)
         expansion_acceptance(board,page,card,log)
         print('PASS: card defaults to title/project only; non-button and keyboard toggles never open detail or dispatch; refresh/filter retains expansion, explicit 查看详情 opens read-only detail; no write requests.',flush=True)
         # Artificial same-origin parent source is not the iframe and is ignored.
@@ -675,4 +750,4 @@ def run(tgz):
                 verify_official_user_messages(base,attestations)
             finally:browser.close()
 
-if __name__=='__main__':run(Path(sys.argv[1] if len(sys.argv)>1 else ROOT/'dsh-taskboard-studio-1.0.7.tgz').resolve())
+if __name__=='__main__':run(Path(sys.argv[1] if len(sys.argv)>1 else ROOT/'dsh-taskboard-studio-1.0.8.tgz').resolve())

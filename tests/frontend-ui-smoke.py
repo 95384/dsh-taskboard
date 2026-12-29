@@ -144,6 +144,45 @@ def run(top,url):
     assert boxes[2]["x"] < boxes[3]["x"]
     assert q("#lanes").bounding_box()["y"] < 140, "Removed hero must not leave excess blank space"
     expect(q("#app select#workspace")).to_have_count(0)
+    # Four lanes: every dashed placeholder is exactly the same height as a
+    # collapsed short or long card, including the inline create action.
+    long_title="非常长的任务标题"+"超长文本"*30
+    long_project="完整项目名称"+"超长路径"*30
+    state["B"][0]["status"]="doing"
+    state["A"].append(card("A","geometry",title=long_title,workspaceTitle=long_project,status="doing"))
+    page.click("#refresh")
+    expect(q(".card[data-id=geometry]")).to_be_visible()
+    def verify_geometry():
+        short=q(".card[data-id=old-b]");long=q(".card[data-id=geometry]")
+        for tile in (short,long):
+            expect(tile).to_have_attribute("data-expanded","false")
+            title=tile.locator(".card-title-text").bounding_box()
+            project=tile.locator(".card-project").bounding_box()
+            arrow=tile.locator(".card-chevron").bounding_box()
+            assert title["x"]+title["width"]<=project["x"]+1
+            assert project["x"]+project["width"]<=arrow["x"]+1
+            assert abs(title["y"]+title["height"]/2-project["y"]-project["height"]/2)<=2
+            assert abs(project["y"]+project["height"]/2-arrow["y"]-arrow["height"]/2)<=2
+        for selector in (".card-title-text",".card-project span"):
+            assert long.locator(selector).evaluate("el => getComputedStyle(el).whiteSpace==='nowrap' && getComputedStyle(el).textOverflow==='ellipsis' && el.scrollWidth>el.clientWidth")
+        expect(long.locator(".card-title")).to_have_attribute("aria-label",long_title)
+        expect(long.locator(".card-title-text")).to_have_attribute("title",long_title)
+        expect(long.locator(".card-project")).to_have_attribute("title",long_project)
+        heights=q(".card[data-expanded=false],.lane-empty").evaluate_all("els=>els.map(e=>e.getBoundingClientRect().height)")
+        assert heights and max(heights)-min(heights)<.5 and abs(heights[0]-42)<.5,heights
+        assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
+    for width in (1200,820,760,360):
+        top.set_viewport_size({"width":width,"height":740})
+        expect(q("[data-status=todo] .lane-empty button")).to_be_visible()
+        expect(q("[data-status=review] .lane-empty")).to_be_visible();verify_geometry()
+    state["B"][0]["status"]="todo";state["A"][0]["status"]="todo";state["O"][0]["status"]="review"
+    page.click("#refresh");expect(q("[data-status=doing] .lane-empty")).to_be_visible()
+    for width in (1200,820,760,360):
+        top.set_viewport_size({"width":width,"height":740})
+        expect(q("[data-status=done] .lane-empty")).to_be_visible();verify_geometry()
+    state["A"].clear();state["O"][0]["status"]="done"
+    top.set_viewport_size({"width":1200,"height":740})
+    page.click("#refresh");expect(q(".card[data-id=geometry]")).to_have_count(0)
     page.click("#new");expect(q("#workspace")).to_have_value("");expect(q("#save")).to_be_disabled()
     page.select_option("#workspace","B");page.select_option("#session","b-session")
     page.select_option("#workspace","A");expect(q("#session")).to_have_value("")
@@ -326,7 +365,7 @@ def run(top,url):
     projects.pop("A");page.click("#refresh");expect(q("#project-count")).to_contain_text("1 个可用")
     page.click("#new");expect(q("#workspace")).to_have_value("B");expect(q("#workspace")).to_be_disabled();page.click("#cancel")
     assert len(executions)==5 and len(reworks)==2 and not errors, errors
-    print(f"PASS: compact default, keyboard/body toggle, explicit detail, retained expansion, wide read detail, real wait, chronological chat bubbles, genuine handoff, explicit rework/drag/focus, conflict and network uncertainty, cancel ack, global board, exact execution Prompt field, model and reasoning, explicit start click/drop/detail, retry/resume, review, scoped sessions, conflict and mobile. {len(writes)} writes, {len(executions)} simulated dispatches (no models).")
+    print(f"PASS: equal empty/card row heights and inline geometry at 1200/820/760/360, compact default, keyboard/body toggle, explicit detail, retained expansion, wide read detail, real wait, chronological chat bubbles, genuine handoff, explicit rework/drag/focus, conflict and network uncertainty, cancel ack, global board, exact execution Prompt field, model and reasoning, explicit start click/drop/detail, retry/resume, review, scoped sessions, conflict and mobile. {len(writes)} writes, {len(executions)} simulated dispatches (no models).")
 
 
 if __name__=="__main__":

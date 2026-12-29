@@ -268,8 +268,9 @@ function renderCard(c) {
   const title = btn('','card-title',e => {
     if(e.detail===0||suppressClickKey!==key||performance.now()>=suppressClickUntil)toggle();
   });
-  title.append(node('span','card-title-text',c.title));
-  title.setAttribute('aria-controls',body.id);
+  const titleText=node('span','card-title-text',c.title);
+  titleText.title=c.title;title.title=c.title;title.append(titleText);
+  title.setAttribute('aria-label',c.title); title.setAttribute('aria-controls',body.id);
   function setExpanded(expanded) {
     if(expanded)expandedCards.add(key);else expandedCards.delete(key);
     a.dataset.expanded=String(expanded);body.hidden=!expanded;
@@ -279,9 +280,12 @@ function renderCard(c) {
   setExpanded(expandedCards.has(key));
   const projectLabel = workspaceTitle(c) + (editable(c) ? '' : '（不可用）');
   const project = node('div','card-project');
-  project.title = projectLabel;
-  project.append(icon('workspace'),node('span','',projectLabel));
-  a.append(project,title,body);body.append(meta);
+  project.id='card-project-'+encodeURIComponent(key); project.title=projectLabel;
+  const projectText=node('span','',projectLabel);projectText.title=projectLabel;project.append(projectText);
+  title.setAttribute('aria-describedby',project.id);
+  const header=node('div','card-header'), chevron=node('span','card-chevron');
+  chevron.setAttribute('aria-hidden','true');header.append(title,project,chevron);
+  a.append(header,body);body.append(meta);
   if (c.description) body.append(node('p','card-desc',c.description));
   const model = node('div','model-label'), label = modelLabel(c.modelSelection);
   model.title = label; model.append(node('span','',label)); body.append(model);
