@@ -295,13 +295,10 @@ def ui(board,page,snapshot,log):
     for width,height in ((1920,1032),(1622,466),(1282,820),(620,640)):
         page.set_viewport_size({'width':width,'height':height})
         trigger=board.locator('#token-usage');expect(trigger).to_be_visible(timeout=20000)
-        # Known fixture totals deliberately exceed 1,000 so real native UI
-        # also verifies the user's decimal compact k display.
-        def compact(v):return f'{v/1000:.1f}'.rstrip('0').rstrip('.')+'k' if v>=1000 else str(v)
-        expect(board.locator('#usage-total')).to_have_text(compact(snapshot['total']['totalTokens']),timeout=20000)
-        expect(board.locator('#usage-today')).to_have_text(compact(snapshot['today']['totalTokens']))
-        header=trigger.evaluate('''node=>{const sel=q=>document.querySelector(q).getBoundingClientRect(),a=sel('.identity'),b=node.getBoundingClientRect(),c=sel('.project');return {W:innerWidth,A:a.right,B:b.left,C:b.right,D:c.left,E:c.right,doc:document.documentElement.scrollWidth}}''')
-        assert header['A']<=header['B']+1 and header['C']<=header['D']+1 and header['E']<=header['W']+1 and header['doc']<=header['W']+1,header
+        # The actual summary API still verifies today and cumulative exact
+        # metering independently. v129 makes the header today-only.
+        compact=usage.compact_tokens
+        header=usage.assert_today_header(board,snapshot['today']['totalTokens'])
         board.locator('#token-usage').click()
         modal=board.locator('dialog#token-usage-info[open]');expect(modal).to_be_visible(timeout=15000)
         # The exact usage endpoint and nine estimated category invariants

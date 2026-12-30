@@ -32,13 +32,9 @@
   <main id="app" class="app">
     <header class="topbar">
       <div class="identity"><span class="brandmark"><svg class="icon" aria-hidden="true"><use href="#i-board"/></svg></span><span>DSH 任务看板</span></div>
-      <button type="button" id="token-usage" class="token-usage" aria-haspopup="dialog" aria-controls="token-usage-info" aria-expanded="false" aria-label="查看 Token 用量明细">
-        <span class="usage-key">Token<span class="usage-long-label"> 用量</span></span>
-        <span class="usage-metric usage-day">今日 <strong id="usage-today">—</strong></span>
-        <span class="usage-metric">累计 <strong id="usage-total">—</strong></span>
-        <small id="usage-health" hidden></small>
-        <span class="usage-extra" id="usage-extra" hidden><span class="usage-metric">输入 <b id="usage-input">—</b></span><span class="usage-metric">输出 <b id="usage-output">—</b></span></span>
-        <svg class="usage-caret" viewBox="0 0 12 12" aria-hidden="true"><path d="m3 4.5 3 3 3-3"/></svg>
+      <button type="button" id="token-usage" class="token-usage" aria-haspopup="dialog" aria-controls="token-usage-info" aria-expanded="false" title="Token 用量：今日未报告" aria-label="Token 用量：今日未报告，查看明细">
+        <span class="usage-key">今日<span class="usage-unit"> Token</span></span>
+        <strong id="usage-today">—</strong>
       </button>
       <div class="project"><svg class="icon" aria-hidden="true"><use href="#i-workspace"/></svg><span id="project-count">全部项目</span></div>
     </header>

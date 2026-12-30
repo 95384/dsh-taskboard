@@ -76,6 +76,77 @@ def verify_calendar(board,data):
         expect(board.locator('#analytics-heat-detail')).to_have_text(title)
     print('PASS: native rolling calendar retains all 365/366 date cells, solid partial/known numeric levels, date exact counts, unknown/zero and hover/ARIA data. Legend only low→high, no separate unknown/zero marks (browser fixture values).',flush=True)
 
+
+def today_button_acceptance(board,page,actual,workspace_ids,log):
+    # The settled empty real endpoint is tested separately. The intercepted
+    # display examples here are synthetic browser responses, never model
+    # measurements, and no dispatch path is involved.
+    before=n.read_calls(log)
+    underlying_today=(actual.get('today') or {}).get('totalTokens')
+    a.usage.assert_today_header(board,underlying_today)
+    cfg={'status':'ready','today':12345,'total':987654}
+    reads=[]
+    def snapshot():
+        base=fixture(actual,workspace_ids)
+        base.pop('analytics',None)
+        def bucket(number):
+            if number is None:return None
+            return dict(base['today'],totalTokens=number,inputTokens=number,uncachedInputTokens=number,outputTokens=0,cacheReadTokens=0,cacheWriteTokens=0,
+                        missingCalls=1 if cfg['status']=='partial' else 0)
+        base.update(status=cfg['status'],today=bucket(cfg['today']),total=bucket(cfg['total']))
+        return base
+    pattern='**/studio-taskboard-api/usage'
+    def route_usage(route):
+        assert route.request.method=='GET'
+        body=snapshot();reads.append((cfg['status'],cfg['today'],cfg['total']))
+        route.fulfill(status=200,content_type='application/json',body=json.dumps(body))
+    page.route(pattern,route_usage)
+    modal=board.locator('dialog#token-usage-info[open]')
+    trigger=board.locator('#token-usage')
+    try:
+        first=a.usage.assert_today_header(board,12345,exact_display='12.3k')
+        assert '987,654' not in trigger.get_attribute('title')
+        assert '987.7k' not in trigger.inner_text()
+        assert '12,345' in board.locator('#usage-today').get_attribute('title')
+        # Real click of the small native header button, not the fixture API.
+        trigger.click();expect(modal).to_be_visible();scope(board,'today')
+        board.locator('#analytics-close').click();expect(modal).not_to_be_visible()
+        cfg.update(status='partial',today=23456,total=987655)
+        partial=a.usage.assert_today_header(board,23456,'partial',exact_display='23.5k')
+        assert '23,456' in board.locator('#usage-today').get_attribute('title') and '部分' in board.locator('#usage-today').get_attribute('title')
+        # A partial day without recorded usage is unknown, never substitute
+        # the available cumulative amount or report a fabricated zero.
+        cfg.update(status='partial',today=None,total=987656)
+        a.usage.assert_today_header(board,None,'partial')
+        assert '用量未报告' in board.locator('#usage-today').get_attribute('title')
+        cfg.update(status='unavailable',today=None,total=None)
+        # Unknown text is unchanged from the preceding partial snapshot, so
+        # wait for a *real* changed tooltip to confirm a poll applied it.
+        expect(trigger).to_have_attribute('title',re.compile('暂不可用'),timeout=25000)
+        a.usage.assert_today_header(board,None,'unavailable')
+        # A later metered zero is explicit and distinct from unavailable.
+        cfg.update(status='ready',today=0,total=987657)
+        a.usage.assert_today_header(board,0,exact_display='0')
+        cfg.update(status='ready',today=34567,total=987658)
+        wide=a.usage.assert_today_header(board,34567,exact_display='34.6k')
+        # Native keyboard activation of the very same compact button.
+        trigger.focus();trigger.press('Enter');expect(modal).to_be_visible();scope(board,'today')
+        board.locator('#analytics-close').click();expect(modal).not_to_be_visible()
+        for width,height in ((620,640),(360,700)):
+            page.set_viewport_size({'width':width,'height':height})
+            g=a.usage.assert_today_header(board,34567,exact_display='34.6k')
+            if g['W']<=420:assert 'Token' not in trigger.inner_text(),trigger.inner_text()
+            print('PASS: native',width,height,'compact today-only button, complete numeric text bounds and right-adjacent project, no overlaps:',g['button'],flush=True)
+        trigger.focus();trigger.press('Space');expect(modal).to_be_visible();scope(board,'today')
+        board.locator('#analytics-close').click();expect(modal).not_to_be_visible()
+        assert reads and {'ready','partial','unavailable'}<={r[0] for r in reads}
+        assert n.read_calls(log)==before
+        print('PASS: compact today-only native header 116×32 desktop, exact ready/partial/unavailable/unknown/zero titles and accessible labels, updates automatically and keeps cumulative absent; mouse+Enter+Space open actual modal on today. Browser fixture values, zero provider calls.',flush=True)
+    finally:
+        page.unroute(pattern,route_usage)
+        page.set_viewport_size({'width':1282,'height':820})
+
+
 def run_ui(browser,origin,login,log):
     ctx,page,board=d.open_board(browser,origin,login)
     try:
@@ -107,6 +178,7 @@ def run_ui(browser,origin,login,log):
         expect(modal).to_be_visible();scope(board,'today');no_progress(board)
         board.locator('#analytics-close').click();expect(modal).not_to_be_visible()
         print('PASS: actual official host owner endpoint, two workspaces and empty sessions, no metered usage; real embedded statistics initially opens today, no progress bar or model call.',flush=True)
+        today_button_acceptance(board,page,actual,[root,second],log)
 
         # Controlled, browser-only fixtures below test visual discrimination,
         # not actual metering. We never send model input. The actual native host

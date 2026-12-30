@@ -206,20 +206,16 @@ dialog::backdrop{background:#12191370}#editor{width:min(600px,calc(100vw - 28px)
 
 /* Header usage is one passive summary, not a second toolbar. The precise
    values/coverage stay available via the same keyboard-operable popover. */
-.topbar{display:grid;grid-template-columns:max-content minmax(0,1fr) max-content;column-gap:clamp(5px,1.2vw,16px)}
-.topbar .project{justify-self:end}
-.token-usage{justify-self:center;display:inline-flex;align-items:center;gap:clamp(7px,1.2vw,16px);max-width:100%;min-width:0;height:31px;padding:0 10px;border:1px solid transparent;border-radius:7px;background:transparent;font-size:12px;line-height:1.3;white-space:nowrap;color:var(--body)}
-.token-usage:hover,.token-usage:focus-visible{background:var(--accent-soft);border-color:var(--line)}
-.usage-key{color:var(--accent);font-weight:650}.usage-metric{display:inline-flex;align-items:baseline;gap:5px;color:var(--muted);font-size:12px;font-weight:450}
-.usage-metric strong,.usage-metric b{color:var(--ink);font-variant-numeric:tabular-nums;font-weight:650}
-.usage-extra{display:inline-flex;align-items:center;gap:clamp(7px,1.2vw,16px);padding-left:clamp(7px,1.2vw,16px);border-left:1px solid var(--line)}
-.usage-caret{width:11px;height:11px;flex:none;fill:none;stroke:var(--muted);stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
-#usage-health{color:var(--muted);font-size:10px;font-weight:500}
-@media(max-width:750px){.usage-extra{display:none}}
-@media(max-width:540px){.token-usage{gap:5px;padding:0 4px;font-size:11px}.usage-caret,.usage-long-label,.usage-day{display:none}.usage-metric{font-size:11px;gap:3px}.topbar .project{font-size:11px}.topbar .identity{gap:6px}}
-@media(max-width:360px){.topbar .brandmark{width:21px;height:21px}.topbar .project .icon{display:none}.token-usage{padding:0 2px}}
-@media(max-width:420px){#usage-health{width:5px;height:5px;border-radius:50%;background:var(--muted);font-size:0}.token-usage{gap:4px}}
-@media(max-width:312px){.topbar{grid-template-columns:minmax(0,1fr) auto;column-gap:4px;row-gap:0;padding:3px 0}.topbar .identity{grid-column:1}.topbar .project{grid-column:2;grid-row:1}.token-usage{grid-column:1/-1;height:22px}}
+.topbar{display:grid;grid-template-columns:minmax(0,1fr) max-content minmax(0,max-content);column-gap:clamp(6px,1vw,12px)}
+.topbar .identity{min-width:0}.topbar .identity .brandmark{flex:none}
+.topbar .identity>span:last-child,.topbar .project>span{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.topbar .project{justify-self:end;max-width:100%}
+.token-usage{justify-self:end;display:inline-flex;align-items:center;justify-content:center;gap:7px;min-width:116px;height:32px;padding:0 9px;border:1px solid var(--line);border-radius:6px;background:var(--paper);font-size:12px;line-height:1.3;white-space:nowrap;color:var(--body)}
+.token-usage:hover,.token-usage:focus-visible{background:var(--accent-soft);border-color:var(--accent)}
+.usage-key{color:var(--muted);font-size:11px;font-weight:500}
+.token-usage strong{color:var(--ink);font-variant-numeric:tabular-nums;font-weight:650}
+@media(max-width:540px){.token-usage{min-width:0;gap:5px;padding:0 6px}.topbar .project{font-size:11px}.topbar .identity{gap:6px}}
+@media(max-width:420px){.usage-unit{display:none}.token-usage{gap:4px}.topbar .brandmark{width:21px;height:21px}.topbar .project .icon{display:none}}
 
 
 /* Native usage-insights modal: one vertical viewport, no nested card scrollers.

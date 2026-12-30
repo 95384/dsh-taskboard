@@ -246,19 +246,21 @@ const usageMeter = (() => {
     if(next===signature)return;
     signature=next;
     const status=u?.status||'unavailable', usable=status!=='unavailable';
-    const periods=[u?.today,u?.total].map(b=>usable&&integer(b?.totalTokens)?b:null);
-    const [today,total]=periods;
-    const limited=status==='partial'||periods.some(b=>b&&(b.missingCalls>0||b.incompleteCalls>0));
-    const badge=!usable?'暂不可用':status==='loading'?'统计中':limited?'部分':!total?'未报告':'';
-    line('usage-today',format(today?.totalTokens,true));line('usage-total',format(total?.totalTokens,true));
-    line('usage-input',format(total?.inputTokens,true));line('usage-output',format(total?.outputTokens,true));
-    for(const [id,n] of [['usage-today',today?.totalTokens],['usage-total',total?.totalTokens],
-      ['usage-input',total?.inputTokens],['usage-output',total?.outputTokens]]){
-      el(id).title=integer(n)?format(n)+' Token':'用量未报告';
-    }
-    el('usage-extra').hidden=!total;el('usage-health').hidden=!badge;line('usage-health',badge);
-    const summary='Token 用量：今日 '+format(today?.totalTokens)+'，累计 '+format(total?.totalTokens)+(badge?'（'+badge+'）':'');
-    el('token-usage').setAttribute('aria-label',summary+'，查看明细');
+    const today=usable&&integer(u?.today?.totalTokens)?u.today:null,n=today?.totalTokens;
+    const limited=status==='partial'||today&&(today.missingCalls>0||today.incompleteCalls>0);
+    const notes=[];
+    if(!usable)notes.push('暂不可用');
+    else if(status==='loading')notes.push('统计中');
+    else if(limited)notes.push('部分记录');
+    if(today?.missingCalls>0)notes.push('缺失 '+format(today.missingCalls)+' 次用量记录');
+    if(today?.incompleteCalls>0)notes.push(format(today.incompleteCalls)+' 次用量记录不完整');
+    const detail=(integer(n)?format(n)+' Token':'用量未报告')+(notes.length?'（'+notes.join('；')+'）':'');
+    line('usage-today',format(n,true));
+    el('usage-today').title=detail;
+    const summary='Token 用量：今日 '+detail;
+    const button=el('token-usage');
+    button.title=summary;
+    button.setAttribute('aria-label',summary+'，查看明细');
   }
   function schedule(ms) {
     if(!visiblePage()||controller)return;

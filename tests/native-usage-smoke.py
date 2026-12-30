@@ -3,7 +3,7 @@ Set DSH_TEST_CLI to exact @deepseek-ai/dsh/lib/bin.js and CHROMIUM_PATH to Chrom
 python tests/native-usage-smoke.py /path/to/dsh-taskboard-1.0.20.tgz /path/to/dsh-taskboard-1.0.21.tgz
 The optional --prove-old form needs only the v1.0.20 package and checks provider fixtures.
 """
-import json,os,socket,sqlite3,sys,tarfile,tempfile,time,uuid
+import json,os,re,socket,sqlite3,sys,tarfile,tempfile,time,uuid
 from pathlib import Path
 from importlib.util import spec_from_file_location,module_from_spec
 from playwright.sync_api import sync_playwright,expect
@@ -140,7 +140,7 @@ def run(old,new=None):
                         try:verify_subagent(q,base,log,evidence,None)
                         finally:c.close()
                     return
-                assert v(new) in ('1.0.21','1.0.22')
+                assert v(new) in ('1.0.21','1.0.22','1.0.29')
                 # Actual new version is installed into the same isolated profile.
                 u.cli_cmd(cli,ws,env,'plugin','--profile',u.PROFILE,'remove','dsh-taskboard')
                 u.cli_cmd(cli,ws,env,'plugin','--profile',u.PROFILE,'add',str(new))
@@ -177,9 +177,71 @@ def wait_summary(page,keys,missing):
         page.wait_for_timeout(550)
     raise AssertionError(('Actual /usage summary did not converge',expected(keys),missing,latest))
 
-def native_header(board,page,width,height,amount,open_popover=True):
+
+def compact_tokens(n):
+    if n is None:return '—'
+    if n<1000:return str(n)
+    for divisor,unit in ((10**9,'B'),(10**6,'M'),(1000,'k')):
+        if n>=divisor:return f'{n/divisor:.1f}'.rstrip('0').rstrip('.')+unit
+    return str(n)
+
+def assert_today_header(board,today,expected_status=None,exact_display=None):
+    trigger=board.locator('#token-usage');expect(trigger).to_be_visible(timeout=25000)
+    value=board.locator('#usage-today')
+    expect(value).to_have_text(exact_display or compact_tokens(today),timeout=25000)
+    assert not board.locator('#usage-total,#usage-input,#usage-output,#usage-health,#usage-extra,.usage-caret').count()
+    text=trigger.inner_text().strip()
+    assert all(word not in text for word in ('累计','输入','输出','部分','统计中','暂不可用','未报告')),text
+    title=trigger.get_attribute('title') or ''
+    aria=trigger.get_attribute('aria-label') or ''
+    assert '今日' in title and '今日' in aria,(title,aria)
+    if today is not None:
+        for hint in (title,aria):
+            assert str(today) in hint.replace(',',''),(today,title,aria)
+    if expected_status=='partial':
+        assert '部分' in title and '部分' in aria,(title,aria)
+    elif expected_status=='unavailable':
+        assert any(k in title for k in ('不可用','未报告','无法')) and any(k in aria for k in ('不可用','未报告','无法')),(title,aria)
+    geometry=trigger.evaluate('''button=>{
+      const rect=x=>{const r=x.getBoundingClientRect();return {l:r.left,t:r.top,r:r.right,b:r.bottom,w:r.width,h:r.height}};
+      const identity=document.querySelector('.identity'),project=document.querySelector('.project'),num=document.querySelector('#usage-today'),range=document.createRange();
+      range.selectNodeContents(num);const fragments=[...range.getClientRects()].filter(r=>r.width>0&&r.height>0);
+      return {W:innerWidth,button:rect(button),identity:rect(identity),project:rect(project),num:rect(num),
+        text:fragments.map(r=>({l:r.left,r:r.right,t:r.top,b:r.bottom,w:r.width,h:r.height})),
+        doc:document.documentElement.scrollWidth,scrollWidth:num.scrollWidth,clientWidth:num.clientWidth,
+        title:button.title,aria:button.getAttribute('aria-label')};
+    }''')
+    b=geometry['button'];a=geometry['identity'];p=geometry['project'];t=geometry['text']
+    assert b['l']>=-1 and b['r']<=geometry['W']+1 and geometry['doc']<=geometry['W']+1,geometry
+    # Always on the right, immediately before the project group on the
+    # native top bar. Very narrow viewports may compress or wrap other labels.
+    assert b['r']<=p['l']+1 and p['r']<=geometry['W']+1,geometry
+    assert b['l']>=a['r']-1 or b['t']>=a['b']-1,geometry
+    assert p['l']-b['r']<=20 and abs((p['t']+p['b'])/2-(b['t']+b['b'])/2)<=2,geometry
+    assert len(t)==1 and t[0]['w']>0 and t[0]['l']>=b['l']-1 and t[0]['r']<=b['r']+1 and t[0]['t']>=b['t']-1 and t[0]['b']<=b['b']+1,geometry
+    if geometry['W']>=760:
+        assert 106<=b['w']<=126 and 28<=b['h']<=36,geometry
+    else:assert b['w']>0 and b['w']<=126 and 28<=b['h']<=36,geometry
+    return geometry
+
+def assert_usage_value(board,total,today):
+    if board.locator('#usage-total').count():
+        expect(board.locator('#usage-total')).to_have_text(str(total),timeout=25000)
+        if today is not None:expect(board.locator('#usage-today')).to_have_text(str(today),timeout=25000)
+    else:assert_today_header(board,today)
+
+
+def native_header(board,page,width,height,amount,open_popover=True,today=None):
     page.set_viewport_size({'width':width,'height':height})
     trigger=board.locator('#token-usage');expect(trigger).to_be_visible(timeout=20000)
+    if not board.locator('#usage-total').count():
+        geom=assert_today_header(board,today)
+        if open_popover:
+            trigger.click();pop=board.locator('dialog#token-usage-info[open]');expect(pop).to_be_visible()
+            expect(board.locator('#analytics-today')).to_have_attribute('aria-pressed','true')
+            pop.get_by_role('button',name='关闭用量明细').click()
+        print('PASS: native compact today-only header, actual viewport',width,height,geom,flush=True)
+        return
     expect(board.locator('#usage-total')).to_have_text(str(amount),timeout=20000)
     geom=trigger.evaluate("""node=>{const sel=q=>document.querySelector(q).getBoundingClientRect();
         const a=sel('.identity'),b=node.getBoundingClientRect(),c=sel('.project');
@@ -241,8 +303,8 @@ def verify_new(cli,ws,env,base,port,patch,browser,origin,log,evidence):
             # The official pre-upgrade events were emitted by a prior-day host.
             assert snapshot['today'] is None or snapshot['today']['totalTokens']==0,snapshot
             print('PASS: real prior-day pre-install historical ordinary/linked/fork/unknown calls across two workspaces →',snapshot,flush=True)
-            native_header(board,page,1282,820,163)
-            native_header(board,page,480,740,163)
+            native_header(board,page,1282,820,163,today=(snapshot.get('today') or {}).get('totalTokens'))
+            native_header(board,page,480,740,163,today=(snapshot.get('today') or {}).get('totalTokens'))
             page.set_viewport_size({'width':1282,'height':820})
             stable=n.state(page)['cards'];assert len(stable)==1 and stable[0]['sessionId']==evidence['A'],stable
             assert n.read_calls(log)==before,'Passive loading/UI/aggregation generated a provider call'
@@ -265,8 +327,7 @@ def verify_new(cli,ws,env,base,port,patch,browser,origin,log,evidence):
                 assert got['total']['totalTokens'] in (163,167),got
                 assert got['total']['totalTokens']!=131072,got
             send(page,evidence['B'],'LIVE',log,unfinished)
-            expect(board.locator('#usage-total')).to_have_text('235',timeout=20000)
-            expect(board.locator('#usage-today')).to_have_text('72',timeout=20000)
+            assert_usage_value(board,235,72)
             snap2=wait_summary(page,k+['LIVE'],1)
             verify_bucket(snap2['today'],['LIVE'],0)
             # Explicit zero is a report; it must not count as a missing call.
@@ -276,7 +337,7 @@ def verify_new(cli,ws,env,base,port,patch,browser,origin,log,evidence):
             assert n.state(page)['cards']==stable,'Meter must not mutate board state'
             assert [(c['sessionId'],c['key']) for c in n.read_calls(log)[len(before):]]==[(evidence['B'],'LIVE'),(evidence['B'],'ZERO')]
             assert all(s in d.official_sessions(page) for s in (evidence['A'],evidence['B'],evidence['NONE'],evidence['F']))
-            print('PASS: live native header updated automatically to 235 cumulative / 72 today; explicit zero distinct from unreported call; guest cannot read stats, no spurious model call or card mutation.',flush=True)
+            print('PASS: actual usage endpoint reaches 235 cumulative / 72 today and today header updates automatically; explicit zero distinct from unreported call; guest cannot read stats, no spurious model call or card mutation.',flush=True)
         finally:ctx.close()
     with n.boot(cli,ws,env,base,port,patch) as login:
         ctx,page,board=d.open_board(browser,origin,login)
@@ -284,7 +345,7 @@ def verify_new(cli,ws,env,base,port,patch,browser,origin,log,evidence):
             again=wait_summary(page,k+['LIVE','ZERO'],1)
             verify_bucket(again['total'],k+['LIVE','ZERO'],1)
             verify_bucket(again['today'],['LIVE','ZERO'],0)
-            expect(board.locator('#usage-total')).to_have_text('235',timeout=20000)
+            assert_usage_value(board,235,72)
             assert len(n.read_calls(log))==len(before)+2
             assert again['total']==fin['total'] and again['today']==fin['today'],(again,fin)
             print('PASS: actual DSH process restart preserved exactly-once counts, current-day scope, old task/session and 7 model calls so far (all local fixture).',flush=True)

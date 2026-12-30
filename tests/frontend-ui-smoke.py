@@ -539,7 +539,6 @@ def run(top,url):
     expect(q('#analytics-heatmap [data-day="2026-03-12"]')).to_have_attribute("data-status","unknown")
     expect(q('#analytics-heatmap [data-day="2026-10-11"]')).to_have_attribute("title","2026-10-11：1B Token（1,000,000,000）")
     expect(q("#analytics-composition .chart-center strong")).to_have_attribute("title","34,567 Token")
-    expect(q("#usage-total")).to_have_attribute("title","34,567 Token")
     expect(q('#analytics-heatmap [data-day="2026-12-31"]')).to_have_attribute("tabindex","0")
     cell=q('#analytics-heatmap [data-day="2026-03-10"]')
     cell.hover();expect(q("#analytics-heat-detail")).to_contain_text("123 Token")
@@ -547,17 +546,38 @@ def run(top,url):
     expect(q('#analytics-heatmap [data-day="2026-03-11"]')).to_be_focused()
     expect(q("#analytics-heat-detail")).to_contain_text("未知")
 
-    expect(q("#usage-today")).to_have_text("163");expect(q("#usage-total")).to_have_text("34.6k")
-    expect(q("#usage-input")).to_have_text("30.6k");expect(q("#usage-output")).to_have_text("4k")
+    meter=q("#token-usage");today_value=q("#usage-today")
+    removed_header="#usage-total,#usage-input,#usage-output,#usage-health,#usage-extra,.usage-caret"
+    def assert_meter_text(value,detail,timeout=5000):
+        expect(today_value).to_have_text(value,timeout=timeout)
+        expect(today_value).to_have_attribute("title",detail,timeout=timeout)
+        expect(meter).to_have_attribute("title","Token 用量：今日 "+detail,timeout=timeout)
+        expect(meter).to_have_attribute("aria-label","Token 用量：今日 "+detail+"，查看明细",timeout=timeout)
+        assert not q(removed_header).count()
+        # No persistent badges, extra values, or unwanted status beside the number.
+        assert meter.evaluate("e=>e.childElementCount===2&&e.firstElementChild.className==='usage-key'&&e.lastElementChild.id==='usage-today'")
+    def assert_meter_geometry(w):
+        boxes=[q(x).bounding_box() for x in [".topbar .identity","#token-usage",".topbar .project"]]
+        left,middle,right=boxes
+        assert left["x"]+left["width"]<=middle["x"]+1 and middle["x"]+middle["width"]<=right["x"]+1,boxes
+        assert max(b["y"]+b["height"]/2 for b in boxes)-min(b["y"]+b["height"]/2 for b in boxes)<2,boxes
+        gap=right["x"]-(middle["x"]+middle["width"])
+        assert 5<=gap<=13 and abs(middle["height"]-32)<=1,boxes
+        if w>=760:assert 116<=middle["width"]<=150,boxes
+        else:assert 35<=middle["width"]<=145,boxes
+        assert meter.evaluate("""e=>{
+          const r=e.getBoundingClientRect(),x=e.lastElementChild.getBoundingClientRect(),s=getComputedStyle(e);
+          return e.scrollWidth<=e.clientWidth+1&&x.left>=r.left+1&&x.right<=r.right-1&&
+            x.top>=r.top+1&&x.bottom<=r.bottom-1&&s.borderTopWidth==='1px'&&s.backgroundColor!=='rgba(0, 0, 0, 0)'
+        }"""),boxes
+        assert q(".topbar").evaluate("e=>e.scrollWidth<=e.clientWidth+1"),boxes
+    assert_meter_text("163","163 Token")
     if environ.get("DSH_TEST_ANALYTICS_SCREENSHOT"):
         top.set_viewport_size({"width":1440,"height":1032})
         q("#token-usage-info .analytics-body").evaluate("e=>e.scrollTop=0")
         q("#token-usage-info").screenshot(path=environ["DSH_TEST_ANALYTICS_SCREENSHOT"])
 
-    expect(q("#usage-total")).to_have_attribute("title","34,567 Token")
-    expect(q("#usage-today")).to_have_attribute("title","163 Token")
-    expect(q("#usage-input")).to_have_attribute("title","30,567 Token")
-    expect(q("#usage-output")).to_have_attribute("title","4,000 Token")
+    assert_meter_text("163","163 Token")
     rank_kinds=("projects","skills","tools","commands")
     def rankings_geometry():
         return q("#token-usage-info").evaluate("""d=>{
@@ -594,12 +614,8 @@ def run(top,url):
     for kind in rank_kinds:expect(q("#analytics-"+kind+" .analytics-rank-row")).to_have_count(len(saved_rankings[kind])+40,timeout=12000)
     for w,h in [(1920,1032),(1282,820),(760,420),(620,640),(360,440)]:
         top.set_viewport_size({"width":w,"height":h});assert_full_height()
-        boxes=[q(x).bounding_box() for x in [".topbar .identity","#token-usage",".topbar .project"]]
-        left,middle,right=boxes
-        assert left["x"]+left["width"]<=middle["x"]+1 and middle["x"]+middle["width"]<=right["x"]+1,boxes
-        assert max(b["y"]+b["height"]/2 for b in boxes)-min(b["y"]+b["height"]/2 for b in boxes)<2,boxes
+        assert_meter_geometry(w)
         assert q("#token-usage-info").evaluate("e=>e.scrollWidth<=e.clientWidth+1")
-        assert q("#token-usage").evaluate("e=>e.scrollWidth<=e.clientWidth+1")
         geo=q("#token-usage-info").evaluate("""d=>{
           const body=d.querySelector('.analytics-body'), cards=[...d.querySelectorAll('.analytics-main-grid>.analytics-card,.analytics-rank-grid>.analytics-card')];
           const grid=d.querySelector('.analytics-heat-scroll');
@@ -697,20 +713,20 @@ def run(top,url):
     expect(q('#analytics-heatmap [data-day="2026-10-11"]')).to_have_attribute("title","2026-10-11：1B Token（1,000,000,000）")
     q('#analytics-heatmap [data-day="2026-10-11"]').hover()
     expect(q("#analytics-heat-detail")).to_contain_text("1B Token")
-    expect(q("#usage-total")).to_have_text("34.6k")
+    assert_meter_text("163","163 Token")
     # A network error cannot claim old days are known. The independent
     # compact meter may itself have restarted a scan during that outage;
     # its loading flag must not resurrect analysis loading after a failed GET.
     usage.update(status="loading",today=None,total=None,sessions={"total":3,"scanned":0,"unavailable":0})
-    expect(q("#usage-health")).to_have_text("统计中",timeout=7000)
+    assert_meter_text("—","用量未报告（统计中）",timeout=7000)
     analytics_down[0]=True
     expect(q('#analytics-heatmap [data-day="2026-10-11"]')).to_have_attribute("data-status","unknown",timeout=12000)
     expect(q("#analytics-composition .chart-center strong")).to_have_text("—")
     no_analysis_loader()
     assert set(q("#analytics-heatmap .heat-day").evaluate_all("(els)=>els.map(e=>e.dataset.status)"))=={"unknown"}
-    expect(q("#usage-health")).to_have_text("统计中")
+    assert_meter_text("—","用量未报告（统计中）")
     usage.update(status="ready",today=usage_day.copy(),total=usage_total.copy(),sessions={"total":3,"scanned":3,"unavailable":0})
-    expect(q("#usage-total")).to_have_text("34.6k",timeout=7000)
+    assert_meter_text("163","163 Token",timeout=7000)
     no_analysis_loader()
     top.keyboard.press("Escape");expect(q("#token-usage-info")).to_be_hidden();expect(q("#token-usage")).to_be_focused()
     # Reopen immediately rather than waiting out network-failure backoff.
@@ -737,44 +753,55 @@ def run(top,url):
     top.keyboard.press("Escape");expect(q("#token-usage-info")).to_be_hidden()
     closed_reads=len(analytics_reads);top.wait_for_timeout(3400);assert len(analytics_reads)==closed_reads,"Closed modal must stop analytics polling"
     print("PASS: analytics 200 detail-unavailable retains exact known/partial daily cells; transport failure resets activity to unknown while independent usage still works.",flush=True)
-    print("PASS: removed all four visible analysis notes/speed, preserves title/ARIA including partial; one-line full duration 48m 16s / 109h 49m / 1000h 16m / unknown, 1920/1282/narrow fits. Streamlined modal, no old metadata/table DOM, heatmap first, today default on every open, preserves explicit cumulative through refresh, no loading bar in any host state, only nonzero heat legend, 1920/1282/760/620/360 geometry, independent failure, exact compact usage unchanged, six charts/ranks, 365-day heatmap keyboard/hover, retained focus/position, no writes.",flush=True)
+    print("PASS: removed all four visible analysis notes/speed, preserves title/ARIA including partial; one-line full duration 48m 16s / 109h 49m / 1000h 16m / unknown, 1920/1282/narrow fits. Streamlined modal, no old metadata/table DOM, heatmap first, today default on every open, preserves explicit cumulative through refresh, no loading bar in any host state, only nonzero heat legend, 1920/1282/760/620/360 geometry, independent failure, exact today-only compact usage, six charts/ranks, 365-day heatmap keyboard/hover, retained focus/position, no writes.",flush=True)
     top.set_viewport_size({"width":1200,"height":740})
     q("#search").focus();page.evaluate("window.__originalMeterCard=document.querySelector('.card')")
     usage.update(status="partial");usage["total"].update(missingCalls=1,cacheReadIncomplete=1,cacheReadTokens=0,unclassifiedCacheTokens=560)
     # No special signal: consume the metering timer while the normal state stays unchanged.
-    expect(q("#usage-health")).to_have_text("部分",timeout=6000)
+    assert_meter_text("163","163 Token（部分记录）",timeout=6000)
     expect(q("#search")).to_be_focused();assert page.evaluate("window.__originalMeterCard===document.querySelector('.card')")
     q("#token-usage").click();expect(q("#analytics-composition-heading")).to_have_attribute("title",re.compile("部分统计不完整"),timeout=8000)
     expect(q("#analytics-today")).to_have_attribute("aria-pressed","true")
     q("#analytics-total").click()
     expect(q("#analytics-composition-heading")).to_have_attribute("title",re.compile("缺失 1 次用量记录"))
     no_analysis_loader()
-    expect(q("#usage-total")).to_have_attribute("title","34,567 Token")
-    usage.update(today=None,total=None);expect(q("#usage-total")).to_have_text("—",timeout=6000)
-    expect(q("#usage-today")).to_have_text("—");expect(q("#usage-total")).to_have_attribute("title","用量未报告")
+    assert_meter_text("163","163 Token（部分记录）")
+    usage["today"].update(missingCalls=1,incompleteCalls=2)
+    assert_meter_text("163","163 Token（部分记录；缺失 1 次用量记录；2 次用量记录不完整）",timeout=6000)
+    usage.update(status="ready",today=None,total=usage_total.copy())
+    assert_meter_text("—","用量未报告",timeout=6000)
     no_analysis_loader()
-    usage_down[0]=True;expect(q("#usage-health")).to_have_text("暂不可用",timeout=7000)
+    usage_down[0]=True;assert_meter_text("—","用量未报告（暂不可用）",timeout=7000)
     expect(q("#new")).to_be_enabled();expect(q("#page-error")).to_be_hidden()
     usage_down[0]=False;usage.update(status="ready",today=usage_day.copy(),total=usage_total.copy())
-    expect(q("#usage-today")).to_have_text("163",timeout=7800);expect(q("#usage-health")).to_be_hidden()
+    assert_meter_text("163","163 Token",timeout=7800)
     top.keyboard.press("Escape");expect(q("#token-usage-info")).to_be_hidden();assert not writes and not executions
     # Exact decimal engineering suffixes, independent of UI locale, including
     # rounding from 999,999 to 1M instead of displaying 1000k.
-    usage["today"].update(totalTokens=999)
-    usage["total"].update(totalTokens=1000000,inputTokens=999999,outputTokens=1)
-    expect(q("#usage-today")).to_have_text("999",timeout=6800)
-    expect(q("#usage-total")).to_have_text("1M")
-    expect(q("#usage-input")).to_have_text("1M")
-    expect(q("#usage-input")).to_have_attribute("title","999,999 Token")
-    usage["total"].update(totalTokens=1000000000,inputTokens=999999000,outputTokens=1000)
-    expect(q("#usage-total")).to_have_text("1B",timeout=6800)
-    expect(q("#usage-output")).to_have_text("1k")
-    expect(q("#usage-total")).to_have_attribute("title","1,000,000,000 Token")
-    expect(q("#token-usage")).to_have_attribute("aria-label","Token 用量：今日 999，累计 1,000,000,000，查看明细")
+    for amount,compact,exact in [(0,"0","0"),(999,"999","999"),(1000,"1k","1,000"),(999999,"1M","999,999"),(70200000,"70.2M","70,200,000"),(1000000000,"1B","1,000,000,000")]:
+        usage["today"].update(totalTokens=amount)
+        usage["total"].update(totalTokens=9000000000,inputTokens=8999999000,outputTokens=1000)
+        assert_meter_text(compact,exact+" Token",timeout=6800)
+        if amount==70200000:
+            for w,h in [(1920,1032),(1282,820),(760,420),(620,640),(360,440)]:
+                top.set_viewport_size({"width":w,"height":h});assert_full_height();assert_meter_geometry(w)
+                # The number remains fully visible even with the compact label.
+                assert today_value.is_visible()
+                if w>=620:expect(meter.locator(".usage-unit")).to_be_visible()
+                else:expect(meter.locator(".usage-unit")).to_be_hidden()
+                if environ.get("DSH_TEST_ANALYTICS_SCREENSHOT") and w in (1282,360):
+                    destination=Path(environ["DSH_TEST_ANALYTICS_SCREENSHOT"])
+                    q(".topbar").screenshot(path=str(destination.with_name(destination.stem+"-meter-%d.png"%w)))
+            top.set_viewport_size({"width":1200,"height":740})
     usage.update(today=usage_day.copy(),total=usage_total.copy())
-    expect(q("#usage-total")).to_have_text("34.6k",timeout=6800)
-    print("PASS: k/M/B decade thresholds, rounding and exact hover/accessible totals; no 万/亿 units.",flush=True)
-    print("PASS: passive Token header, exact today/all-time hover, incomplete/unknown/404 and recovery; 1282x820/760x420/360x440 geometry; no card redraw, lost focus or sends.",flush=True)
+    assert_meter_text("163","163 Token",timeout=6800)
+    # Changes to the unrelated all-time bucket must not alter the compact today button.
+    usage["total"].update(totalTokens=10000000001)
+    prior=len(usage_reads);top.wait_for_timeout(2300);assert len(usage_reads)>prior
+    assert_meter_text("163","163 Token")
+    usage.update(total=usage_total.copy())
+    assert not writes and not executions and not errors,errors
+    print("PASS: today-only outlined 116×32 header button adjacent to project label at 1920/1282/760/620/360; 0 vs unreported, k/M/B rounding, exact today title/ARIA and state without badges, partial/missing/404 recovery, keyboard/mouse modal entry; no card redraw, lost focus or sends.",flush=True)
     if environ.get("DSH_TEST_ANALYTICS_ONLY")=="1":return
     # Four lanes: every dashed placeholder is exactly the same height as a
     # collapsed short or long card, including the inline create action.
@@ -892,7 +919,7 @@ def run(top,url):
     page.evaluate("()=>{delete document.visibilityState;document.dispatchEvent(new Event('visibilitychange'));}")
     assert page.evaluate("document.visibilityState")=="visible"
     wait_poll(hidden_reads,timeout=1.2)
-    expect(q("#usage-total")).to_have_text("34.6k");assert len(usage_reads)>hidden_usage
+    expect(q("#usage-today")).to_have_text("163");assert len(usage_reads)>hidden_usage
     expect(q('.card[data-id=hidden-external]')).to_have_count(1,timeout=2000)
     assert len(writes)==before_layout_writes and not executions
     state["A"].clear();top.set_viewport_size({"width":1200,"height":740})
