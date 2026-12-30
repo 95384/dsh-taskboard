@@ -1080,13 +1080,38 @@ def acceptance(browser,origin,login,log):
         # Dragging review→doing opens feedback; the underlying card, original
         # session, old attempt and status do not change before a send.
         expect(board.locator('#new')).to_be_enabled()
-        expanded_drag=expand(board,detailtitle)
-        expanded_drag.drag_to(board.locator('.lane[data-status="doing"]'))
-        expect(board.locator('#detail')).to_be_visible()
-        expect(board.locator('#detail-feedback')).to_be_focused()
-        assert card_of(page,detailtitle)['status']=='review'
-        assert read_calls(log)==initial_rework_calls
-        expect(board.locator('#feedback-send')).to_be_disabled()
+        before_drag=card_of(page,detailtitle)
+        drag_writes=[]
+        def record_drag_write(request):
+            if request.method in ('POST','PUT','PATCH','DELETE') and '/studio-taskboard-api/' in request.url:
+                drag_writes.append((request.method,urlsplit(request.url).path))
+        page.on('request',record_drag_write)
+        try:
+            def drag_review_to_doing():
+                expand(board,detailtitle).drag_to(board.locator('.lane[data-status="doing"]'))
+                expect(board.locator('#detail')).to_be_visible()
+                expect(board.locator('#detail-feedback')).to_be_focused()
+                expect(board.locator('#feedback-send')).to_be_disabled()
+            drag_review_to_doing()
+            board.locator('#detail-feedback').fill('   ')
+            expect(board.locator('#feedback-send')).to_be_disabled()
+            board.locator('#detail-feedback').fill('Unsaved feedback must never reach this session.')
+            board.locator('#detail-close').click()
+            expect(board.locator('#confirm')).to_be_visible()
+            board.locator('#confirm-no').click()
+            expect(board.locator('#detail-feedback')).to_have_value('Unsaved feedback must never reach this session.')
+            board.locator('#detail-close').click()
+            board.locator('#confirm-yes').click()
+            expect(board.locator('#detail')).not_to_be_visible()
+            after_discard=card_of(page,detailtitle)
+            assert all(after_discard[k]==before_drag[k] for k in ('version','status','execution','sessionId','comments','history'))
+            assert after_discard['status']=='review' and read_calls(log)==initial_rework_calls
+            drag_review_to_doing()
+            expect(board.locator('#detail-feedback')).to_have_value('')
+            assert not drag_writes,drag_writes
+            print('PASS: review→doing drag, whitespace, cancel, discard and re-open focus create zero mutation requests/model calls and preserve review/version/session/attempt/history.',flush=True)
+        finally:
+            page.remove_listener('request',record_drag_write)
         # No title, original description, or prompt metadata is included.
         # Leading/trailing whitespace and a blank line must remain exact.
         feedback='  Please revise the wording; remove needless repetition.\n\n**Preserve the original facts.** [Plain link](https://example.invalid/human-link) <b>literal</b>  '

@@ -255,3 +255,19 @@ test('official Desktop credential admits a streamed invalidation after commit; m
     clearTimeout(deadline);controller.abort();try{await reader?.cancel();}catch{}watch?.close();
   }
 });
+
+test('official private Desktop forwarding can read owner usage, rejects guest, forged credentials and cross-origin reads',async t=>{
+  let reads=0;
+  const value={scope:'retained-profile-sessions',status:'ready',today:{totalTokens:17},total:{totalTokens:17}};
+  const {origin,store,privateCredential}=await setup(t,'desktop',(ctx,boardStore)=>
+    boardHandler(ctx,boardStore,undefined,null,{read(){reads++;return value;}}));
+  const target=API+'/usage';
+  assert.ok([401,403].includes((await http(origin,target)).status));
+  assert.ok([401,403].includes((await http(origin,target,'GET',undefined,{cookie:'dsh-desktop-session='+randomBytes(32).toString('base64url')})).status));
+  assert.equal((await http(origin,target,'GET',undefined,{cookie:privateCredential,origin:'https://foreign.invalid'})).status,403);
+  assert.equal((await http(origin,target,'GET',undefined,{cookie:privateCredential,'sec-fetch-site':'cross-site'})).status,403);
+  assert.equal(reads,0);
+  const allowed=await forward(origin,privateCredential,target,'GET',undefined,{origin:'dsh-app://app','sec-fetch-site':'same-origin'});
+  assert.equal(allowed.status,200);assert.deepEqual(allowed.data,value);assert.equal(reads,1);
+  assert.deepEqual(store.listAll(),[]);
+});

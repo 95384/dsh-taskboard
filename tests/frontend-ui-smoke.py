@@ -30,6 +30,12 @@ def run(top,url):
     state={"A":[],"B":[],"O":[]}
     sessions={"A":"a-session","B":"b-session"}
     writes=[]; executions=[]; reworks=[]; errors=[]; opens=[]; failure={"rework":None,"bridge":None,"checklist":None,"state":None,"delete":None};bridge_errors=[];reads=[0]
+    usage_fields={"reportedCalls":1,"missingCalls":0,"incompleteCalls":0,"cacheReadIncomplete":0,"cacheWriteIncomplete":0,"unclassifiedCacheTokens":0}
+    usage_day={**usage_fields,"totalTokens":163,"inputTokens":133,"outputTokens":30,"uncachedInputTokens":70,"cacheReadTokens":60,"cacheWriteTokens":3}
+    usage_total={**usage_fields,"totalTokens":34567,"inputTokens":30567,"outputTokens":4000,"uncachedInputTokens":30000,"cacheReadTokens":560,"cacheWriteTokens":7}
+    usage={"scope":"retained-profile-sessions","status":"ready","today":usage_day.copy(),"total":usage_total.copy(),
+           "day":"2026-12-31","timezone":"Asia/Shanghai","sessions":{"total":3,"scanned":3,"unavailable":0}}
+    usage_reads=[];usage_down=[False]
     top.on("pageerror",lambda exc: errors.append(str(exc)))
     def card(wid,cid,**values):
         return {"id":cid,"workspaceId":wid,"workspaceTitle":projects.get(wid,"已移除项目"),
@@ -44,6 +50,11 @@ def run(top,url):
     def api(route):
         req=route.request;u=urlparse(req.url);m=req.method
         if m=="GET":
+            if u.path.endswith("/usage"):
+                assert not u.query and req.method=="GET"
+                usage_reads.append(time.monotonic())
+                if usage_down[0]: route.fulfill(status=404,json={"error":"usage temporarily missing"});return
+                route.fulfill(json=usage);return
             if u.path.endswith("/watch"):
                 # The fixture intentionally omits streaming transport to verify
                 # the periodic conditional GET fallback independently.
@@ -211,6 +222,43 @@ def run(top,url):
     assert boxes[0]["x"] < boxes[1]["x"]
     assert q("#lanes").bounding_box()["y"] < 140, "Removed hero must not leave excess blank space"
     expect(q("#app select#workspace")).to_have_count(0)
+    # Header meter: local retained sessions, not a context-window estimate.
+    # Polling it must not dirty cards, move focus or add a single write.
+    q("#token-usage").focus();top.keyboard.press("Enter")
+    expect(q("#token-usage-info")).to_be_visible()
+    expect(q("#usage-scope")).to_contain_text("Asia/Shanghai")
+    expect(q("#usage-today")).to_have_text("163");expect(q("#usage-total")).to_have_text("3.5万")
+    expect(q("#usage-input")).to_have_text("3.1万");expect(q("#usage-output")).to_have_text("4,000")
+    def metric(label):
+        return q("#usage-metrics tr").filter(has=page.get_by_role("rowheader",name=label,exact=True)).locator("td")
+    assert metric("总 Token").all_text_contents()==["163","34,567"]
+    assert metric("输入（含缓存）").all_text_contents()==["133","30,567"]
+    assert metric("缓存读取").all_text_contents()==["60","560"] and metric("缓存写入").all_text_contents()==["3","7"]
+    for w,h in [(1282,820),(760,420),(360,440)]:
+        top.set_viewport_size({"width":w,"height":h});assert_full_height()
+        boxes=[q(x).bounding_box() for x in [".topbar .identity","#token-usage",".topbar .project"]]
+        left,middle,right=boxes
+        assert left["x"]+left["width"]<=middle["x"]+1 and middle["x"]+middle["width"]<=right["x"]+1,boxes
+        assert max(b["y"]+b["height"]/2 for b in boxes)-min(b["y"]+b["height"]/2 for b in boxes)<2,boxes
+        assert q("#token-usage-info").evaluate("e=>e.scrollWidth<=e.clientWidth+1")
+        assert q("#token-usage").evaluate("e=>e.scrollWidth<=e.clientWidth+1")
+    top.keyboard.press("Escape");expect(q("#token-usage-info")).to_be_hidden()
+    top.set_viewport_size({"width":1200,"height":740})
+    q("#search").focus();page.evaluate("window.__originalMeterCard=document.querySelector('.card')")
+    usage.update(status="partial");usage["total"].update(missingCalls=1,cacheReadIncomplete=1,cacheReadTokens=0,unclassifiedCacheTokens=560)
+    # No special signal: consume the metering timer while the normal state stays unchanged.
+    expect(q("#usage-health")).to_have_text("部分",timeout=6000)
+    expect(q("#search")).to_be_focused();assert page.evaluate("window.__originalMeterCard===document.querySelector('.card')")
+    q("#token-usage").click();expect(q("#usage-note")).to_contain_text("可能不完整")
+    assert metric("缓存读取").all_text_contents()==["60","—"] and metric("缓存未细分").all_text_contents()==["0","560"]
+    usage.update(today=None,total=None);expect(q("#usage-total")).to_have_text("—",timeout=6000)
+    expect(q("#usage-today")).to_have_text("—");expect(q("#usage-breakdown")).to_be_hidden()
+    usage_down[0]=True;expect(q("#usage-health")).to_have_text("暂不可用",timeout=7000)
+    expect(q("#new")).to_be_enabled();expect(q("#page-error")).to_be_hidden()
+    usage_down[0]=False;usage.update(status="ready",today=usage_day.copy(),total=usage_total.copy())
+    expect(q("#usage-today")).to_have_text("163",timeout=7800);expect(q("#usage-health")).to_be_hidden()
+    top.keyboard.press("Escape");expect(q("#token-usage-info")).to_be_hidden();assert not writes and not executions
+    print("PASS: passive Token header, exact today/all-time/cache popover, incomplete/unknown/404 and recovery; 1282x820/760x420/360x440 geometry; no card redraw, lost focus or sends.",flush=True)
     # Four lanes: every dashed placeholder is exactly the same height as a
     # collapsed short or long card, including the inline create action.
     long_title="非常长的任务标题"+"超长文本"*30
@@ -316,16 +364,18 @@ def run(top,url):
     assert page.evaluate("document.visibilityState")=="hidden"
     # Drain callback(s) already in transit when the document became hidden.
     top.wait_for_timeout(150)
-    hidden_reads=reads[0]
+    hidden_reads=reads[0]; hidden_usage=len(usage_reads)
     state["A"].append(card("A","hidden-external",title="隐藏时外部新增任务",status="doing"))
     page.evaluate("()=>{window.dispatchEvent(new Event('focus'));window.dispatchEvent(new Event('online'));}")
     top.wait_for_timeout(2600)
     assert reads[0]==hidden_reads,"Hidden board must suspend state GETs"
+    assert len(usage_reads)==hidden_usage,"Hidden board must suspend usage GETs"
     assert q('.card[data-id=hidden-external]').count()==0
     assert len(writes)==before_layout_writes and not executions
     page.evaluate("()=>{delete document.visibilityState;document.dispatchEvent(new Event('visibilitychange'));}")
     assert page.evaluate("document.visibilityState")=="visible"
     wait_poll(hidden_reads,timeout=1.2)
+    expect(q("#usage-total")).to_have_text("3.5万");assert len(usage_reads)>hidden_usage
     expect(q('.card[data-id=hidden-external]')).to_have_count(1,timeout=2000)
     assert len(writes)==before_layout_writes and not executions
     state["A"].clear();top.set_viewport_size({"width":1200,"height":740})

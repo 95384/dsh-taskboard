@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { BoardStore } from './store.mjs';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { BoardExecution } from './execution.mjs';
+import { UsageMonitor, unavailableUsage } from './usage-monitor.mjs';
 export const name='dsh-taskboard';
 const SUPPORTED_DSH = new Set(['0.4.0-rc.1','0.4.0-rc.2']);
 const LEGACY_PACKAGE='dsh-taskboard-studio';
@@ -128,7 +129,7 @@ export function createBoardWatch(store){
     close(){if(closed)return;closed=true;unsubscribe();for(const item of [...peers])item.close();},
   };
 }
-export function boardHandler(ctx,store,execution=new BoardExecution(ctx,store),watch=null){
+export function boardHandler(ctx,store,execution=new BoardExecution(ctx,store),watch=null,usage=null){
   return async(req,res,peer)=>{
     try {
       const origin=localOrigin(ctx,req);
@@ -145,6 +146,16 @@ export function boardHandler(ctx,store,execution=new BoardExecution(ctx,store),w
           throw error(403,'实时通知仅允许来自本实例页面。');
         if(!watch)throw error(503,'实时通知暂不可用。');
         return watch.open(req,res,peer);
+      }
+      if(p==='/studio-taskboard-api/usage'){
+        if(req.method!=='GET')throw error(405,'仅支持读取 Token 用量。');
+        if((req.headers.origin!==undefined&&req.headers.origin!==origin)||
+          (req.headers['sec-fetch-site']!==undefined&&req.headers['sec-fetch-site']!=='same-origin'))
+          throw error(403,'Token 用量仅允许来自本实例页面。');
+        // Independent of workspace selection and card revisions. A failed
+        // optional usage meter must never block ordinary task operations.
+        try{return json(res,200,usage?usage.read():unavailableUsage());}
+        catch{return json(res,200,unavailableUsage());}
       }
       if(p==='/studio-taskboard-api/state'&&req.method==='GET'){
         await execution.synchronize(wid);
@@ -263,9 +274,9 @@ export async function apply(ctx){
   if((await lstat(dir)).isSymbolicLink()||await realpath(dir)!==dir)throw Error('看板数据路径不能是符号链接。');
   // A package reinstall must retain the existing database.
   const store=new BoardStore(dir);
-  const execution=new BoardExecution(ctx,store),watch=createBoardWatch(store);
-  ctx.effect(()=>()=>{watch.close();execution.close();store.close();},'studio: execution and database');
-  ctx.effect(()=>ctx.webServer.register({kind:'prefix',path:'/studio-taskboard-api',auth:'required',handler:boardHandler(ctx,store,execution,watch)}),'studio: owner API');
+  const execution=new BoardExecution(ctx,store),watch=createBoardWatch(store),usage=new UsageMonitor(ctx,dir);
+  ctx.effect(()=>()=>{usage.close();watch.close();execution.close();store.close();},'studio: execution and database');
+  ctx.effect(()=>ctx.webServer.register({kind:'prefix',path:'/studio-taskboard-api',auth:'required',handler:boardHandler(ctx,store,execution,watch,usage)}),'studio: owner API');
   ctx.effect(()=>ctx.webServer.register({kind:'prefix',path:'/studio-taskboard',auth:'required',handler:async(req,res,peer)=>{
     if(!owned(peer)||!localOrigin(ctx,req))return json(res,403,{error:'任务看板只允许通过本机回环地址访问'});
     if(!['GET','HEAD'].includes(req.method))return json(res,405,{error:'仅支持读取'});
@@ -279,6 +290,8 @@ export async function apply(ctx){
   ctx.on('session/event',(session,event)=>{
     try{execution.onSessionEvent(session,event);}catch{/* a stale observer must not interrupt DSH */}
   },{global:true});
+  ctx.on('session/created',()=>usage.noteLifecycle(),{global:true});
+  ctx.on('session/disposed',()=>usage.noteLifecycle(),{global:true});
   ctx.on('agent/inbox/claimed',payload=>{try{execution.onClaim(payload);}catch{}},{global:true});
   ctx.on('agent/inbox/discarded',payload=>{try{execution.onDiscard(payload);}catch{}},{global:true});
   ctx.on('agent/paused',payload=>{try{execution.onPause(payload);}catch{}},{global:true});

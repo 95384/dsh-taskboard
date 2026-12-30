@@ -347,3 +347,29 @@ test('only the two explicitly supported host releases pass the exact runtime gat
   await assert.rejects(apply(ctx),/仅支持已验证的 DSH 0.4.0-rc.1 和 0.4.0-rc.2/);
  }
 });
+
+test('Token usage is independent owner-local GET only; workspace and card/execution state are not read or mutated',async t=>{
+ const store=setup(t), origin='http://127.0.0.1:4317', owner={principal:{kind:'owner'},signal:new AbortController().signal};
+ let reads=0;
+ const ctx={logger:{warn(){}},webServer:{getOrigin:()=>origin},get workspaceRegistry(){assert.fail('usage must not enumerate board projects');}};
+ const execution={synchronize(){assert.fail('usage must not synchronize execution');}};
+ const value={scope:'retained-profile-sessions',status:'loading',today:null,total:null};
+ const run=boardHandler(ctx,store,execution,null,{read(){reads++;return value;}});
+ const headers={host:'127.0.0.1:4317'};
+ async function invoke(peer=owner,h=headers,method='GET',suffix='?workspace=ignored'){
+  let result;
+  await run({url:'/studio-taskboard-api/usage'+suffix,method,headers:h},
+   {writeHead(status){result={status};},end(body){result.data=JSON.parse(body);}},peer);
+  return result;
+ }
+ assert.equal((await invoke(null)).status,403);
+ assert.equal((await invoke(owner,{host:'evil.invalid:4317'})).status,403);
+ assert.equal((await invoke(owner,{...headers,origin:'https://foreign.invalid'})).status,403);
+ assert.equal((await invoke(owner,{...headers,'sec-fetch-site':'cross-site'})).status,403);
+ assert.equal((await invoke(owner,headers,'POST')).status,405);
+ assert.equal(reads,0);
+ assert.deepEqual(await invoke(),{status:200,data:value});
+ assert.deepEqual(await invoke(owner,{...headers,'sec-fetch-site':'same-origin'}),{status:200,data:value});
+ assert.equal(reads,2);
+ assert.deepEqual(store.listAll(),[]);
+});

@@ -193,6 +193,85 @@ async function api(path, method = 'GET', body, workspaceId, readOptions) {
   if (result === null && method === 'GET') throw new Error('服务未返回看板数据，请检查连接。');
   return result;
 }
+// Passive owner-only usage. Maintain a separate, single-flight read so that a
+// failed meter cannot disable a task, invalidate a draft or redraw a column.
+const usageMeter = (() => {
+  const exact = new Intl.NumberFormat('zh-CN'), compact = new Intl.NumberFormat('zh-CN',{notation:'compact',maximumFractionDigits:1});
+  const integer = n => Number.isSafeInteger(n) && n >= 0;
+  const format = (n,short=false) => integer(n) ? (short && n>=10000 ? compact : exact).format(n) : '—';
+  const line = (id,text) => { const e=el(id); if(e.textContent!==text)e.textContent=text; };
+  let timer=null, controller=null, signature='', failures=0, lastRead=-Infinity;
+  function display(value) {
+    const u=value?.scope==='retained-profile-sessions' && ['loading','ready','partial','unavailable'].includes(value.status) ? value : null;
+    const next=JSON.stringify(u);
+    if(next===signature)return;
+    signature=next;
+    const status=u?.status||'unavailable', usable=status!=='unavailable';
+    const periods=[u?.today,u?.total].map(b=>usable&&integer(b?.totalTokens)?b:null);
+    const [today,total]=periods,sessions=u?.sessions;
+    const limited=status==='partial'||periods.some(b=>b&&(b.missingCalls>0||b.incompleteCalls>0));
+    const badge=!usable?'暂不可用':status==='loading'?'统计中':limited?'部分':!total?'未报告':'';
+    line('usage-today',format(today?.totalTokens,true));line('usage-total',format(total?.totalTokens,true));
+    line('usage-input',format(total?.inputTokens,true));line('usage-output',format(total?.outputTokens,true));
+    el('usage-extra').hidden=!total;el('usage-health').hidden=!badge;line('usage-health',badge);
+    const summary='Token 用量：今日 '+format(today?.totalTokens)+'，累计 '+format(total?.totalTokens)+(badge?'（'+badge+'）':'');
+    el('token-usage').setAttribute('aria-label',summary+'，查看明细');
+    const date=typeof u?.day==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(u.day)?u.day:'';
+    const zone=typeof u?.timezone==='string'&&u.timezone.length<=80?u.timezone:'';
+    line('usage-scope','本 DSH 配置中所有项目保留的会话（含归档及子会话），不是账号账单。'+(date?'今日：'+date+(zone?'（'+zone+'）':'')+'。':''));
+    const rows=[];
+    function add(label,key,indent=false,missing=null) {
+      const tr=node('tr',indent?'usage-detail':''), th=node('th','',label);th.scope='row';tr.append(th);
+      for(const b of periods){
+        const v=b?.[key], incomplete=missing&&b?.[missing]>0;
+        tr.append(node('td','',incomplete&&v===0?'—':format(v)+(incomplete&&integer(v)?'（部分）':'')));
+      }
+      rows.push(tr);
+    }
+    if(today||total){
+      add('总 Token','totalTokens');add('输入（含缓存）','inputTokens');add('未缓存输入','uncachedInputTokens',true);
+      add('缓存读取','cacheReadTokens',true,'cacheReadIncomplete');add('缓存写入','cacheWriteTokens',true,'cacheWriteIncomplete');
+      if(periods.some(b=>b?.unclassifiedCacheTokens>0))add('缓存未细分','unclassifiedCacheTokens',true);
+      add('输出','outputTokens');
+    }
+    el('usage-metrics').replaceChildren(...rows);el('usage-breakdown').hidden=!rows.length;
+    const notes=[];
+    if(!usable)notes.push('暂时无法读取用量，稍后会自动重试。');
+    else if(status==='loading'){
+      notes.push(sessions&&integer(sessions.scanned)&&integer(sessions.total)?'正在统计会话：'+sessions.scanned+'/'+sessions.total+'。':'正在统计保留的会话。');
+    }else if(!total) notes.push('没有已报告的用量。');
+    if(limited)notes.push('仅显示已记录的用量，可能不完整。');
+    if(total?.missingCalls>0)notes.push(exact.format(total.missingCalls)+' 次调用没有用量记录。');
+    if(sessions?.unavailable>0)notes.push(exact.format(sessions.unavailable)+' 个会话无法读取。');
+    if(total?.cacheReadIncomplete>0||total?.cacheWriteIncomplete>0)notes.push('部分调用未区分缓存读取和写入。');
+    if(usable)notes.push('总量为输入加输出；缓存已计入输入。破折号表示没有可用数据。');
+    line('usage-note',notes.join(''));
+  }
+  function schedule(ms) {
+    if(!visiblePage()||controller)return;
+    clearTimeout(timer);
+    timer=setTimeout(read,ms);
+  }
+  async function read() {
+    timer=null;
+    if(!visiblePage()||controller)return;
+    const own=controller=new AbortController();lastRead=performance.now();
+    const timeout=setTimeout(()=>own.abort(),12000);
+    try {
+      const value=await api('usage','GET',undefined,undefined,{signal:own.signal});
+      if(controller!==own||!visiblePage())return;
+      display(value);failures=value?.status==='unavailable'?Math.min(failures+1,4):0;
+    }catch{
+      if(controller!==own||!visiblePage())return;
+      display(null);failures=Math.min(failures+1,4);
+    }finally{
+      clearTimeout(timeout);
+      if(controller===own){controller=null;schedule(Math.min(30000,2000*2**failures));}
+    }
+  }
+  return { resume(){schedule(Math.max(0,250-(performance.now()-lastRead)));},
+    pause(){clearTimeout(timer);timer=null;const c=controller;controller=null;c?.abort();lastRead=-Infinity;} };
+})();
 function renderProject() {
   const picker = el('workspace');
   if (current) {
@@ -361,11 +440,11 @@ function ensureWatch(delay=0) {
 }
 function resumeLive() {
   if(!visiblePage())return;
-  scheduleSync(0);ensureWatch();
+  scheduleSync(0);ensureWatch();usageMeter.resume();
 }
 function pauseLive() {
   if(syncTimer!==null)clearTimeout(syncTimer);
-  syncTimer=null;syncDue=Infinity;stopWatch();abandonBackgroundRead();
+  syncTimer=null;syncDue=Infinity;stopWatch();abandonBackgroundRead();usageMeter.pause();
 }
 function stateDate(value, full = false) {
   if (!value) return '';

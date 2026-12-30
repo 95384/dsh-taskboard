@@ -116,3 +116,11 @@ dsh-session-query 被动事件读取用于真实核验，PTC 事件 tool/ptc-dis
 - 官方 [rc.2 发布说明](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.4.0-rc.2)、[rc.1 至 rc.2 源码差异](https://github.com/deepseek-ai/deepseek-harness/compare/dsh-v0.4.0-rc.1...dsh-v0.4.0-rc.2)，以及固定源提交 [29eacede0b60be1d4943f53ab40854d55a207ffd](https://github.com/deepseek-ai/deepseek-harness/tree/29eacede0b60be1d4943f53ab40854d55a207ffd)。
 - 依据官方 [app-boot 插件兼容检查](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-rc.2/packages/boot/app-boot/src/plugin-compatibility.ts)，在包的 engines.dsh、可选 dsh-tools peer 与插件启动保护中明确限定 rc.1、rc.2 两个版本；不豁免版本检查、不声明其他版本。
 - 同版官方运行时、真实会话与认证包各自独立验证。原有看板交互、数据 schema、会话路由、派发文本与原生问答追踪不变。
+
+## v1.0.21 现存会话 Token 用量
+
+官方固定 rc.1/rc.2 源码与 npm 宿主核对：
+- [官方互斥 TokenUsage 字段含义](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-rc.2/packages/llm/llm/src/types.ts)；[官方 tokenUsage 累计投影](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-rc.2/packages/llm/token-meter/src/usage-projection.ts)；[官方单轮准确性与分项](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-rc.2/packages/llm/token-meter/src/turn-usage.ts)。供应商总量可能包含未细分缓存；输出含推理。未直接聚合原生 per-session 投影或导入未发布的客户端模块。独立实现数字折叠；未引入外部统计插件。
+- [Session fork](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-rc.2/packages/core/session/src/fork.ts) 明确继承源日志前缀；使用官方 `inheritedEventCount` 排除此段。仅统计归属该保留会话本身的实际消耗。
+- [官方 sessionData 状态注册、只读打开](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-rc.2/packages/core/session-data/src/data.ts) 与 [持久化 snapshot/revision 合同](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-rc.2/packages/core/session-persistence/src/index.ts)；当前挂载 persistence.list/stat + sessions.list 合并唯一身份，使用官方只读 data.open 的数值投影，继承切点与 revision 对照，不直接扫描其他文件、不激活 Agent。会话库数字缓存不保留或传输正文，不能提供完整账号账单。
+- 基于官方 `assistant/message`、`assistant/attempt` 与 retry 生命周期、独立 `compaction/summary` 已记录用量事件，承认无有效报告或未记录的附带请求不可确知。

@@ -1,4 +1,4 @@
-# DSH 任务看板插件 · v1.0.20
+# DSH 任务看板插件 · v1.0.21
 
 `dsh-taskboard` 是一个标准 DeepSeek Harness bundle。保留 DSH 自带聊天、模型、工作区和设置；在已有界面的左侧栏新增中文任务看板，点击后使用 DSH 原生中间主工作区，不再弹出独立窗口、弹层或浏览器标签页。默认汇总显示全部工作区的任务。不需要再安装另一套 Harness。
 
@@ -13,8 +13,8 @@
 ## Windows 安装（也可使用本地 TGZ）
 
 1. 检查 DSH「关于」或 CLI `dsh --version`。本版插件明确支持 **DSH 0.4.0-rc.1 和 0.4.0-rc.2**（CLI 要求 Node.js 24.22.3+ 的 24.x 或 >=26.13.1；桌面版自带运行时），其他版本请先适配，不要强行豁免版本检查。
-2. 如需本地包，先克隆源码，在源码目录执行 `npm pack --ignore-scripts`，得到 `dsh-taskboard-1.0.20.tgz`。**不必再解压 TGZ**，将安装包保留在固定位置。
-3. 打开 DSH 中「设置 → 插件管理」→ 添加插件，在输入框粘贴 **TGZ 文件的完整本机路径**（例如 `D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.20.tgz`），执行安装并启用。若没有立即显示，完全退出并重新开启 DSH。安装操作需你主动发起。
+2. 如需本地包，先克隆源码，在源码目录执行 `npm pack --ignore-scripts`，得到 `dsh-taskboard-1.0.21.tgz`。**不必再解压 TGZ**，将安装包保留在固定位置。
+3. 打开 DSH 中「设置 → 插件管理」→ 添加插件，在输入框粘贴 **TGZ 文件的完整本机路径**（例如 `D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.21.tgz`），执行安装并启用。若没有立即显示，完全退出并重新开启 DSH。安装操作需你主动发起。
 4. 展开 DSH 左侧栏，在原生全局导航列表中找「任务看板」（图标与其它 DSH 面板一样，可由 DSH 自己管理显示）。若 DSH 还没有工作区，先用 DSH 本身的功能添加/选择一个文件夹。
 
 本插件提供预构建 JavaScript，不要求 npm/pnpm 安装脚本授权，不包含 install/prepare、自动下载私有执行文件或联网业务。**DSH 插件代码在宿主权限下运行，不受 Agent 沙箱约束**，应只安装你信任的源码。这里不使用版本豁免或额外授权。
@@ -25,7 +25,7 @@
 
 ```powershell
 dsh --version
-dsh plugin --profile web add "D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.20.tgz"
+dsh plugin --profile web add "D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.21.tgz"
 dsh --profile web --dump-config
 dsh web
 ```
@@ -40,22 +40,33 @@ v1.0.16 **实际包名从 `dsh-taskboard-studio` 变为 `dsh-taskboard`**，仍�
 
 1. 尽可能等待当前执行结束，完全退出所有使用同一 profile 的 DSH 宿主；备份同一 profile 下整个 `taskboard-studio-data`（连同可能存在的 WAL/SHM），不改写或移动该文件夹。
 2. 在插件管理中核实旧包名 `dsh-taskboard-studio` 并卸载；**不要选择清除数据，也不要重置 profile**。若 DSH 提示需停止或重启，按提示操作。
-3. 在同一个 profile 添加本仓库的 `github:95384/dsh-taskboard#main`（建议使用明确提交 SHA），或本项目新版 `dsh-taskboard-1.0.20.tgz`，安装并启用，再完全退出并重启 DSH。
+3. 在同一个 profile 添加本仓库的 `github:95384/dsh-taskboard#main`（建议使用明确提交 SHA），或本项目新版 `dsh-taskboard-1.0.21.tgz`，安装并启用，再完全退出并重启 DSH。
 4. 打开「任务看板」，原任务和关联会话会直接出现；待核验的原执行只允许原编号核对，不会因改名自动再次运行。
 
 CLI 用户（以普通 web profile 为例，先停止该 profile 的全部宿主进程）：
 
 ```powershell
 dsh plugin --profile web remove dsh-taskboard-studio
-dsh plugin --profile web add "D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.20.tgz"
+dsh plugin --profile web add "D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.21.tgz"
 dsh web
 ```
 
 **同名第三方插件：** [cloader/dsh-taskboard](https://github.com/cloader/dsh-taskboard) 的 npm 包也叫 `dsh-taskboard`；DSH 的单一 profile 不能以同一包名同时管理两个不同来源。若插件管理已有 `dsh-taskboard`，先核对其来源，**不要把本项目误覆盖到第三方插件上**。只有在你明确选择本项目、备份第三方数据并自行卸载对应第三方包或改用另一 profile 后，才安装本项目。新包不会读取、迁移或删除第三方插件的账本/目录。
 
-**v1.0.20 同名升级**：已安装本项目 v1.0.16/v1.0.17/v1.0.18/v1.0.19 时，直接更新同名包并完整重启，无需重新改名或迁移会话。保留 schema v2 及旧版历史删除记录；v1.0.16 及更早版本不会打开 schema v2。不要手动降低数据库版本号或删历史审计表；不要让旧版本与新版同时使用同一 profile。
+**v1.0.21 同名升级**：已安装本项目 v1.0.16/v1.0.17/v1.0.18/v1.0.19/v1.0.20 时，直接更新同名包并完整重启，无需重新改名或迁移会话。保留 schema v2 及旧版历史删除记录；v1.0.16 及更早版本不会打开 schema v2。不要手动降低数据库版本号或删历史审计表；不要让旧版本与新版同时使用同一 profile。
 
-本版 v1.0.20 新增官方 DSH 0.4.0-rc.2 兼容，并保留 rc.1；原任务、会话、原生问答等待与数据格式不变。无需重置或重新建立项目。
+自 v1.0.20 起支持官方 DSH 0.4.0-rc.2 兼容，并保留 rc.1；原任务、会话、原生问答等待与数据格式不变。无需重置或重新建立项目。
+
+## 顶部 Token 用量（v1.0.21）
+
+看板顶部新增「Token 用量」：默认显示今日、累计、累计输入与输出；点击或键盘打开精确明细，逐项查看未缓存输入、缓存读取、缓存写入、未细分缓存和输出。窄窗口仍可打开完整明细。
+
+- **范围**：当前 DSH 宿主挂载的现存会话库，包含所有项目、未绑定看板的普通会话、子智能体和保留的归档会话，而不局限于任务卡。已删除会话、其他实例/账号、未记录用量的模型调用不计；即使分叉保留原会话副本，也不会把原会话已删除的历史消耗计在分叉上。不是模型供应商的完整账户账单，删除源会话后本统计可能减少。
+- **口径**：以真实日志内的模型用量为依据，按日志记录时间及当前宿主本地时区汇总今日。采用有效的供应商总用量；没有总量时仅知完整互斥分项才可视为准确总和，否则显示已记录的已知部分。总量=输入（含缓存）+输出，思考 Token 已属于输出，不再次计算。未报告的数据、无法读取的会话和无法确定的缓存分项明确标识，破折号不是零。以已保留的记录为准，不把上下文窗口或估算 Token 当消耗。
+- **更新**：在后台按原始会话归属和官方持久化 revision 聚合数字。分叉前缀不重复、同一次请求的流式累计样本/最终记录不累加、真实重试分开计；在模型用量形成 durable 记录后更新。前端可见时约2秒自动读取，不触发模型请求、任务派发或看板重绘。冷历史限并发读取，保留数字/日期/会话身份与 revision 的独立缓存，可见时每约20秒重新核对会话库及 changed revision，已打开的活动会话增量更新。不反复扫描未变化的日志。
+- 新的 `taskboard-studio-data/usage-cache.sqlite` 仅为可重算的派生数字缓存，不存储对话、任务标题或模型密钥，不改变 `board.sqlite` schema 与 DSH 状态。若手动从外部备份替换整个会话库，可在完全退出 DSH 后仅清除这个用量缓存文件，重新打开看板重算；不要删除任务数据库或会话文件。旧任务/会话升级无需重建。
+
+仍遵循原返工规则：待验收拖到进行中只打开交接并聚焦修改意见；取消/关闭或空白意见不修改状态。仅明确发送非空意见后在原关联会话执行，原文不加标题、历史描述或额外指令，重复提交受版本与请求编号保护。
 
 ## 删除任务（v1.0.18）
 
@@ -156,7 +167,7 @@ $env:PNPM_HOME = "$lab\pnpm-home"
 Remove-Item Env:\DEEPSEEK_API_KEY,Env:\OPENAI_API_KEY,Env:\ANTHROPIC_API_KEY -ErrorAction SilentlyContinue
 Set-Location "$lab\work"
 dsh --profile board-acceptance --from-default-profile web --help
-dsh plugin --profile board-acceptance add "D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.20.tgz"
+dsh plugin --profile board-acceptance add "D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.21.tgz"
 dsh --profile board-acceptance --host 127.0.0.1 --port 4317 --no-open
 ```
 

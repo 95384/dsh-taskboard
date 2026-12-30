@@ -1,3 +1,86 @@
+# v1.0.21 顶部 Token 用量与返工确认
+
+基线 GitHub main `c3c2a9cfdd0ef59e52c40800b55ddd110332e70f` 与正式 v1.0.20 源码包 38/38 文件逐字核对。
+支持原有官方 DSH 0.4.0-rc.1 与 0.4.0-rc.2，保持插件名、原数据目录、任务 DB schema、任务/会话/实际 Prompt 规则。
+
+## 实现、口径与边界
+
+- 官方两版会话级 `tokenUsage` 是不重复的未缓存输入、缓存读取、缓存写入、输出四桶，
+  但直接求和所有会话会把分叉继承日志的父用量重复、且原生投影不提供可靠全局日桶。
+  实际旧宿主复现分叉继承父历史。官方没有完整账号账单 API；不能把最新上下文占用、缓存重复、
+  供应商未报告的数字或未存储的其他模型调用算作真实 Token。
+- 独立 host-only numeric state，依据经验证的官方日志 `assistant/message`/ `assistant/attempt`、
+  retry 与 `compaction/summary` 所报告的用量，不读取或保留消息内容。跳过官方 `inheritedEventCount`，
+  累计流式样本不能加两次；真实独立重试分开。输出含推理，缓存含于输入，与输出一次相加。
+  有可靠供应商总量时优先采用；否则缺少细分数据时仅计算已知部分并标注，不伪称完整。
+- 按实际日志时间和本机时区统计今日与现存会话累计，合并官方已挂载 persistence.list + live sessions.list，
+  同 session id 只计一次，包括普通会话、跨工作区、归档与子会话；不包含已删除源会话的继承副本、
+  外部账号/实例、尚未持久化的调用或未记录消耗。零值有效报告、无报告、无法读取与部分计量各自分离。
+- 独立 owner-local GET 接口 /studio-taskboard-api/usage，不读取任务、ID、正文或主动打开 Agent，
+  不改变 /state、版本、任务 SSE、模型或真实派发。可见页面独立约2秒轮询，包括 native 桌面私有转发；
+  初次历史后台限并发2，冷日志经官方只读 data.open，核对 revision/stat，不高频扫描未变日志。
+  `usage-cache.sqlite` 是独立、可重算的数字与 revision/身份缓存，未改原任务数据 schema。
+- 顶部中央轻量信息条与精确点击/键盘可访问明细；宽窗今日/累计/输入/输出，小窗保留累计入口，
+  无刷卡、无误触发任务。错误/不可用显示独立状态，不阻断工作流。
+- 追加需求待验收拖动到进行中：源代码已有明确意见机制，不改生产任务逻辑。真实双宿主补测
+  拖动后原列保持、聚焦非空意见、空白不能发送、填写后放弃零写入/零模型调用；
+  原卡版本、执行、会话、评论、历史不变；直接 PATCH 409、空意见/陈旧/重复提交皆拒；
+  明确发送才在原官方会话提交一次完全相同文本（含原始首尾空格和空行，不添加标题等）。
+
+## 实际验收
+
+独立 Linux x64 / Node 24.24.0 / Chromium 158.0.8127.0，官方两个固定 npm 版本及真宿主 CLI；
+完全隔离 DSH_HOME、各项目、模型、浏览器，不使用用户电脑、Windows Electron 壳或真实模型/API key。
+
+| 验证 | rc.1 | rc.2 |
+|---|---|---|
+| 全量 Node 测试（含新16用量折叠、4 monitor、1 owner route） | 122/122 PASS | 122/122 PASS |
+| 官方匹配 Desktop 鉴权模块 + HTTP/SSE/usage（模拟壳转发） | 5/5 PASS | 5/5 PASS |
+| 真实宿主执行/返工与 UI（候选实际包，全部运行文件等同最终） | 31 PASS 日志，EXIT 0 | 31 PASS 日志，EXIT 0 |
+| 最终实包 native-usage 旧 profile、实时、重启、子会话 | 7 PASS 日志，EXIT 0 | 7 PASS 日志，EXIT 0 |
+| 最终实包原生问答/跨轮迟答/审批 | 10 PASS 日志，EXIT 0 | 10 PASS 日志，EXIT 0 |
+
+- 16 个纯折叠测试在 `TZ=Asia/Shanghai` 与 `TZ=America/New_York` 分别全部通过；
+  分叉、retry、跨午夜 replacement、缺失/真实零、缓存剩余、溢出保护、无正文、压缩调用等。
+  monitor 验证官方 revision 变化才读、无重复 session/模型、冷读取最多并发 2、跨进程缓存重用、
+  历史删除自然消失、缺报/日历变更/异常状态。
+- 独立 Chromium 完整新旧前端验收 EXIT0（原37次写入、5次合成派发，无真实模型）：
+  1282×820、760×420、360×440 的统计区位置正确；键盘明细、错误/404 恢复、页面隐藏/恢复、
+  不重绘卡片与原所有既有交互均正常。安全 Markdown EXIT0，零外部请求。
+- 官方两版各在真实 v1.0.20 profile 先创建看板任务、其他项目普通会话的两轮、无 usage 调用、
+  原生 fork 并归档（仅在 fixture 旧宿主的 Node 进程模拟昨日时间，不更改系统时钟或原日志），
+  正常完整停止卸旧装 v1.0.21。均得到五保留会话/两项目，4 个有效报告/1 次未报，
+  昨日累计 163 = 输入137（未缓存70/缓存读52/写15）+输出26，今日0；已归档分支只计其独有用量。
+  今日已在生成的调用不预先计最终用量，实际完成后实时今日72、累计235：
+  真实 1282×820 与 480×740 宿主均无重叠、明细可开关。显式零报告与无报告分开、访客拒绝。
+  已形成的缓存只含 totals/days 数值摘要，不含标题/消息；完整宿主重启用量不复加，真实官方
+  原生子智能体工具执行产生独立19 Token，父0报告不重叠，累计254。无额外模型调用或任务改动。
+- 两宿主真实 execution 原回归每版31 PASS：真实 durable 用户输入10个 UUID 各一次、同一会话路由与
+  纯 Prompt/反馈；重启、模型思考、原生 UI / SSE、清单验收、取消/失败、重开与新增返工放弃。
+  候选 SHA1 2c12571e4b906ccf9933672ed1f1d84236a9e3bf，之后仅两文件 README/SOURCES 文档改动；
+  18 个运行文件与正式包逐字相同。
+- 最终包原生问答双版各10 PASS：真实 timed A+B 未答重启、精确迟答 A、无关普通输入 turn3 忽略、B 迟答又问 C，答完才 review；原生阻塞问答、审批、普通自然语言直接进入 review、完整重启均不受新增统计状态影响，官方 durable log 验证通过。PTC 映射仍是纯 replay 验证，未声称真实宿主专项。
+- 正式包无版本豁免，经两个宿主官方 CLI 实装，真实 node_modules 中全部20个文件逐字等同最终包，
+  以及上述完整原生用量复验。TGZ `dsh-taskboard-1.0.21.tgz` 160084 bytes，
+  SHA1 `9b66073cbe629257bb44072a4b2e2d026a3e221b`，
+  SHA256 `5ecf1c6e9c57cb9e775535c002362d624497974756377718bde754378d31e980`。
+
+复验脚本（各自固定官方宿主，设置 DSH_TEST_CLI、DSH_TEST_DESKTOP_AUTH、
+CHROMIUM_PATH、DSH_TEST_CHROMIUM；旧 v1.0.20 TGZ 另提供）：
+
+```sh
+npm pack --ignore-scripts
+node --test tests/store.test.mjs tests/native-wait.test.mjs tests/execution.test.mjs tests/host-policy.test.mjs tests/client-execution.test.mjs tests/usage-fold.test.mjs tests/usage-monitor.test.mjs
+node --test tests/desktop-forward.integration.test.mjs
+python tests/frontend-ui-smoke.py
+python tests/markdown-render-smoke.py
+python tests/native-usage-smoke.py /path/to/dsh-taskboard-1.0.20.tgz ./dsh-taskboard-1.0.21.tgz
+python tests/native-execution-smoke.py ./dsh-taskboard-1.0.21.tgz
+python tests/native-questions-smoke.py ./dsh-taskboard-1.0.21.tgz
+```
+
+---
+
 # v1.0.20 DSH 0.4.0-rc.2 兼容，保留 rc.1
 
 基线 GitHub main `ac7dc8d8d3dca5bbf0f6d3c97712c2b98bb990f6`：与正式 v1.0.19 源码 37/37 文件逐字核对。

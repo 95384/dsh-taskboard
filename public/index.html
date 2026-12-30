@@ -26,6 +26,23 @@
   <main id="app" class="app">
     <header class="topbar">
       <div class="identity"><span class="brandmark"><svg class="icon" aria-hidden="true"><use href="#i-board"/></svg></span><span>DSH 任务看板</span></div>
+      <button type="button" id="token-usage" class="token-usage" popovertarget="token-usage-info" aria-label="查看 Token 用量明细">
+        <span class="usage-key">Token<span class="usage-long-label"> 用量</span></span>
+        <span class="usage-metric usage-day">今日 <strong id="usage-today">—</strong></span>
+        <span class="usage-metric">累计 <strong id="usage-total">—</strong></span>
+        <small id="usage-health" hidden></small>
+        <span class="usage-extra" id="usage-extra" hidden><span class="usage-metric">输入 <b id="usage-input">—</b></span><span class="usage-metric">输出 <b id="usage-output">—</b></span></span>
+        <svg class="usage-caret" viewBox="0 0 12 12" aria-hidden="true"><path d="m3 4.5 3 3 3-3"/></svg>
+      </button>
+      <section id="token-usage-info" class="usage-popover" popover="auto" aria-labelledby="usage-heading">
+        <header><h2 id="usage-heading">Token 用量明细</h2><button class="icon-btn" type="button" popovertarget="token-usage-info" popovertargetaction="hide" aria-label="关闭用量明细"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></header>
+        <p id="usage-scope" class="usage-scope"></p>
+        <table id="usage-breakdown" class="usage-breakdown" hidden>
+          <thead><tr><th scope="col">计量项</th><th scope="col">今日</th><th scope="col">累计</th></tr></thead>
+          <tbody id="usage-metrics"></tbody>
+        </table>
+        <p id="usage-note" class="usage-note">正在读取统计…</p>
+      </section>
       <div class="project"><svg class="icon" aria-hidden="true"><use href="#i-workspace"/></svg><span id="project-count">全部项目</span></div>
     </header>
     <section aria-label="筛选任务" class="filters">
