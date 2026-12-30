@@ -241,6 +241,53 @@ def ranking_geometry(modal):
     }''')
 
 
+
+def compact_card_notes(board,check_methods=True,partial=False):
+    # User requested less visible copy, not removal of the explanation
+    # semantics. No hidden-but-still-layout rows or old speed element.
+    assert not board.locator('#analytics-heat-help,#analytics-composition-note,#analytics-timing-note,#analytics-speed,.analytics-speed').count()
+    if not check_methods:return
+    components=[('#analytics-heat-range','#analytics-heatmap'),('#analytics-composition-heading','#analytics-composition'),('#analytics-timing-heading','#analytics-timing')]
+    infos=[]
+    for head,chart in components:
+        title=board.locator(head).get_attribute('title') or ''
+        accessible=board.locator(chart).get_attribute('aria-label') or ''
+        assert title.strip() and accessible.strip(),(head,title,accessible)
+        infos.append(title+' '+accessible)
+    assert all(x in infos[0] for x in ('部分','未知','方向键')),infos[0]
+    assert '估算' in infos[1],infos[1]
+    assert any(x in infos[2] for x in ('日志','可核实','实测')),infos[2]
+    if partial:
+        assert '部分' in infos[1] and ('部分' in infos[2] or '不完整' in infos[2]),infos
+
+def timing_center_single_line(board,expected=None,period=None):
+    center=board.locator('#analytics-timing .chart-center')
+    expect(center.locator('strong')).to_have_count(1)
+    assert center.locator('span').count()==0,center.inner_text()
+    value=center.locator('strong')
+    if expected is not None:expect(value).to_have_text(expected)
+    actual=value.inner_text()
+    assert actual and not any(x in actual for x in ('今日','累计','活跃','耗时')),actual
+    if period:
+        title=value.get_attribute('title') or ''
+        assert period in title and ('小时' in title if 'h' in actual else True),title
+    geometry=value.evaluate('''e=>{
+      const center=e.closest('.chart-center'),donut=e.closest('.chart-donut');
+      const r=document.createRange();r.selectNodeContents(e);
+      const lines=[...r.getClientRects()].filter(x=>x.width>0&&x.height>0).map(x=>({l:x.left,r:x.right,t:x.top,b:x.bottom,w:x.width,h:x.height}));
+      const bounds=x=>{const z=x.getBoundingClientRect();return {l:z.left,r:z.right,t:z.top,b:z.bottom,w:z.width,h:z.height}};
+      const s=getComputedStyle(e);
+      return {lines,center:bounds(center),donut:bounds(donut),strong:bounds(e),
+        scrollWidth:e.scrollWidth,clientWidth:e.clientWidth,whiteSpace:s.whiteSpace,font:s.fontSize};
+    }''')
+    assert len(geometry['lines'])==1 and geometry['whiteSpace']=='nowrap',geometry
+    line=geometry['lines'][0];c=geometry['center'];donut=geometry['donut']
+    assert line['w']>0 and line['l']>=c['l']-1.5 and line['r']<=c['r']+1.5,(actual,geometry)
+    assert line['t']>=c['t']-1.5 and line['b']<=c['b']+1.5,(actual,geometry)
+    assert line['l']>=donut['l']-1 and line['r']<=donut['r']+1,(actual,geometry)
+    assert geometry['scrollWidth']<=geometry['clientWidth']+1,(actual,geometry)
+    return {'text':actual,'font':geometry['font'],'textWidth':line['w'],'centerWidth':c['w']}
+
 def ui(board,page,snapshot,log):
     calls=n.read_calls(log)
     # Real compact header remains visually bounded; the full detail is a
@@ -295,6 +342,8 @@ def ui(board,page,snapshot,log):
             board.locator('#analytics-'+selected).click()
             expect(board.locator('#analytics-'+selected)).to_have_attribute('aria-pressed','true')
             expect(board.locator('#analytics-commands')).to_contain_text('printf')
+            compact_card_notes(board)
+            timing_center_single_line(board,period=('今日' if selected=='today' else '累计'))
         palette=heat_palette(board,snapshot)
         ranks=ranking_geometry(modal)
         geometry=modal.evaluate('''el=>{

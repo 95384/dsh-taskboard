@@ -251,7 +251,7 @@ dialog::backdrop{background:#12191370}#editor{width:min(600px,calc(100vw - 28px)
 .analytics-card h3{display:flex;align-items:center;gap:7px;color:var(--ink);font-size:14px;line-height:1.4;font-weight:680;overflow-wrap:anywhere}
 .analytics-card h3 .icon{width:17px;height:17px;color:var(--muted)}
 .analytics-card-head{display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap}
-.analytics-caption,.analytics-speed{font-size:11px;color:var(--muted);line-height:1.5;overflow-wrap:anywhere}
+.analytics-caption{font-size:11px;color:var(--muted);line-height:1.5;overflow-wrap:anywhere}
 .analytics-caption{margin-top:5px}
 .analytics-main-grid,.analytics-rank-grid{display:grid;gap:12px;min-width:0;align-items:stretch}
 .analytics-main-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
@@ -268,6 +268,10 @@ dialog::backdrop{background:#12191370}#editor{width:min(600px,calc(100vw - 28px)
 .chart-donut .donut-segment{stroke:var(--series)}
 .chart-center{position:absolute;inset:22%;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;min-width:0;font-variant-numeric:tabular-nums}
 .chart-center strong{max-width:100%;overflow-wrap:anywhere;font-size:18px;letter-spacing:-.035em;font-weight:740;color:var(--ink)}
+/* Timing donut only displays its duration, fitting the entire value on
+   one line without an ellipsis or layout growth even for long histories. */
+.chart-center.timing-center{inset:15%}
+.chart-center.timing-center strong{font-size:var(--timing-font,18px);white-space:nowrap;overflow-wrap:normal;max-width:none}
 .chart-center span{font-size:10px;color:var(--muted);max-width:100%;overflow-wrap:anywhere}
 .chart-legend{list-style:none;padding:0;margin:0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 12px;min-width:0}
 .chart-legend li{min-width:0;font-size:11px;line-height:1.35}

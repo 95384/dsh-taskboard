@@ -19,9 +19,11 @@ sp=spec_from_file_location('analytics_helpers',HERE/'native-analytics-smoke.py')
 a=module_from_spec(sp);sp.loader.exec_module(a)
 n,d,u=a.n,a.d,a.u
 API=a.API
+LONG_MS=1234*3600000+56*60000+7*1000
 
 def no_progress(board):
     assert not board.locator('#analytics-scan-progress,.analytics-scan-progress,#analytics-status').count()
+    a.compact_card_notes(board,check_methods=False)
 
 def scope(board,selected):
     expect(board.locator('#analytics-'+selected)).to_have_attribute('aria-pressed','true')
@@ -34,8 +36,9 @@ def fixture(real,workspace_ids,generation=0,state='ready'):
     def period(value,label):
         counts={k:1 for k in ('steps','modelCalls','timedModelCalls','toolCalls','timedToolCalls','reasoningBlocks','replyBlocks','argumentBlocks')}
         c={k:0 for k in a.COMPOSITION};c['systemPrompt']=value//4;c['toolDefinitions']=value//4;c['modelReply']=value//4;c['userMessage']=value-sum(c.values())
-        return {'composition':c,'compositionEstimated':True,'compositionPartial':False,'coverage':{'covered':2,'expected':2},'countsPartial':False,
-          'timing':{'modelWait':75,'modelReasoning':50,'modelReply':50,'toolArguments':15,'toolExecution':30,'other':5,'activeMs':225,'outputTokens':value//4,'outputMs':100,'partial':False,'counts':counts},
+        long=label=='TOTAL';active=LONG_MS if long else 225
+        return {'composition':c,'compositionEstimated':True,'compositionPartial':long,'coverage':{'covered':2,'expected':2},'countsPartial':False,
+          'timing':{'modelWait':active-150,'modelReasoning':50,'modelReply':50,'toolArguments':15,'toolExecution':30,'other':5,'activeMs':active,'outputTokens':value//4,'outputMs':100,'partial':long,'counts':counts},
           'projects':[{'id':workspace_ids[0],'name':label+'-fixture-'+str(generation),'sessions':1,'tokens':value-1,'status':'ready'},
                       {'id':workspace_ids[1],'name':'Other-project-fixture','sessions':1,'tokens':1,'status':'ready'}],
           'skills':[{'name':'safe-fixture-skill','count':1}],'tools':[{'name':'safe-fixture-tool','count':2}],'commands':[{'name':'printf','count':1}]}
@@ -137,9 +140,13 @@ def run_ui(browser,origin,login,log):
             cfg['mode']='ready'
             expect(board.locator('#analytics-projects')).to_contain_text('TODAY-fixture-0',timeout=15000)
             scope(board,'today');no_progress(board)
+            a.compact_card_notes(board)
+            a.timing_center_single_line(board,expected='<1s',period='今日')
             verify_calendar(board,fixture(actual,ids))
             board.locator('#analytics-total').click()
             scope(board,'total');expect(board.locator('#analytics-projects')).to_contain_text('TOTAL-fixture-0')
+            a.compact_card_notes(board,partial=True)
+            a.timing_center_single_line(board,expected='1234h 56m',period='累计')
             cfg['gen']=1
             expect(board.locator('#analytics-projects')).to_contain_text('TOTAL-fixture-1',timeout=15000)
             scope(board,'total');no_progress(board)
@@ -154,7 +161,7 @@ def run_ui(browser,origin,login,log):
             scope(board,'total');no_progress(board)
             print('PASS: delayed, loading and actually failed frontend request remain silent with no loading row/marker; successful poll recovers selected scope.',flush=True)
             # A new opening always starts TODAY, no memory of prior total.
-            for width,height in ((1282,820),(620,640)):
+            for width,height in ((1920,1032),(1282,820),(620,640)):
                 board.locator('#analytics-close').click();expect(modal).not_to_be_visible()
                 page.set_viewport_size({'width':width,'height':height})
                 board.locator('#token-usage').click();expect(modal).to_be_visible()
@@ -163,12 +170,17 @@ def run_ui(browser,origin,login,log):
                 verify_calendar(board,fixture(actual,ids,2))
                 ranks=a.ranking_geometry(modal)
                 assert len(ranks)==4 and max(x['height'] for x in ranks)-min(x['height'] for x in ranks)<=1,ranks
-                if width==1282:assert all(abs(x['height']-460)<=1 for x in ranks),ranks
+                if width>=1282:assert all(abs(x['height']-460)<=1 for x in ranks),ranks
                 else:assert all(239<=x['height']<=361 for x in ranks),ranks
                 assert all(x['focusable'] and x['overflow']=='auto' and x['contain']=='contain' for x in ranks),ranks
+                a.compact_card_notes(board)
+                short=a.timing_center_single_line(board,expected='<1s',period='今日')
                 board.locator('#analytics-total').click();scope(board,'total')
+                a.compact_card_notes(board,partial=True)
+                long=a.timing_center_single_line(board,expected='1234h 56m',period='累计')
+                print(f'PASS: native {width}x{height} removed visible heatmap help, Token/timing footnotes and output speed; title/ARIA retain methods and partial caveats; time donut only single uncut number (today {short}, all-time {long}). Browser fixture durations, zero models.',flush=True)
             board.locator('#analytics-close').click()
-            print('PASS: closing while cumulative and reopening always selects today (twice); desktop 460px four independent ranking panels retained, narrow equally sized.',flush=True)
+            print('PASS: closing while cumulative and reopening always selects today; desktop 460px four independent ranking panels retained, narrow equally sized.',flush=True)
         finally:
             page.unroute(pattern,route_analytics)
             for route in held:

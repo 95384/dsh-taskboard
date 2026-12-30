@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlparse
 import json
 import time
 import hashlib
+import re
 from playwright.sync_api import expect, sync_playwright
 
 
@@ -41,10 +42,11 @@ def run(top,url):
         sample=[11,12,13,14,15,16,17,18]
         if not day: sample=[n*100 for n in sample]
         composition=dict(zip(keys,sample+[total-sum(sample)]))
+        active=(48*60+16)*1000 if day else (109*3600+49*60)*1000
         return {"composition":composition,"compositionEstimated":True,"compositionPartial":False,
             "coverage":{"covered":3,"expected":3},"countsPartial":False,
-            "timing":{"modelWait":1000,"modelReasoning":2000,"modelReply":1500,"toolArguments":500,
-                "toolExecution":3000,"other":2000,"activeMs":10000,"outputTokens":300,"outputMs":2000,"partial":False,
+            "timing":{"modelWait":active-9000,"modelReasoning":2000,"modelReply":1500,"toolArguments":500,
+                "toolExecution":3000,"other":2000,"activeMs":active,"outputTokens":300,"outputMs":2000,"partial":False,
                 "counts":{"modelCalls":9,"timedModelCalls":8,"reasoningBlocks":3,"replyBlocks":4,"argumentBlocks":2,"timedToolCalls":5}},
             "projects":[{"id":"a","name":"甲项目","sessions":2,"tokens":total-3,"status":"ready"},
                         {"id":"b","name":"<img onerror=BAD> 乙项目","sessions":1,"tokens":3,"status":"ready"}],
@@ -407,18 +409,41 @@ def run(top,url):
     usage.update(status="ready",today=usage_day.copy(),total=usage_total.copy(),sessions={"total":3,"scanned":3,"unavailable":0})
     expect(q("#analytics-composition .chart-center strong")).to_have_text("163",timeout=8000)
     no_analysis_loader()
+    def assert_duration(value):
+        timing=q("#analytics-timing .chart-center")
+        expect(timing.locator("strong")).to_have_text(value)
+        expect(timing.locator("span")).to_have_count(0)
+        metrics=timing.evaluate("""el=>{
+          const strong=el.querySelector('strong'),r=document.createRange();r.selectNodeContents(strong);
+          const bounds=el.getBoundingClientRect(),textRects=[...r.getClientRects()];
+          return {lines:textRects.length,fit:textRects.every(t=>t.left>=bounds.left-1&&t.right<=bounds.right+1&&t.top>=bounds.top-1&&t.bottom<=bounds.bottom+1),
+            wrap:getComputedStyle(strong).whiteSpace,rects:textRects.map(t=>({x:t.x,y:t.y,width:t.width,height:t.height})),
+            center:{x:bounds.x,y:bounds.y,width:bounds.width,height:bounds.height},font:getComputedStyle(strong).fontSize};
+        }""")
+        assert metrics["lines"]==1 and metrics["fit"] and metrics["wrap"]=="nowrap", (value,metrics)
+    assert_duration("48m 16s")
+    expect(q("#analytics-timing .chart-center strong")).to_have_attribute("title","今日活跃耗时：48 分 16 秒")
+    analytics["periods"]["today"]["timing"]["partial"]=True
+    analytics["periods"]["today"]["countsPartial"]=True
     analytics["status"]="partial"
-    expect(q("#analytics-composition-note")).to_contain_text("部分统计不完整",timeout=8000)
+    expect(q("#analytics-composition-heading")).to_have_attribute("title",re.compile("部分统计不完整"),timeout=8000)
+    expect(q("#analytics-composition")).to_have_attribute("aria-label",re.compile("部分统计不完整"))
+    expect(q("#analytics-timing-heading")).to_have_attribute("title",re.compile("计时可能不完整"))
+    expect(q("#analytics-timing")).to_have_attribute("aria-label",re.compile("次数可能不完整"))
     no_analysis_loader()
+    analytics["periods"]["today"]["timing"]["partial"]=False
+    analytics["periods"]["today"]["countsPartial"]=False
     analytics["status"]="ready"
     analytics["periods"]["total"]["coverage"]={"covered":3,"expected":3}
-    expect(q("#analytics-composition-note")).not_to_contain_text("部分统计不完整",timeout=8000)
+    expect(q("#analytics-composition-heading")).not_to_have_attribute("title",re.compile("部分统计不完整"),timeout=8000)
     no_analysis_loader()
     # Selecting cumulative must remain an explicit owner choice, and a
     # passive update within this same dialog must not reset that choice.
     q("#analytics-total").click()
     expect(q("#analytics-total")).to_have_attribute("aria-pressed","true")
     expect(q("#analytics-composition .chart-center strong")).to_have_text("34.6k")
+    assert_duration("109h 49m")
+    expect(q("#analytics-timing .chart-center strong")).to_have_attribute("title","累计活跃耗时：109 小时 49 分")
     # Leave a normal refresh pending. A request merely being in flight
     # is not evidence of a new scan, and must not flash the progress row.
     analytics_hold[0]=True;until=time.monotonic()+6
@@ -438,7 +463,12 @@ def run(top,url):
     expect(q("#analytics-composition .chart-legend li")).to_have_count(9)
     expect(q("#analytics-timing .chart-legend li")).to_have_count(6)
     expect(q("#analytics-composition .chart-center strong")).to_have_text("34.6k")
-    expect(q("#analytics-speed")).to_contain_text("150 tok/s")
+    assert not q("#analytics-heat-help,#analytics-composition-note,#analytics-speed,#analytics-timing-note").count()
+    assert "输出速度" not in q("#token-usage-info").inner_text()
+    expect(q("#analytics-composition-heading")).to_have_attribute("title",re.compile("按日志估算分配"))
+    expect(q("#analytics-composition")).to_have_attribute("aria-label",re.compile("圆心为实际报告"))
+    expect(q("#analytics-timing-heading")).to_have_attribute("title",re.compile("未知耗时"))
+    expect(q("#analytics-timing")).to_have_attribute("aria-label",re.compile("模型计时"))
     expect(q("#analytics-projects")).to_contain_text("甲项目")
     expect(q("#analytics-projects")).to_contain_text("<img onerror=BAD> 乙项目")
     assert not q("#analytics-projects img,#analytics-projects [onerror]").count()
@@ -453,6 +483,15 @@ def run(top,url):
     expect(q("#analytics-today")).to_have_attribute("aria-pressed","true")
     expect(q("#analytics-composition .chart-center strong")).to_have_text("163")
     q("#analytics-total").click();expect(q("#analytics-composition .chart-center strong")).to_have_text("34.6k")
+    assert_duration("109h 49m")
+    # Real later analysis response with a four-digit hour value. The entire
+    # value remains text (not ellipsis/clip), and stays inside its donut at
+    # all the desktop and narrow viewport widths below.
+    long_ms=(1000*3600+16*60)*1000
+    analytics["periods"]["total"]["timing"].update(activeMs=long_ms,modelWait=long_ms-9000)
+    expect(q("#analytics-timing .chart-center strong")).to_have_text("1000h 16m",timeout=8000)
+    assert_duration("1000h 16m")
+    expect(q("#analytics-timing .chart-center strong")).to_have_attribute("title","累计活跃耗时：1000 小时 16 分")
     expect(q("#analytics-heatmap .heat-day")).to_have_count(365)
     assert set(q("#analytics-heatmap .heat-day").evaluate_all("(els)=>els.map(e=>e.dataset.level)"))=={"0","1","2","3","4","unknown"}
     # Only the nonzero intensity scale is shown in the legend. Actual
@@ -483,7 +522,8 @@ def run(top,url):
     assert heat_visual("2026-04-03")==heat_visual("2026-03-11")
     expect(q('#analytics-heatmap [data-day="2026-03-10"]')).to_have_attribute("aria-label","2026-03-10：123 Token，部分记录")
     assert not q(".heat-partial").count()
-    expect(q("#analytics-heat-help")).to_contain_text("按已记录量（含部分日）统一四分位着色")
+    expect(q("#analytics-heat-range")).to_have_attribute("title",re.compile(re.escape("按已记录量（含部分日）统一四分位着色")))
+    expect(q("#analytics-heatmap")).to_have_attribute("aria-label",re.compile("方向键可浏览"))
     from math import ceil
     values=sorted(row["tokens"] for row in analytics["days"] if row["status"] in ("ready","partial") and isinstance(row["tokens"],int) and row["tokens"]>0)
     complete_only=sorted(row["tokens"] for row in analytics["days"] if row["status"]=="ready" and isinstance(row["tokens"],int) and row["tokens"]>0)
@@ -576,6 +616,8 @@ def run(top,url):
         if geo["range"]>2:expected_vertical.add("analytics-body")
         assert set(geo["v"])==expected_vertical and len(geo["v"])==len(expected_vertical) and geo["outer"]<=2 and geo["close"]<geo["bottom"] and geo["cards"]==6,geo
         assert_rank_cards(w,h,True)
+        assert_duration("1000h 16m")
+        assert not q("#analytics-heat-help,#analytics-composition-note,#analytics-speed,#analytics-timing-note").count()
         assert geo["heatFirst"] and geo["header"]<100 and geo["bodyFirst"]<(330 if w<=360 else 290),geo
         no_analysis_loader()
         if w==1282:assert len(geo["main"].split())==2 and len(geo["rank"].split())==4,geo
@@ -645,11 +687,12 @@ def run(top,url):
     # while composition, timing and rankings are explicitly unavailable.
     saved_periods=analytics["periods"]
     analytics.update(status="unavailable",periods={"today":None,"total":None})
-    expect(q("#analytics-composition-note")).to_contain_text("详细分析暂不可用",timeout=8000)
+    expect(q("#analytics-composition-heading")).to_have_attribute("title",re.compile("详细分析暂不可用"),timeout=8000)
     no_analysis_loader()
     expect(q("#analytics-composition .chart-center strong")).to_have_text("34.6k")
     assert q("#analytics-composition .chart-amount").all_text_contents()==["—"]*9
-    expect(q("#analytics-timing .chart-center strong")).to_have_text("—")
+    assert_duration("—")
+    expect(q("#analytics-timing-heading")).to_have_attribute("title",re.compile("暂无可用的耗时证据"))
     expect(q('#analytics-heatmap [data-day="2026-03-10"]')).to_have_attribute("title","2026-03-10：321 Token，部分记录")
     expect(q('#analytics-heatmap [data-day="2026-10-11"]')).to_have_attribute("title","2026-10-11：1B Token（1,000,000,000）")
     q('#analytics-heatmap [data-day="2026-10-11"]').hover()
@@ -694,17 +737,17 @@ def run(top,url):
     top.keyboard.press("Escape");expect(q("#token-usage-info")).to_be_hidden()
     closed_reads=len(analytics_reads);top.wait_for_timeout(3400);assert len(analytics_reads)==closed_reads,"Closed modal must stop analytics polling"
     print("PASS: analytics 200 detail-unavailable retains exact known/partial daily cells; transport failure resets activity to unknown while independent usage still works.",flush=True)
-    print("PASS: streamlined analytics modal, no old metadata/table DOM, heatmap first, today default on every open, preserves explicit cumulative through refresh, no loading bar in any host state, only nonzero heat legend, 1920/1282/760/620/360 geometry, independent failure, exact compact usage unchanged, six charts/ranks, 365-day heatmap keyboard/hover, retained focus/position, no writes.",flush=True)
+    print("PASS: removed all four visible analysis notes/speed, preserves title/ARIA including partial; one-line full duration 48m 16s / 109h 49m / 1000h 16m / unknown, 1920/1282/narrow fits. Streamlined modal, no old metadata/table DOM, heatmap first, today default on every open, preserves explicit cumulative through refresh, no loading bar in any host state, only nonzero heat legend, 1920/1282/760/620/360 geometry, independent failure, exact compact usage unchanged, six charts/ranks, 365-day heatmap keyboard/hover, retained focus/position, no writes.",flush=True)
     top.set_viewport_size({"width":1200,"height":740})
     q("#search").focus();page.evaluate("window.__originalMeterCard=document.querySelector('.card')")
     usage.update(status="partial");usage["total"].update(missingCalls=1,cacheReadIncomplete=1,cacheReadTokens=0,unclassifiedCacheTokens=560)
     # No special signal: consume the metering timer while the normal state stays unchanged.
     expect(q("#usage-health")).to_have_text("部分",timeout=6000)
     expect(q("#search")).to_be_focused();assert page.evaluate("window.__originalMeterCard===document.querySelector('.card')")
-    q("#token-usage").click();expect(q("#analytics-composition-note")).to_contain_text("部分统计不完整",timeout=8000)
+    q("#token-usage").click();expect(q("#analytics-composition-heading")).to_have_attribute("title",re.compile("部分统计不完整"),timeout=8000)
     expect(q("#analytics-today")).to_have_attribute("aria-pressed","true")
     q("#analytics-total").click()
-    expect(q("#analytics-composition-note")).to_contain_text("缺失 1 次用量记录")
+    expect(q("#analytics-composition-heading")).to_have_attribute("title",re.compile("缺失 1 次用量记录"))
     no_analysis_loader()
     expect(q("#usage-total")).to_have_attribute("title","34,567 Token")
     usage.update(today=None,total=None);expect(q("#usage-total")).to_have_text("—",timeout=6000)

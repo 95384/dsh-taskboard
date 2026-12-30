@@ -339,7 +339,13 @@ const analyticsPanel=(()=>{
         'stroke-dasharray':pct+' '+Math.max(0,100-pct),'stroke-dashoffset':-offset}));
       offset+=pct;
     }
-    const mid=node('div','chart-center'),strong=node('strong','',center);mid.append(strong,node('span','',centerLabel));
+    const mid=node('div',timing?'chart-center timing-center':'chart-center'),strong=node('strong','',center);
+    mid.append(strong);
+    if(timing){
+      // Keep full duration text, including large hour values, on a single
+      // readable line inside the donut's inner diameter at narrow widths.
+      mid.style.setProperty('--timing-font',Math.max(6,Math.min(18,Math.floor(110/Math.max(1,center.length))))+'px');
+    }else mid.append(node('span','',centerLabel));
     wrap.append(chart,mid);const legend=node('ul','chart-legend');
     for(const [key,label,series,qty] of entries){
       const v=read(key),li=node('li',''),line=node('div','chart-label'),name=node('span','chart-name');
@@ -412,7 +418,9 @@ const analyticsPanel=(()=>{
     calendar.replaceChildren();
     if(!date){
       calendar.hidden=true;calendar.style.removeProperty('--heat-cols');
-      text('analytics-heat-range','近 12 个月');text('analytics-heat-detail','尚未取得统计日期。');return;
+      text('analytics-heat-range','近 12 个月');el('analytics-heat-range').title='尚未取得统计日期。';
+      calendar.setAttribute('aria-label','过去12个月每日 Token 用量；尚未取得统计日期。');
+      text('analytics-heat-detail','尚未取得统计日期。');return;
     }
     calendar.hidden=false;
     const end=date.getTime(),yearBefore=new Date(end);yearBefore.setUTCFullYear(yearBefore.getUTCFullYear()-1);
@@ -436,7 +444,9 @@ const analyticsPanel=(()=>{
     const totalReady=all.filter(r=>r.status==='ready').length;
     const totalPartial=all.filter(r=>r.status==='partial').length;
     text('analytics-heat-range',keyOf(start)+' 至 '+keyOf(end));
-    text('analytics-heat-help',totalReady+' 天完整 · '+totalPartial+' 天部分 · '+(all.length-totalReady-totalPartial)+' 天未知。按已记录量（含部分日）统一四分位着色；方向键可浏览。');
+    const heatDescription=totalReady+' 天完整 · '+totalPartial+' 天部分 · '+(all.length-totalReady-totalPartial)+' 天未知。按已记录量（含部分日）统一四分位着色；方向键可浏览。';
+    el('analytics-heat-range').title=heatDescription;
+    calendar.setAttribute('aria-label','过去12个月每日 Token 用量；'+heatDescription);
     calendar.style.setProperty('--heat-cols',String(weeks));
     const place=(n,col,row)=>{n.style.gridColumn=String(col);n.style.gridRow=String(row);return n;};
     for(const [day,label] of [[0,'周一'],[2,'周三'],[4,'周五']])calendar.append(place(node('span','heat-weekday',label),1,day+2));
@@ -505,15 +515,21 @@ const analyticsPanel=(()=>{
     const unavailable=phase==='unavailable'?'详细分析暂不可用，将自动重试。':'';
     const incomplete=p?.compositionPartial||partial?'部分统计不完整。':'';
     const missing=count(reported?.missingCalls)&&reported.missingCalls>0?'缺失 '+fmt(reported.missingCalls)+' 次用量记录。':'';
-    text('analytics-composition-note',scope+compNote+incomplete+unavailable+missing);
+    const compositionDescription=scope+compNote+incomplete+unavailable+missing;
+    el('analytics-composition-heading').title=compositionDescription;
+    el('analytics-composition').setAttribute('role','group');
+    el('analytics-composition').setAttribute('aria-label','Token 构成；'+compositionDescription);
     const timing=p?.timing;
     donut('analytics-timing',times,timing,shortDuration(timing?.activeMs),range()+'活跃耗时',{timing:true,counts:timing?.counts});
-    el('analytics-timing').querySelector('.chart-center strong').title=duration(timing?.activeMs);
-    const speed=count(timing?.outputTokens)&&measure(timing?.outputMs)&&timing.outputMs>0?timing.outputTokens/(timing.outputMs/1000):null;
-    text('analytics-speed','输出速度 '+(measure(speed)?dec.format(speed)+' tok/s':'—')+(measure(speed)&&timing?.partial?'（部分）':''));
+    const timingValue=el('analytics-timing').querySelector('.chart-center strong');
+    timingValue.title=range()+'活跃耗时：'+duration(timing?.activeMs);
+    timingValue.setAttribute('aria-label',timingValue.title);
     const c=timing?.counts;
     const observed=count(c?.timedModelCalls)&&count(c?.modelCalls)?'模型计时 '+fmt(c.timedModelCalls)+'/'+fmt(c.modelCalls)+' 次。':'';
-    text('analytics-timing-note',timing?'按可核实的日志区间累计，未将未知耗时计为 0。'+(timing.partial?' 计时可能不完整。':'')+(p?.countsPartial?' 次数可能不完整。':'')+observed:'暂无可用的耗时证据；不以请求数推测耗时。');
+    const timingDescription=timing?'按可核实的日志区间累计，未将未知耗时计为 0。'+(timing.partial?' 计时可能不完整。':'')+(p?.countsPartial?' 次数可能不完整。':'')+observed:'暂无可用的耗时证据；不以请求数推测耗时。';
+    el('analytics-timing-heading').title=timingDescription;
+    el('analytics-timing').setAttribute('role','group');
+    el('analytics-timing').setAttribute('aria-label','耗时统计；'+timingDescription);
     for(const kind of ['projects','skills','tools','commands'])ranking('analytics-'+kind,p?.[kind],kind,Array.isArray(p?.[kind]),partial||p?.countsPartial===true);
     heatmap(value);
     // Preserve the *outer* modal reading position across streamed data
