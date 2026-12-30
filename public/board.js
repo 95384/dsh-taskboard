@@ -247,7 +247,7 @@ const usageMeter = (() => {
     signature=next;
     const status=u?.status||'unavailable', usable=status!=='unavailable';
     const periods=[u?.today,u?.total].map(b=>usable&&integer(b?.totalTokens)?b:null);
-    const [today,total]=periods,sessions=u?.sessions;
+    const [today,total]=periods;
     const limited=status==='partial'||periods.some(b=>b&&(b.missingCalls>0||b.incompleteCalls>0));
     const badge=!usable?'暂不可用':status==='loading'?'统计中':limited?'部分':!total?'未报告':'';
     line('usage-today',format(today?.totalTokens,true));line('usage-total',format(total?.totalTokens,true));
@@ -259,36 +259,6 @@ const usageMeter = (() => {
     el('usage-extra').hidden=!total;el('usage-health').hidden=!badge;line('usage-health',badge);
     const summary='Token 用量：今日 '+format(today?.totalTokens)+'，累计 '+format(total?.totalTokens)+(badge?'（'+badge+'）':'');
     el('token-usage').setAttribute('aria-label',summary+'，查看明细');
-    const date=typeof u?.day==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(u.day)?u.day:'';
-    const zone=typeof u?.timezone==='string'&&u.timezone.length<=80?u.timezone:'';
-    line('usage-scope','本 DSH 配置中所有项目保留的会话（含归档及子会话），不是账号账单。'+(date?'今日：'+date+(zone?'（'+zone+'）':'')+'。':''));
-    const rows=[];
-    function add(label,key,indent=false,missing=null) {
-      const tr=node('tr',indent?'usage-detail':''), th=node('th','',label);th.scope='row';tr.append(th);
-      for(const b of periods){
-        const v=b?.[key], incomplete=missing&&b?.[missing]>0;
-        tr.append(node('td','',incomplete&&v===0?'—':format(v)+(incomplete&&integer(v)?'（部分）':'')));
-      }
-      rows.push(tr);
-    }
-    if(today||total){
-      add('总 Token','totalTokens');add('输入（含缓存）','inputTokens');add('未缓存输入','uncachedInputTokens',true);
-      add('缓存读取','cacheReadTokens',true,'cacheReadIncomplete');add('缓存写入','cacheWriteTokens',true,'cacheWriteIncomplete');
-      if(periods.some(b=>b?.unclassifiedCacheTokens>0))add('缓存未细分','unclassifiedCacheTokens',true);
-      add('输出','outputTokens');
-    }
-    el('usage-metrics').replaceChildren(...rows);el('usage-breakdown').hidden=!rows.length;
-    const notes=[];
-    if(!usable)notes.push('暂时无法读取用量，稍后会自动重试。');
-    else if(status==='loading'){
-      notes.push(sessions&&integer(sessions.scanned)&&integer(sessions.total)?'正在统计会话：'+sessions.scanned+'/'+sessions.total+'。':'正在统计保留的会话。');
-    }else if(!total) notes.push('没有已报告的用量。');
-    if(limited)notes.push('仅显示已记录的用量，可能不完整。');
-    if(total?.missingCalls>0)notes.push(exact.format(total.missingCalls)+' 次调用没有用量记录。');
-    if(sessions?.unavailable>0)notes.push(exact.format(sessions.unavailable)+' 个会话无法读取。');
-    if(total?.cacheReadIncomplete>0||total?.cacheWriteIncomplete>0)notes.push('部分调用未区分缓存读取和写入。');
-    if(usable)notes.push('总量为输入加输出；缓存已计入输入。破折号表示没有可用数据。');
-    line('usage-note',notes.join(''));
   }
   function schedule(ms) {
     if(!visiblePage()||controller)return;
@@ -520,16 +490,41 @@ const analyticsPanel=(()=>{
     signature=next;
     const top=body.scrollTop,p=analysis?.periods?.[period],reported=value?.[period];
     const partial=analysis?.status==='partial'||value?.status==='partial'||value?.status==='loading';
-    const titles={ready:'分析已更新。',loading:'正在统计保留的会话…',partial:'仅显示已获得的分析记录，可能不完整。',unavailable:'暂时无法读取分析，正在自动重试。'};
-    const coverage=analysis?.coverage??p?.coverage;
-    const cover=coverage&&count(coverage.covered)&&count(coverage.expected)?'（'+fmt(coverage.covered)+' / '+fmt(coverage.expected)+' 个会话）':'';
-    text('analytics-status',(titles[phase]||titles.unavailable)+cover);
+    // Only a real host loading state (or the initial read before any
+    // response) can show scan progress. Partial/unavailable are outcomes,
+    // not evidence of ongoing scanning; never infer progress from gaps.
+    // A failed analysis GET has no current authoritative scan state.
+    // Use the independent compact snapshot only for the initial read, not
+    // as a stale loading flag after transport or analysis errors.
+    const base=value??(phase==='loading'?usageSnapshot:null);
+    const sessions=base?.sessions;
+    const coverage=analysis?.periods?.total?.coverage;
+    const baseLoading=base?.status==='loading';
+    const validProgress=(done,total)=>count(done)&&count(total)&&total>0&&done<=total;
+    let progress='';
+    if(baseLoading)
+      progress=validProgress(sessions?.scanned,sessions?.total)
+        ? '正在读取会话 '+fmt(sessions.scanned)+' / '+fmt(sessions.total)
+        : '正在读取会话…';
+    else if(analysis?.status==='loading')
+      progress=validProgress(coverage?.covered,coverage?.expected)
+        ? '正在分析会话 '+fmt(coverage.covered)+' / '+fmt(coverage.expected)
+        : '正在读取会话分析记录…';
+    else if(phase==='loading'&&!value)progress='正在读取会话…';
+    const progressRow=el('analytics-scan-progress');
+    text('analytics-scan-progress',progress);progressRow.hidden=!progress;
+    progressRow.title=progress;
     el('analytics-today').setAttribute('aria-pressed',String(period==='today'));
     el('analytics-total').setAttribute('aria-pressed',String(period==='total'));
     const total=count(reported?.totalTokens)?reported.totalTokens:null;
     donut('analytics-composition',comp,p?.composition,fmt(total,true),range()+'实际 Token',{estimated:true});
     el('analytics-composition').querySelector('.chart-center strong').title=total!==null?fmt(total)+' Token':'用量未报告';
-    text('analytics-composition-note',p?.composition?'构成为日志估算的分配，比例以已归集类别合计计算；中间总量取模型实际报告。'+(p.compositionPartial||partial?' 部分分类可能不完整。':''):'暂无可用的分类估算；破折号表示未知，而不是零。');
+    const scope='本配置保留会话，非账号账单。';
+    const compNote=p?.composition?'分类按日志估算分配，圆心为实际报告。':'分类暂无可用估算；— 表示未知。';
+    const unavailable=phase==='unavailable'?'详细分析暂不可用，将自动重试。':'';
+    const incomplete=p?.compositionPartial||partial?'部分统计不完整。':'';
+    const missing=count(reported?.missingCalls)&&reported.missingCalls>0?'缺失 '+fmt(reported.missingCalls)+' 次用量记录。':'';
+    text('analytics-composition-note',scope+compNote+incomplete+unavailable+missing);
     const timing=p?.timing;
     donut('analytics-timing',times,timing,shortDuration(timing?.activeMs),range()+'活跃耗时',{timing:true,counts:timing?.counts});
     el('analytics-timing').querySelector('.chart-center strong').title=duration(timing?.activeMs);

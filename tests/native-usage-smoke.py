@@ -188,10 +188,17 @@ def native_header(board,page,width,height,amount,open_popover=True):
     assert geom['projectRight']<=geom['viewport']+1 and geom['documentWidth']<=geom['viewport']+1,geom
     if open_popover:
         trigger.click();pop=board.locator('#token-usage-info');expect(pop).to_be_visible()
-        expect(board.locator('#usage-breakdown')).to_be_visible()
+        if pop.locator('#usage-breakdown').count():
+            # Original v1.0.21-1.0.24 historical usage modal.
+            expect(board.locator('#usage-breakdown')).to_be_visible()
+            assert board.locator('#usage-scope').inner_text().strip() and board.locator('#usage-note').inner_text().strip()
+        else:
+            # v1.0.25+ intentionally removes the old table/long instructions,
+            # while keeping the exact API assertions earlier in this test.
+            expect(board.locator('.analytics-body > .analytics-activity:first-child')).to_be_visible()
+            expect(board.locator('#usage-scope,#usage-note,#usage-breakdown')).to_have_count(0)
         panel=pop.evaluate("""node=>{const r=node.getBoundingClientRect();return {x:r.x,y:r.y,w:r.width,h:r.height,W:innerWidth,H:innerHeight}}""")
         assert panel['x']>=-1 and panel['y']>=-1 and panel['x']+panel['w']<=panel['W']+1 and panel['y']+panel['h']<=panel['H']+1,panel
-        assert board.locator('#usage-scope').inner_text().strip() and board.locator('#usage-note').inner_text().strip()
         pop.get_by_role('button',name='关闭用量明细').click()
     print('PASS: native header viewport',width,height,'=> iframe',geom['viewport'],'usage',amount,'no overlaps or page overflow.',flush=True)
 

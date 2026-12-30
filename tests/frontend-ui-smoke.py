@@ -35,7 +35,7 @@ def run(top,url):
     usage_total={**usage_fields,"totalTokens":34567,"inputTokens":30567,"outputTokens":4000,"uncachedInputTokens":30000,"cacheReadTokens":560,"cacheWriteTokens":7}
     usage={"scope":"retained-profile-sessions","status":"ready","today":usage_day.copy(),"total":usage_total.copy(),
            "day":"2026-12-31","timezone":"Asia/Shanghai","sessions":{"total":3,"scanned":3,"unavailable":0}}
-    usage_reads=[];usage_down=[False];analytics_reads=[];analytics_down=[False]
+    usage_reads=[];usage_down=[False];analytics_reads=[];analytics_down=[False];analytics_hold=[False];analytics_held=[]
     keys=("systemPrompt","toolDefinitions","userMessage","injectedContent","skillInjection","toolCall","modelReasoning","modelReply","unattributed")
     def analytics_period(total,day=False):
         sample=[11,12,13,14,15,16,17,18]
@@ -80,6 +80,7 @@ def run(top,url):
             if u.path.endswith("/analytics"):
                 assert not u.query and req.headers.get("x-board-analytics")=="local"
                 analytics_reads.append(time.monotonic())
+                if analytics_hold[0]:analytics_held.append(route);return
                 if analytics_down[0]: route.fulfill(status=503,json={"error":"analysis temporarily unavailable"});return
                 route.fulfill(json={**usage,"analytics":analytics});return
             if u.path.endswith("/usage"):
@@ -385,9 +386,49 @@ def run(top,url):
     # Header meter: local retained sessions, not a context-window estimate.
     # Polling it must not dirty cards, move focus or add a single write.
     assert not analytics_reads,"Expensive analytics must not read while the dialog is closed"
+    # Real host loading status, not inferred from incomplete coverage.
+    # A base scan reads known session counts; a subsequent analysis scan
+    # reads its own actual total-period coverage. Completion removes the row.
+    analytics["status"]="loading"
+    analytics["periods"]["total"]["coverage"]={"covered":1,"expected":3}
+    usage.update(status="loading",today=None,total=None,sessions={"total":0,"scanned":0,"unavailable":0})
     q("#token-usage").focus();top.keyboard.press("Enter")
     expect(q("#token-usage-info")).to_be_visible()
-    expect(q("#analytics-status")).to_contain_text("分析已更新",timeout=12000)
+    progress=q("#analytics-scan-progress")
+    expect(progress).to_have_text("正在读取会话…",timeout=12000);expect(progress).to_be_visible()
+    # Host has not discovered inventory: no fabricated 0/0 percentage,
+    # but its authoritative loading state still warrants the concise label.
+    usage["sessions"]={"total":3,"scanned":0,"unavailable":0}
+    expect(progress).to_have_text("正在读取会话 0 / 3",timeout=8000);expect(progress).to_be_visible()
+    bounds=progress.bounding_box()
+    head=q("#token-usage-info .analytics-head").bounding_box();main=q("#token-usage-info .analytics-body").bounding_box()
+    assert bounds["height"]<32 and bounds["y"]>=head["y"]+head["height"]-1 and bounds["y"]+bounds["height"]<=main["y"]+1,(bounds,head,main)
+    usage.update(status="ready",today=usage_day.copy(),total=usage_total.copy(),sessions={"total":3,"scanned":3,"unavailable":0})
+    expect(progress).to_have_text("正在分析会话 1 / 3",timeout=8000)
+    # Partial is a completed but incomplete result. Even with 1/3
+    # coverage it must never show a loading row or invent percentages.
+    analytics["status"]="partial"
+    expect(q("#analytics-composition-note")).to_contain_text("部分统计不完整",timeout=8000)
+    expect(progress).to_be_hidden();expect(progress).to_have_text("")
+    analytics["status"]="ready"
+    analytics["periods"]["total"]["coverage"]={"covered":3,"expected":3}
+    expect(q("#analytics-composition-note")).not_to_contain_text("部分统计不完整",timeout=8000)
+    expect(progress).to_be_hidden();expect(progress).to_have_text("")
+    # Leave a normal refresh pending. A request merely being in flight
+    # is not evidence of a new scan, and must not flash the progress row.
+    analytics_hold[0]=True;until=time.monotonic()+6
+    while not analytics_held and time.monotonic()<until:top.wait_for_timeout(50)
+    assert analytics_held,"Expected a real in-flight analytics refresh"
+    expect(progress).to_be_hidden();expect(progress).to_have_text("")
+    expect(q("#analytics-composition .chart-center strong")).to_have_text("34.6k")
+    analytics_hold[0]=False
+    for pending_read in analytics_held:pending_read.fulfill(json={**usage,"analytics":analytics})
+    analytics_held.clear()
+    # Removed metadata/table/notice must not exist, even as invisible DOM.
+    assert not q("#token-usage-info .eyebrow,#usage-scope,#usage-exact-heading,#usage-breakdown,#usage-metrics,#usage-note,#analytics-status,.analytics-account,.analytics-coverage").count()
+    expect(q("#usage-heading")).to_have_text("Token 用量明细")
+    assert q("#token-usage-info .analytics-body").evaluate("e=>e.firstElementChild.classList.contains('analytics-activity')")
+
     expect(q("#analytics-composition .chart-legend li")).to_have_count(9)
     expect(q("#analytics-timing .chart-legend li")).to_have_count(6)
     expect(q("#analytics-composition .chart-center strong")).to_have_text("34.6k")
@@ -422,7 +463,6 @@ def run(top,url):
     expect(q('#analytics-heatmap [data-day="2026-03-11"]')).to_be_focused()
     expect(q("#analytics-heat-detail")).to_contain_text("未知")
 
-    expect(q("#usage-scope")).to_contain_text("Asia/Shanghai")
     expect(q("#usage-today")).to_have_text("163");expect(q("#usage-total")).to_have_text("34.6k")
     expect(q("#usage-input")).to_have_text("30.6k");expect(q("#usage-output")).to_have_text("4k")
     if environ.get("DSH_TEST_ANALYTICS_SCREENSHOT"):
@@ -430,12 +470,11 @@ def run(top,url):
         q("#token-usage-info .analytics-body").evaluate("e=>e.scrollTop=0")
         q("#token-usage-info").screenshot(path=environ["DSH_TEST_ANALYTICS_SCREENSHOT"])
 
-    def metric(label):
-        return q("#usage-metrics tr").filter(has=page.get_by_role("rowheader",name=label,exact=True)).locator("td")
-    assert metric("总 Token").all_text_contents()==["163","34,567"]
-    assert metric("输入（含缓存）").all_text_contents()==["133","30,567"]
-    assert metric("缓存读取").all_text_contents()==["60","560"] and metric("缓存写入").all_text_contents()==["3","7"]
-    for w,h in [(1282,820),(760,420),(360,440)]:
+    expect(q("#usage-total")).to_have_attribute("title","34,567 Token")
+    expect(q("#usage-today")).to_have_attribute("title","163 Token")
+    expect(q("#usage-input")).to_have_attribute("title","30,567 Token")
+    expect(q("#usage-output")).to_have_attribute("title","4,000 Token")
+    for w,h in [(1920,1032),(1282,820),(760,420),(620,640),(360,440)]:
         top.set_viewport_size({"width":w,"height":h});assert_full_height()
         boxes=[q(x).bounding_box() for x in [".topbar .identity","#token-usage",".topbar .project"]]
         left,middle,right=boxes
@@ -449,11 +488,22 @@ def run(top,url):
           return {v:[...d.querySelectorAll('*')].filter(e=>e.getClientRects().length&&e.scrollHeight>e.clientHeight+2&&/auto|scroll/.test(getComputedStyle(e).overflowY)).map(e=>e.className||e.id),
             outer:body.scrollWidth-body.clientWidth,heat:grid.scrollWidth-grid.clientWidth,close:d.querySelector('#analytics-close').getBoundingClientRect().bottom,
             bottom:d.getBoundingClientRect().bottom,cards:cards.length,main:getComputedStyle(d.querySelector('.analytics-main-grid')).gridTemplateColumns,
-            rank:getComputedStyle(d.querySelector('.analytics-rank-grid')).gridTemplateColumns};
+            rank:getComputedStyle(d.querySelector('.analytics-rank-grid')).gridTemplateColumns,
+            range:body.scrollHeight-body.clientHeight,
+            heatFirst:body.firstElementChild.classList.contains('analytics-activity'),
+            header:d.querySelector('.analytics-head').getBoundingClientRect().height,
+            bodyFirst:body.firstElementChild.getBoundingClientRect().height};
         }""")
-        assert geo["v"]==["analytics-body"] and geo["outer"]<=2 and geo["close"]<geo["bottom"] and geo["cards"]==6,geo
+        assert geo["v"]==(["analytics-body"] if geo["range"]>2 else []) and geo["outer"]<=2 and geo["close"]<geo["bottom"] and geo["cards"]==6,geo
+        assert geo["heatFirst"] and geo["header"]<100 and geo["bodyFirst"]<(330 if w<=360 else 290),geo
+        expect(progress).to_be_hidden()
         if w==1282:assert len(geo["main"].split())==2 and len(geo["rank"].split())==4,geo
-        if w==360:assert geo["heat"]>20 and len(geo["main"].split())==1 and len(geo["rank"].split())==1,geo
+        if w==360:
+            assert geo["heat"]>20 and len(geo["main"].split())==1 and len(geo["rank"].split())==1,geo
+            if environ.get("DSH_TEST_ANALYTICS_SCREENSHOT"):
+                q("#token-usage-info .analytics-body").evaluate("e=>e.scrollTop=0")
+                destination=Path(environ["DSH_TEST_ANALYTICS_SCREENSHOT"])
+                q("#token-usage-info").screenshot(path=str(destination.with_name(destination.stem+"-narrow.png")))
     top.set_viewport_size({"width":1282,"height":820})
     q('#analytics-heatmap [data-day="2026-03-11"]').focus()
     scroll=q("#token-usage-info .analytics-body");scroll.evaluate("e=>e.scrollTop=Math.min(220,e.scrollHeight-e.clientHeight)")
@@ -467,7 +517,8 @@ def run(top,url):
     # while composition, timing and rankings are explicitly unavailable.
     saved_periods=analytics["periods"]
     analytics.update(status="unavailable",periods={"today":None,"total":None})
-    expect(q("#analytics-status")).to_contain_text("暂时无法读取分析",timeout=8000)
+    expect(q("#analytics-composition-note")).to_contain_text("详细分析暂不可用",timeout=8000)
+    expect(progress).to_be_hidden();expect(progress).to_have_text("")
     expect(q("#analytics-composition .chart-center strong")).to_have_text("34.6k")
     assert q("#analytics-composition .chart-amount").all_text_contents()==["—"]*9
     expect(q("#analytics-timing .chart-center strong")).to_have_text("—")
@@ -476,18 +527,26 @@ def run(top,url):
     q('#analytics-heatmap [data-day="2026-10-11"]').hover()
     expect(q("#analytics-heat-detail")).to_contain_text("1B Token")
     expect(q("#usage-total")).to_have_text("34.6k")
-    # A network error, on the other hand, cannot claim old days are known.
+    # A network error cannot claim old days are known. The independent
+    # compact meter may itself have restarted a scan during that outage;
+    # its loading flag must not resurrect analysis loading after a failed GET.
+    usage.update(status="loading",today=None,total=None,sessions={"total":3,"scanned":0,"unavailable":0})
+    expect(q("#usage-health")).to_have_text("统计中",timeout=7000)
     analytics_down[0]=True
     expect(q('#analytics-heatmap [data-day="2026-10-11"]')).to_have_attribute("data-status","unknown",timeout=12000)
     expect(q("#analytics-composition .chart-center strong")).to_have_text("—")
+    expect(progress).to_be_hidden();expect(progress).to_have_text("")
     assert set(q("#analytics-heatmap .heat-day").evaluate_all("(els)=>els.map(e=>e.dataset.status)"))=={"unknown"}
-    expect(q("#usage-total")).to_have_text("34.6k")
+    expect(q("#usage-health")).to_have_text("统计中")
+    usage.update(status="ready",today=usage_day.copy(),total=usage_total.copy(),sessions={"total":3,"scanned":3,"unavailable":0})
+    expect(q("#usage-total")).to_have_text("34.6k",timeout=7000)
+    expect(progress).to_be_hidden();expect(progress).to_have_text("")
     top.keyboard.press("Escape");expect(q("#token-usage-info")).to_be_hidden();expect(q("#token-usage")).to_be_focused()
     # Reopen immediately rather than waiting out network-failure backoff.
     # This also verifies closed polling at the normal healthy 2.5s interval.
     analytics_down[0]=False;analytics.update(status="ready",periods=saved_periods)
-    q("#token-usage").click();expect(q("#analytics-status")).to_contain_text("分析已更新",timeout=8000)
-    expect(q('#analytics-heatmap [data-day="2026-10-11"]')).to_have_attribute("data-status","ready")
+    q("#token-usage").click();expect(q('#analytics-heatmap [data-day="2026-10-11"]')).to_have_attribute("data-status","ready",timeout=8000)
+    expect(progress).to_be_hidden();expect(q("#analytics-composition .chart-center strong")).to_have_text("34.6k")
     # A short initial calendar fragment should keep its dates but not crowd
     # out the label for January, the first complete month of this window.
     usage["day"]="2026-12-29"
@@ -504,17 +563,20 @@ def run(top,url):
     top.keyboard.press("Escape");expect(q("#token-usage-info")).to_be_hidden()
     closed_reads=len(analytics_reads);top.wait_for_timeout(3400);assert len(analytics_reads)==closed_reads,"Closed modal must stop analytics polling"
     print("PASS: analytics 200 detail-unavailable retains exact known/partial daily cells; transport failure resets activity to unknown while independent usage still works.",flush=True)
-    print("PASS: independent local analytics modal, exact usage unchanged, Token and timing JIT charts, actual ranking counts, safe literal names, 365-day calendar four quantiles/zero/partial/unknown, keyboard and hover, 1282/760/360 responsive single scroll, retained focus/position, independent failure, no expensive closed polling or writes.",flush=True)
+    print("PASS: streamlined analytics modal, no old metadata/table DOM, heatmap first, true base/analysis loading progress only and hidden on ready/partial/error, 1920/1282/760/620/360 geometry, independent failure, exact compact usage unchanged, six charts/ranks, 365-day heatmap keyboard/hover, retained focus/position, no writes.",flush=True)
     top.set_viewport_size({"width":1200,"height":740})
     q("#search").focus();page.evaluate("window.__originalMeterCard=document.querySelector('.card')")
     usage.update(status="partial");usage["total"].update(missingCalls=1,cacheReadIncomplete=1,cacheReadTokens=0,unclassifiedCacheTokens=560)
     # No special signal: consume the metering timer while the normal state stays unchanged.
     expect(q("#usage-health")).to_have_text("部分",timeout=6000)
     expect(q("#search")).to_be_focused();assert page.evaluate("window.__originalMeterCard===document.querySelector('.card')")
-    q("#token-usage").click();expect(q("#usage-note")).to_contain_text("可能不完整")
-    assert metric("缓存读取").all_text_contents()==["60","—"] and metric("缓存未细分").all_text_contents()==["0","560"]
+    q("#token-usage").click();expect(q("#analytics-composition-note")).to_contain_text("部分统计不完整",timeout=8000)
+    expect(q("#analytics-composition-note")).to_contain_text("缺失 1 次用量记录")
+    expect(progress).to_be_hidden()
+    expect(q("#usage-total")).to_have_attribute("title","34,567 Token")
     usage.update(today=None,total=None);expect(q("#usage-total")).to_have_text("—",timeout=6000)
-    expect(q("#usage-today")).to_have_text("—");expect(q("#usage-breakdown")).to_be_hidden()
+    expect(q("#usage-today")).to_have_text("—");expect(q("#usage-total")).to_have_attribute("title","用量未报告")
+    expect(progress).to_be_hidden()
     usage_down[0]=True;expect(q("#usage-health")).to_have_text("暂不可用",timeout=7000)
     expect(q("#new")).to_be_enabled();expect(q("#page-error")).to_be_hidden()
     usage_down[0]=False;usage.update(status="ready",today=usage_day.copy(),total=usage_total.copy())
@@ -536,7 +598,7 @@ def run(top,url):
     usage.update(today=usage_day.copy(),total=usage_total.copy())
     expect(q("#usage-total")).to_have_text("34.6k",timeout=6800)
     print("PASS: k/M/B decade thresholds, rounding and exact hover/accessible totals; no 万/亿 units.",flush=True)
-    print("PASS: passive Token header, exact today/all-time/cache dialog, incomplete/unknown/404 and recovery; 1282x820/760x420/360x440 geometry; no card redraw, lost focus or sends.",flush=True)
+    print("PASS: passive Token header, exact today/all-time hover, incomplete/unknown/404 and recovery; 1282x820/760x420/360x440 geometry; no card redraw, lost focus or sends.",flush=True)
     if environ.get("DSH_TEST_ANALYTICS_ONLY")=="1":return
     # Four lanes: every dashed placeholder is exactly the same height as a
     # collapsed short or long card, including the inline create action.

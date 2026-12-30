@@ -143,11 +143,51 @@ def auth(browser,ctx,origin):
     assert ctx.request.get(url,headers={'x-board-analytics':'local'},max_redirects=0).status==200
     print('PASS: actual analytics rejects unauthenticated, missing marker and foreign Origin; authentic owner local header succeeds.',flush=True)
 
+
+def loading_indicator(board,page,log):
+    # Observe the actual lazy cold-history analytics scan before any
+    # authenticated read of this endpoint. Holding only subsequent requests
+    # gives us time to inspect the true first/loading response. No fabricated
+    # response, fake loading state or artificial browser clock.
+    before=n.read_calls(log);held=[];requests=[]
+    pattern='**/studio-taskboard-api/analytics'
+    def gate(route):
+        if route.request.method!='GET':route.continue_();return
+        requests.append(route.request)
+        if len(requests)==1:route.continue_()
+        else:held.append(route)
+    page.route(pattern,gate)
+    modal=board.locator('dialog#token-usage-info[open]')
+    progress=board.locator('#analytics-scan-progress')
+    try:
+        with page.expect_response(lambda r:r.url.split('?')[0].endswith(API) and r.request.method=='GET' and r.status==200,timeout=20000) as first:
+            board.locator('#token-usage').click()
+        initial=first.value.json()
+        scanning=initial.get('status')=='loading' or (initial.get('analytics') or {}).get('status')=='loading'
+        assert scanning,('Expected official initial cold analytics scan loading',initial.get('status'),(initial.get('analytics') or {}).get('status'),initial.get('sessions'))
+        expect(modal).to_be_visible()
+        expect(progress).to_be_visible()
+        assert progress.inner_text().strip(), 'Visible scan progress must not be an empty row'
+        print('PASS: first actual lazy cold-scan API response reports loading and the compact scan indicator appears in the open native analytics modal.',flush=True)
+    finally:
+        page.unroute(pattern,gate)
+        for route in held:
+            try:route.continue_()
+            except Exception:pass
+    expect(progress).to_be_hidden(timeout=30000)
+    assert progress.evaluate('el=>el.hidden&&el.getBoundingClientRect().height===0')
+    settled=analytics(page)
+    assert settled.get('status')!='loading' and settled.get('analytics',{}).get('status')!='loading',settled.get('status')
+    assert n.read_calls(log)==before
+    board.locator('#analytics-close').click();expect(modal).not_to_be_visible()
+    print('PASS: real scan completion hides the entire progress row with no reserved height, no additional model calls.',flush=True)
+
+
 def ui(board,page,snapshot,log):
     calls=n.read_calls(log)
     # Real compact header remains visually bounded; the full detail is a
     # modal on top of the existing board, not a new browser page or route.
-    for width,height in ((1622,466),(1282,820),(620,640)):
+    for width,height in ((1920,1032),(1622,466),(1282,820),(620,640)):
         page.set_viewport_size({'width':width,'height':height})
         trigger=board.locator('#token-usage');expect(trigger).to_be_visible(timeout=20000)
         # Known fixture totals deliberately exceed 1,000 so real native UI
@@ -159,6 +199,22 @@ def ui(board,page,snapshot,log):
         assert header['A']<=header['B']+1 and header['C']<=header['D']+1 and header['E']<=header['W']+1 and header['doc']<=header['W']+1,header
         board.locator('#token-usage').click()
         modal=board.locator('dialog#token-usage-info[open]');expect(modal).to_be_visible(timeout=15000)
+        # The exact usage endpoint and nine estimated category invariants
+        # are still tested independently; remove only the redundant UI table.
+        assert not board.locator('#usage-metrics,#usage-breakdown,#usage-exact-heading,#usage-scope,#usage-note,#analytics-status,.analytics-account').count()
+        assert not modal.get_by_role('heading',name='实际报告用量',exact=True).count()
+        expect(board.locator('#analytics-scan-progress')).to_be_hidden(timeout=20000)
+        assert board.locator('#analytics-scan-progress').evaluate('el=>el.hidden&&el.getBoundingClientRect().height===0')
+        heat=board.locator('.analytics-body>.analytics-activity:first-child')
+        expect(heat).to_have_count(1)
+        assert modal.evaluate('''el=>{
+          const body=el.querySelector('.analytics-body'),heat=body.firstElementChild;
+          const ids=['analytics-composition','analytics-timing','analytics-projects','analytics-skills','analytics-tools','analytics-commands'];
+          return body.scrollTop<=2&&heat.classList.contains('analytics-activity')&&ids.every(id=>{
+            const card=el.querySelector('#'+id);
+            return card&&!!(heat.compareDocumentPosition(card)&Node.DOCUMENT_POSITION_FOLLOWING)&&heat.getBoundingClientRect().bottom<=card.getBoundingClientRect().top+1;
+          });
+        }'''), 'Heatmap must precede every six-card statistics panel visually and in DOM, at top of the outer scroll'
         for selector in ('#analytics-composition','#analytics-timing','#analytics-projects','#analytics-skills','#analytics-tools','#analytics-commands'):
             expect(board.locator(selector)).to_be_visible(timeout=15000)
         expect(board.locator('#analytics-skills')).to_contain_text(SKILL,timeout=15000)
@@ -187,7 +243,7 @@ def ui(board,page,snapshot,log):
         assert geometry['documentWidth']<=geometry['W']+1,geometry
         assert ARG not in modal.inner_text() and BODY not in modal.inner_text() and REASON not in modal.inner_text()
         board.locator('#analytics-close').click();expect(modal).not_to_be_visible()
-        print(f'PASS: actual native analytics six cards, period switch, dated heatmap button/detail, compact header, bounded modal and only outer vertical scroll at {width}x{height}: {geometry}.',flush=True)
+        print(f'PASS: actual native analytics heatmap-first, six cards, removed old actual-usage table and top status row, period switch, dated heatmap button/detail, compact header, bounded modal and only outer vertical scroll at {width}x{height}: {geometry}.',flush=True)
     assert n.read_calls(log)==calls
 
 def shell_fixture(page,sid,log):
@@ -261,6 +317,7 @@ def run(tgz):
                 with n.boot(cli,ws,env,base,port,patch) as login:
                     ctx,page,board=d.open_board(browser,origin,login)
                     try:
+                        loading_indicator(board,page,log)
                         auth(browser,ctx,origin)
                         previous=['A','B','B2','F']
                         historical=usage.wait_summary(page,previous,1)

@@ -54,8 +54,7 @@
   <dialog id="token-usage-info" class="analytics-dialog" aria-labelledby="usage-heading">
     <header class="analytics-head">
       <div class="analytics-heading">
-        <p class="eyebrow">本配置 · 使用分析</p><h2 id="usage-heading">Token 用量明细</h2>
-        <p id="usage-scope" class="usage-scope"></p>
+        <h2 id="usage-heading">Token 用量明细</h2>
       </div>
       <div class="analytics-head-actions">
         <div class="analytics-period" role="group" aria-label="统计时间范围">
@@ -65,17 +64,17 @@
         <button id="analytics-close" class="icon-btn" type="button" aria-label="关闭用量明细"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
       </div>
     </header>
+    <p id="analytics-scan-progress" class="analytics-scan-progress" role="status" aria-live="polite" hidden></p>
     <div class="analytics-body">
-      <section class="analytics-account analytics-card" aria-labelledby="usage-exact-heading">
-        <div><h3 id="usage-exact-heading">实际报告用量</h3>
-          <table id="usage-breakdown" class="usage-breakdown" hidden>
-            <thead><tr><th scope="col">计量项</th><th scope="col">今日</th><th scope="col">累计</th></tr></thead>
-            <tbody id="usage-metrics"></tbody>
-          </table>
-        </div>
-        <div class="analytics-coverage">
-          <p id="usage-note" class="usage-note">正在读取统计…</p>
-          <p id="analytics-status" class="analytics-status" role="status">正在读取分析…</p>
+      <section class="analytics-card analytics-activity" aria-labelledby="analytics-activity-heading">
+        <div class="analytics-card-head"><h3 id="analytics-activity-heading"><svg class="icon" aria-hidden="true"><use href="#i-analytics-calendar"/></svg>Token 活跃热力图</h3><span id="analytics-heat-range" class="analytics-caption">近 12 个月</span></div>
+        <p id="analytics-heat-help" class="analytics-caption">按日统计；使用方向键浏览日期。部分统计和未知日不会当作零用量。</p>
+        <div class="analytics-heat-scroll"><div id="analytics-heatmap" class="analytics-heatmap" role="group" aria-label="过去12个月每日 Token 用量"></div></div>
+        <div class="analytics-heat-foot">
+          <p id="analytics-heat-detail" role="status" aria-live="polite"></p>
+          <div class="analytics-heat-legend" aria-label="颜色说明：未知、部分、零、已知非零用量由少至多">
+            <span><i class="heat-swatch heat-unknown"></i>未知</span><span><i class="heat-swatch heat-partial"></i>部分</span><span><i class="heat-swatch heat-0"></i>0</span><span>少 <i class="heat-swatch heat-1"></i><i class="heat-swatch heat-2"></i><i class="heat-swatch heat-3"></i><i class="heat-swatch heat-4"></i> 多</span>
+          </div>
         </div>
       </section>
       <div class="analytics-main-grid">
@@ -96,17 +95,6 @@
         <section class="analytics-card" aria-labelledby="analytics-tools-heading"><h3 id="analytics-tools-heading"><svg class="icon" aria-hidden="true"><use href="#i-analytics-tool"/></svg>工具调用</h3><p id="analytics-tools-summary" class="analytics-caption"></p><ul id="analytics-tools" class="analytics-ranking"></ul></section>
         <section class="analytics-card" aria-labelledby="analytics-commands-heading"><h3 id="analytics-commands-heading"><svg class="icon" aria-hidden="true"><use href="#i-analytics-command"/></svg>命令执行</h3><p id="analytics-commands-summary" class="analytics-caption"></p><ul id="analytics-commands" class="analytics-ranking"></ul></section>
       </div>
-      <section class="analytics-card analytics-activity" aria-labelledby="analytics-activity-heading">
-        <div class="analytics-card-head"><h3 id="analytics-activity-heading"><svg class="icon" aria-hidden="true"><use href="#i-analytics-calendar"/></svg>Token 活跃热力图</h3><span id="analytics-heat-range" class="analytics-caption">近 12 个月</span></div>
-        <p id="analytics-heat-help" class="analytics-caption">按日统计；使用方向键浏览日期。部分统计和未知日不会当作零用量。</p>
-        <div class="analytics-heat-scroll"><div id="analytics-heatmap" class="analytics-heatmap" role="group" aria-label="过去12个月每日 Token 用量"></div></div>
-        <div class="analytics-heat-foot">
-          <p id="analytics-heat-detail" role="status" aria-live="polite"></p>
-          <div class="analytics-heat-legend" aria-label="颜色说明：未知、部分、零、已知非零用量由少至多">
-            <span><i class="heat-swatch heat-unknown"></i>未知</span><span><i class="heat-swatch heat-partial"></i>部分</span><span><i class="heat-swatch heat-0"></i>0</span><span>少 <i class="heat-swatch heat-1"></i><i class="heat-swatch heat-2"></i><i class="heat-swatch heat-3"></i><i class="heat-swatch heat-4"></i> 多</span>
-          </div>
-        </div>
-      </section>
     </div>
   </dialog>
   <dialog id="detail" aria-labelledby="detail-title">
