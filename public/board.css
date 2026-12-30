@@ -91,12 +91,14 @@ dialog::backdrop{background:#12191370}#editor{width:min(600px,calc(100vw - 28px)
 .card{cursor:pointer}
 #detail{width:min(1050px,calc(100vw - 28px));max-height:92dvh;overflow:hidden}
 #detail[open]{display:flex;flex-direction:column}
-.detail-head{display:flex;align-items:flex-start;justify-content:space-between;gap:15px;padding:17px 22px;border-bottom:1px solid var(--soft-line)}
+.detail-head{flex:none;display:flex;align-items:flex-start;justify-content:space-between;gap:15px;padding:17px 22px;border-bottom:1px solid var(--soft-line)}
 .detail-heading{min-width:0}.detail-heading h2{font-size:clamp(19px,2.7vw,27px);line-height:1.3;margin:4px 0 8px;overflow-wrap:anywhere}
 .detail-meta{display:flex;align-items:center;flex-wrap:wrap;gap:5px 12px;color:var(--muted);font-size:12px;overflow-wrap:anywhere}
 .detail-meta span{min-width:0}.detail-actions{display:flex;align-items:center;justify-content:flex-end;gap:6px;flex-wrap:wrap;flex:none}
 .detail-actions .icon-btn{width:33px;height:33px}
-.detail-body{padding:15px 22px 20px;overflow-y:auto;overscroll-behavior:contain}
+/* Detail has exactly one vertical scroll surface. Content and reply bubbles
+   grow with their text; the native modal header stays within the viewport. */
+.detail-body{flex:1 1 auto;min-height:0;min-width:0;padding:15px 22px 20px;overflow-x:hidden;overflow-y:auto;overscroll-behavior:contain;overflow-anchor:none;scrollbar-gutter:stable}
 .detail-section{border:1px solid var(--line);background:var(--paper);border-radius:10px;padding:13px 15px;margin-bottom:10px;min-width:0}
 .detail-section:last-child{margin-bottom:0}
 .detail-kicker{font:650 10px/1.4 system-ui;letter-spacing:.09em;color:var(--muted);margin-bottom:3px}
@@ -107,7 +109,7 @@ dialog::backdrop{background:#12191370}#editor{width:min(600px,calc(100vw - 28px)
 .inline-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:7px}
 .detail-pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
 .read-panel{border-radius:8px;background:var(--panel);border:1px solid var(--soft-line);padding:11px;min-width:0}
-.read-content{white-space:pre-wrap;color:var(--ink);overflow-wrap:anywhere;font-size:13px;line-height:1.65;min-height:48px;max-height:220px;overflow:auto}
+.read-content{white-space:pre-wrap;color:var(--ink);overflow-wrap:anywhere;font-size:13px;line-height:1.65;min-height:48px}
 .read-content.empty{color:var(--muted)}
 .detail-check-wrap{border:1px solid var(--line);border-radius:8px;background:var(--panel);padding:11px 13px;margin:6px 0 12px;min-width:0}
 .detail-check-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:7px}
@@ -122,16 +124,16 @@ dialog::backdrop{background:#12191370}#editor{width:min(600px,calc(100vw - 28px)
 .detail-check-item:has(input:not(:disabled)):hover{background:var(--paper)}
 #detail-check-hint{margin-top:7px}
 .detail-check-wrap[aria-busy=true] #detail-check-hint{color:var(--accent)}
-.record-list{list-style:none;padding:0;margin:8px 0 0;max-height:290px;overflow:auto;display:grid;gap:6px}
+.record-list{list-style:none;padding:0;margin:8px 0 0;display:grid;gap:6px}
 .record-entry{border-top:1px solid var(--line);padding:6px 0 0;font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--body)}
 .record-entry time{display:block;font-size:10px;color:var(--muted);margin-bottom:2px}
 .record-empty{font-size:12px;color:var(--muted);padding:4px 0}
-#detail-output p{white-space:pre-wrap;overflow-wrap:anywhere;max-height:250px;overflow:auto}
+#detail-output p{white-space:pre-wrap;overflow-wrap:anywhere}
 @media(max-width:720px){.detail-head{flex-wrap:wrap;padding:13px}.detail-actions{flex:1 1 100%;justify-content:flex-start}.detail-body{padding:12px}.detail-pair{grid-template-columns:1fr}.detail-section{padding:12px}.detail-actions .icon-btn{margin-left:auto}}
 @media(max-width:420px){#detail{width:calc(100vw - 16px);max-height:95dvh}.detail-head{padding:10px}.detail-body{padding:8px}}
 
 /* One chronological human/DSH exchange, with audit folded separately. */
-.chat-stream{list-style:none;margin:4px 0 10px;padding:6px 0 12px;display:flex;flex-direction:column;gap:12px;max-height:420px;overflow:auto;overscroll-behavior:contain}
+.chat-stream{list-style:none;margin:4px 0 10px;padding:6px 0 12px;display:flex;flex-direction:column;gap:12px;min-width:0}
 .chat-message{max-width:min(80%,700px);width:fit-content;min-width:0;align-self:flex-start;display:flex;flex-direction:column}
 .chat-message[data-role=user]{align-self:flex-end}
 .chat-meta{font-size:11px;color:var(--muted);margin:0 4px 4px;overflow-wrap:anywhere}
@@ -140,10 +142,10 @@ dialog::backdrop{background:#12191370}#editor{width:min(600px,calc(100vw - 28px)
 .chat-message[data-role=user] .chat-bubble{background:var(--accent-soft);border-color:color-mix(in srgb,var(--accent),transparent 75%);border-radius:11px 11px 3px 11px}
 .chat-empty{font-size:12px;color:var(--muted);text-align:center;padding:12px 0;align-self:center}
 .feedback-area{border-top:1px solid var(--soft-line);padding-top:9px}
-#detail-feedback{display:block;width:100%;min-height:65px;border:1px solid var(--line);background:var(--paper);color:var(--ink);border-radius:7px;padding:9px 10px;resize:vertical;font:inherit;margin-top:4px}
+#detail-feedback{display:block;width:100%;min-height:65px;border:1px solid var(--line);background:var(--paper);color:var(--ink);border-radius:7px;padding:9px 10px;resize:none;field-sizing:content;overflow:hidden;font:inherit;margin-top:4px}
 .feedback-actions{justify-content:flex-end}
 #execution-records{margin-top:12px}
-@media(max-width:450px){.chat-message{max-width:93%}.chat-stream{max-height:330px}}
+@media(max-width:450px){.chat-message{max-width:93%}}
 
 /* One compact row for cards and the empty-lane placeholders. */
 :root{--compact-row-height:42px}
@@ -176,9 +178,9 @@ dialog::backdrop{background:#12191370}#editor{width:min(600px,calc(100vw - 28px)
 .agent-markdown li{margin:3px 0}.agent-markdown li>p{margin:3px 0}
 .agent-markdown blockquote{padding:3px 10px;border-left:3px solid var(--line);color:var(--muted)}
 .agent-markdown code{font:12px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;background:var(--paper);border:1px solid var(--soft-line);border-radius:3px;padding:1px 3px;white-space:pre-wrap;overflow-wrap:anywhere}
-.agent-markdown pre{padding:8px 10px;max-width:100%;overflow-x:auto;background:var(--paper);border:1px solid var(--line);border-radius:6px}
+.agent-markdown pre{padding:8px 10px;max-width:100%;overflow-x:auto;overflow-y:hidden;background:var(--paper);border:1px solid var(--line);border-radius:6px}
 .agent-markdown pre code{display:block;border:0;background:transparent;padding:0;white-space:pre;overflow-wrap:normal}
-.agent-markdown table{display:block;border-collapse:collapse;max-width:100%;overflow-x:auto}
+.agent-markdown table{display:block;border-collapse:collapse;max-width:100%;overflow-x:auto;overflow-y:hidden}
 .agent-markdown th,.agent-markdown td{border:1px solid var(--line);padding:5px 8px;text-align:left;min-width:55px}
 .agent-markdown th{background:var(--paper);font-weight:650}
 .agent-markdown hr{border:0;border-top:1px solid var(--line);margin:10px 0}
@@ -199,7 +201,7 @@ dialog::backdrop{background:#12191370}#editor{width:min(600px,calc(100vw - 28px)
 .native-wait-head{display:flex;align-items:baseline;flex-wrap:wrap;justify-content:space-between;gap:6px;margin-bottom:4px}
 .native-wait .native-wait-head h4{margin:0;color:var(--body);font-size:13px}
 #detail-native-wait-hint{color:var(--muted);font-size:12px;line-height:1.55}
-#detail-native-questions{margin:8px 0 0;padding-left:19px;color:var(--body);font-size:12px;line-height:1.55;max-height:220px;overflow:auto;overscroll-behavior:contain}
+#detail-native-questions{margin:8px 0 0;padding-left:19px;color:var(--body);font-size:12px;line-height:1.55}
 #detail-native-questions li{white-space:pre-wrap;overflow-wrap:anywhere;margin:4px 0}
 
 /* Header usage is one passive summary, not a second toolbar. The precise

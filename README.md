@@ -1,4 +1,4 @@
-# DSH 任务看板插件 · v1.0.22
+# DSH 任务看板插件 · v1.0.23
 
 `dsh-taskboard` 是一个标准 DeepSeek Harness bundle。保留 DSH 自带聊天、模型、工作区和设置；在已有界面的左侧栏新增中文任务看板，点击后使用 DSH 原生中间主工作区，不再弹出独立窗口、弹层或浏览器标签页。默认汇总显示全部工作区的任务。不需要再安装另一套 Harness。
 
@@ -6,15 +6,15 @@
 
 本项目的 GitHub 源码已包含插件运行时 JavaScript，不需要另行构建或下载产物。兼容 DSH **0.4.0-rc.1 和 0.4.0-rc.2**；仍严格限定这两个已验证的发布版本。
 
-- 直接安装：DSH「插件管理 → 添加插件」中填写 `github:95384/dsh-taskboard#main`（也可以用发布者提供的精确提交 SHA 替换 `main`），安装并启用。v1.0.16 首次改名升级时，必须先在同一 DSH profile 卸载旧包 `dsh-taskboard-studio`（保留数据），再添加新包并完全退出重启。后续同名新包更新按原方式操作。卸载不会删除看板数据和 DSH 会话。
+- 直接安装：DSH「插件管理 → 添加插件」中优先填写发布者提供的完整 40 位 Git 提交 SHA，例如已发布 v1.0.22 的 `github:95384/dsh-taskboard#615abdafbdf47720db2c486368fb1a002c9a3099`（仅作格式示例；安装当前版本请使用其最新发布消息指定的 SHA），安装并启用。v1.0.16 首次改名升级时，必须先在同一 DSH profile 卸载旧包 `dsh-taskboard-studio`（保留数据），再添加新包并完全退出重启。后续同名新包更新按原方式操作。卸载不会删除看板数据和 DSH 会话。
 - 若想以后只拉取 Git 代码、不重复安装插件，可首次在 Windows 本地 `git clone https://github.com/95384/dsh-taskboard.git "D:\DSH-Plugins\dsh-taskboard"`，将该 checkout 的绝对路径作为 DSH 插件安装源进行链接。首次从旧包升级时先卸载 `dsh-taskboard-studio`，然后在新源码 checkout 重新链接；不要在旧依赖仍链接时直接切换包名。以后关闭 DSH，再执行 `git -C "D:\DSH-Plugins\dsh-taskboard" pull --ff-only`，重启 DSH 即加载新代码。这是官方支持的本地链接模式。
-- 官方 DSH 对未加入插件索引的任意 Git 源没有通用自动更新按钮；远程直接安装应显式选择新提交，或者使用上述本地链接。
+- 官方 DSH 对未加入插件索引的任意 Git 源没有通用自动更新按钮。DSH rc.2 的 Discover 更新机制要求已保存依赖为完整 40 位 Git SHA，且有匹配的索引条目；分支、标签、本地目录及 TGZ 不满足该条件。本项目尚未声明 Discover 自动更新支持，远程直接安装目前仍应显式选择新提交，或者使用上述本地链接。参见 [官方插件管理文档](https://github.com/deepseek-ai/deepseek-harness/blob/29eacede0b60be1d4943f53ab40854d55a207ffd/packages/boot/plugin-manager/README.md)。
 
 ## Windows 安装（也可使用本地 TGZ）
 
 1. 检查 DSH「关于」或 CLI `dsh --version`。本版插件明确支持 **DSH 0.4.0-rc.1 和 0.4.0-rc.2**（CLI 要求 Node.js 24.22.3+ 的 24.x 或 >=26.13.1；桌面版自带运行时），其他版本请先适配，不要强行豁免版本检查。
-2. 如需本地包，先克隆源码，在源码目录执行 `npm pack --ignore-scripts`，得到 `dsh-taskboard-1.0.22.tgz`。**不必再解压 TGZ**，将安装包保留在固定位置。
-3. 打开 DSH 中「设置 → 插件管理」→ 添加插件，在输入框粘贴 **TGZ 文件的完整本机路径**（例如 `D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.22.tgz`），执行安装并启用。若没有立即显示，完全退出并重新开启 DSH。安装操作需你主动发起。
+2. 如需本地包，先克隆源码，在源码目录执行 `npm pack --ignore-scripts`，得到 `dsh-taskboard-1.0.23.tgz`。**不必再解压 TGZ**，将安装包保留在固定位置。
+3. 打开 DSH 中「设置 → 插件管理」→ 添加插件，在输入框粘贴 **TGZ 文件的完整本机路径**（例如 `D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.23.tgz`），执行安装并启用。若没有立即显示，完全退出并重新开启 DSH。安装操作需你主动发起。
 4. 展开 DSH 左侧栏，在原生全局导航列表中找「任务看板」（图标与其它 DSH 面板一样，可由 DSH 自己管理显示）。若 DSH 还没有工作区，先用 DSH 本身的功能添加/选择一个文件夹。
 
 本插件提供预构建 JavaScript，不要求 npm/pnpm 安装脚本授权，不包含 install/prepare、自动下载私有执行文件或联网业务。**DSH 插件代码在宿主权限下运行，不受 Agent 沙箱约束**，应只安装你信任的源码。这里不使用版本豁免或额外授权。
@@ -25,7 +25,7 @@
 
 ```powershell
 dsh --version
-dsh plugin --profile web add "D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.22.tgz"
+dsh plugin --profile web add "D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.23.tgz"
 dsh --profile web --dump-config
 dsh web
 ```
@@ -40,22 +40,26 @@ v1.0.16 **实际包名从 `dsh-taskboard-studio` 变为 `dsh-taskboard`**，仍�
 
 1. 尽可能等待当前执行结束，完全退出所有使用同一 profile 的 DSH 宿主；备份同一 profile 下整个 `taskboard-studio-data`（连同可能存在的 WAL/SHM），不改写或移动该文件夹。
 2. 在插件管理中核实旧包名 `dsh-taskboard-studio` 并卸载；**不要选择清除数据，也不要重置 profile**。若 DSH 提示需停止或重启，按提示操作。
-3. 在同一个 profile 添加本仓库的 `github:95384/dsh-taskboard#main`（建议使用明确提交 SHA），或本项目新版 `dsh-taskboard-1.0.22.tgz`，安装并启用，再完全退出并重启 DSH。
+3. 在同一个 profile 添加本仓库的当前发布版本完整 SHA 安装源（格式如前面的 v1.0.22 示例），或本项目新版 `dsh-taskboard-1.0.23.tgz`，安装并启用，再完全退出并重启 DSH。
 4. 打开「任务看板」，原任务和关联会话会直接出现；待核验的原执行只允许原编号核对，不会因改名自动再次运行。
 
 CLI 用户（以普通 web profile 为例，先停止该 profile 的全部宿主进程）：
 
 ```powershell
 dsh plugin --profile web remove dsh-taskboard-studio
-dsh plugin --profile web add "D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.22.tgz"
+dsh plugin --profile web add "D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.23.tgz"
 dsh web
 ```
 
 **同名第三方插件：** [cloader/dsh-taskboard](https://github.com/cloader/dsh-taskboard) 的 npm 包也叫 `dsh-taskboard`；DSH 的单一 profile 不能以同一包名同时管理两个不同来源。若插件管理已有 `dsh-taskboard`，先核对其来源，**不要把本项目误覆盖到第三方插件上**。只有在你明确选择本项目、备份第三方数据并自行卸载对应第三方包或改用另一 profile 后，才安装本项目。新包不会读取、迁移或删除第三方插件的账本/目录。
 
-**v1.0.22 同名升级**：已安装本项目 v1.0.16/v1.0.17/v1.0.18/v1.0.19/v1.0.20/v1.0.21 时，直接更新同名包并完整重启，无需重新改名或迁移会话。保留 schema v2 及旧版历史删除记录；v1.0.16 及更早版本不会打开 schema v2。不要手动降低数据库版本号或删历史审计表；不要让旧版本与新版同时使用同一 profile。
+**v1.0.23 同名升级**：已安装本项目 v1.0.16/v1.0.17/v1.0.18/v1.0.19/v1.0.20/v1.0.21/v1.0.22 时，直接更新同名包并完整重启，无需重新改名或迁移会话。保留 schema v2 及旧版历史删除记录；v1.0.16 及更早版本不会打开 schema v2。不要手动降低数据库版本号或删历史审计表；不要让旧版本与新版同时使用同一 profile。
 
 自 v1.0.20 起支持官方 DSH 0.4.0-rc.2 兼容，并保留 rc.1；原任务、会话、原生问答等待与数据格式不变。无需重置或重新建立项目。
+
+## 详情滚动（v1.0.23）
+
+任务详情正文只保留一根贯穿内容的纵向滚动条；标题与顶部操作固定，执行 Prompt、交接记录、Agent 回复、验收清单及可展开的执行记录按正常内容高度展示。长代码和表格仍可横向滚动。不会因为实时更新而主动跳到交接末尾，未提交的意见保留；四列看板独立滚动、Token 统计、会话执行状态及验收规则不变。
 
 ## 关联会话的执行归属（v1.0.22）
 
@@ -176,7 +180,7 @@ $env:PNPM_HOME = "$lab\pnpm-home"
 Remove-Item Env:\DEEPSEEK_API_KEY,Env:\OPENAI_API_KEY,Env:\ANTHROPIC_API_KEY -ErrorAction SilentlyContinue
 Set-Location "$lab\work"
 dsh --profile board-acceptance --from-default-profile web --help
-dsh plugin --profile board-acceptance add "D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.22.tgz"
+dsh plugin --profile board-acceptance add "D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.23.tgz"
 dsh --profile board-acceptance --host 127.0.0.1 --port 4317 --no-open
 ```
 

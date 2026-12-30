@@ -931,6 +931,18 @@ function fillRecords(id,items,empty) {
   for (const item of [...items].reverse()) addRecord(list,item.at,item.text);
   if (!list.children.length) list.append(node('li','record-empty',empty));
 }
+const detailScroller=()=>el('detail').querySelector('.detail-body');
+const nativeFeedbackSizing=CSS.supports('field-sizing','content');
+function fitFeedback() {
+  // Current DSH Chromium sizes the textarea intrinsically. Keep a small
+  // fallback for older browser engines so a large draft never needs its own
+  // scrollbar. No text or selection is changed.
+  const input=el('detail-feedback');
+  if(nativeFeedbackSizing||!input.getClientRects().length)return;
+  input.style.height='auto';
+  input.style.height=(input.scrollHeight+input.offsetHeight-input.clientHeight)+'px';
+}
+if(!nativeFeedbackSizing)window.addEventListener('resize',fitFeedback);
 function controlDetail() {
   const dialog=el('detail');
   if (!dialog.open || !detailRef) return;
@@ -956,6 +968,7 @@ function controlDetail() {
     : canApprove(c) ? checklistComplete(c) ? '验收项已全部核对，可确认人工验收。' : '请勾选全部验收项后再确认人工验收。每次勾选立即保存。'
     : '仅在待验收时可以在这里勾选；当前显示已保存的验收清单。';
   el('feedback-form').hidden=!canRework(c)&&!el('detail-feedback').value.trim();
+  fitFeedback();
 }
 function renderNativeWait(c,sessionAvailable) {
   const wait=nativeWait(c),show=awaitingNative(c),questions=nativeQuestions(c);
@@ -983,6 +996,14 @@ function renderNativeWait(c,sessionAvailable) {
 }
 function renderDetail() {
   if (!el('detail').open || !detailRef) return;
+  // Keep the modal's *one* reading position across passive reconciliation.
+  // Never jump to a new reply (or to the page bottom). Explicit feedback and
+  // approval actions below still move focus into view when requested.
+  const scroller=detailScroller(),top=scroller.scrollTop;
+  try { renderDetailContent(); }
+  finally { scroller.scrollTop=top; }
+}
+function renderDetailContent() {
   const c=detailCard();
   if (!c) {
     el('detail-title').textContent='任务不可用'; el('detail-missing').hidden=false;
@@ -1040,7 +1061,7 @@ function openDetail(c) {
   detailRef={id:c.id,workspaceId:c.workspaceId};detailSignature='';
   el('detail-feedback').value=''; el('execution-records').open=false;
   notice('detail-error'); notice('detail-action-status');
-  el('detail').showModal();renderDetail();el('detail-close').focus();
+  el('detail').showModal();renderDetail();el('detail-close').focus({preventScroll:true});detailScroller().scrollTop=0;
   if(editable(c)&&!shared(c)&&!deleting(c)&&c.execution?.phase==='finished') {
     const p=scopedProgress(c),turn=p?(p.lastTurn??c.execution.turn??-1):Math.max(c.execution.turn??-1,...(c.execution.nativeWait?.relatedTurns||[]));
     if(!c.handoffs?.some(h=>h.attemptId===c.execution.id&&(turn<0||h.turn===turn)))void recoverDetail(c);
@@ -1077,8 +1098,6 @@ el('detail-open-session').addEventListener('click',()=>{const c=detailCard();if(
 // Actual exchange only; old annotation/audit history remains separate and unchanged.
 function renderMessages(c) {
   const list=el('detail-messages');
-  const previousScroll=list.scrollTop;
-  const nearBottom=list.scrollHeight-list.clientHeight-previousScroll<35;
   const rows=[],latestTurn=new Map(),handoffs=c.handoffs||[];
   for(const h of handoffs)if(Number.isSafeInteger(h.turn))latestTurn.set(h.attemptId,Math.max(latestTurn.get(h.attemptId)??-1,h.turn));
   for(const handoff of handoffs) if(typeof handoff.text==='string') {
@@ -1104,7 +1123,6 @@ function renderMessages(c) {
     li.append(meta,bubble);return li;
   }));
   if(!rows.length)list.append(node('li','chat-empty','暂无评论或已记录的回复。可打开关联会话查看实际内容。'));
-  list.scrollTop=nearBottom?list.scrollHeight:previousScroll;
 }
 function openFeedback(c) {
   if(!el('detail').open)openDetail(c);

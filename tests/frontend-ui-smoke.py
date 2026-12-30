@@ -223,6 +223,126 @@ def run(top,url):
     assert not q("#refresh,#sync-indicator,.foot").count()
     assert q(".filters #new").count()==1
     assert_full_height()
+    # Single detail scroll: the actual iframe receives a long authoritative
+    # snapshot, not injected CSS. Prompt, Markdown, native questions and audit
+    # all stay inside one vertical viewport at the same three DSH window sizes.
+    def test_detail_scroll():
+        cid="long-single-scroll"; attempt="single-scroll-attempt"; stamp="2026-12-30T00:00:01Z"
+        prompt="\n".join("执行要求第 %02d 行：完整阅读与验证" % n for n in range(1,65))
+        wide_code="const veryWide = '"+("abcdefghijklmnopqrstuvwxyz"*18)+"';"
+        headers=["列%d"%n for n in range(1,24)]
+        row=" | ".join(headers)
+        table="| "+row+" |\n| "+(" --- |"*len(headers))+"\n| "+row+" |"
+        reply="# 完整长回复\n\n"+"\n\n".join("回复段落 %02d：保留可见的正文" % n for n in range(1,38))+"\n\n```js\n"+wide_code+"\n" + "\n".join("console.log(%d)"%n for n in range(25))+"\n```\n\n"+table+"\n\n最后一段（不能截断）"
+        task=card("A",cid,title="长详情单滚动测试",status="review",sessionId="a-session",executionPrompt=prompt,
+             execution={"id":attempt,"sessionId":"a-session","turn":1,"phase":"finished"},
+             handoffs=[{"attemptId":attempt,"sessionId":"a-session","turn":1,"at":stamp,"text":reply}],
+             checklist=[{"text":"长回复核对","done":False}],
+             history=[{"at":stamp,"text":"执行记录第 %02d 条：完整显示" % n} for n in range(1,51)])
+        state["A"].append(task);tile=q('.card[data-id='+cid+']')
+        expect(tile).to_have_count(1,timeout=12000)
+        baseline=(len(writes),len(executions),len(reworks))
+        def scrolling():
+            return page.evaluate("""()=>{
+              const d=document.querySelector('#detail'), body=d.querySelector('.detail-body');
+              const vertical=[...d.querySelectorAll('*')].filter(e=>e.getClientRects().length &&
+                /^(auto|scroll)$/.test(getComputedStyle(e).overflowY) && e.scrollHeight>e.clientHeight+2);
+              return {only:vertical.map(e=>e.className||e.id||e.tagName),
+                top:body.scrollTop,range:body.scrollHeight-body.clientHeight,
+                dialogWidth:d.scrollWidth-d.clientWidth,dialogOverflow:d.scrollHeight-d.clientHeight,
+                bodyWidth:body.scrollWidth-body.clientWidth,
+                head:d.querySelector('.detail-head').getBoundingClientRect().y,
+                bodyHeight:body.clientHeight,
+                prompt:d.querySelector('#detail-prompt').clientHeight,
+                messages:d.querySelector('#detail-messages').clientHeight,
+                history:d.querySelector('#detail-history').clientHeight};
+            }""")
+        def set_top(v):
+            q("#detail .detail-body").evaluate("(e,v)=>e.scrollTop=v",v)
+        def assert_geometry(open_audit=True):
+            g=scrolling()
+            assert g["only"]==["detail-body"] and g["range"]>400 and g["bodyHeight"]>100,g
+            assert g["dialogWidth"]<=2 and g["dialogOverflow"]<=2 and g["bodyWidth"]<=2,g
+            assert g["prompt"]>220 and g["messages"]>420,g
+            if open_audit:assert g["history"]>290,g
+            for selector in ("#detail-messages pre","#detail-messages table"):
+                geom=q(selector).evaluate("""e=>({x:e.scrollWidth-e.clientWidth,y:e.scrollHeight-e.clientHeight,overflow:getComputedStyle(e).overflowY})""")
+                assert geom["x"]>10 and geom["y"]<=2 and geom["overflow"]=="hidden",(selector,geom)
+            return g
+        def wheel_over(selector):
+            body=q("#detail .detail-body")
+            body.evaluate("""(e,sel)=>{
+              const t=e.querySelector(sel),r=e.getBoundingClientRect(),a=t.getBoundingClientRect();
+              e.scrollTop+=a.top-r.top+10;
+            }""",selector)
+            before=scrolling();pos=body.bounding_box()
+            # Genuine pointer & wheel over a visible inner node (not scrollbar).
+            # Its vertical wheel must reach the modal's one outer scroller.
+            target=q(selector).first.bounding_box()
+            x=max(pos["x"]+18,target["x"]+12); y=max(pos["y"]+20,target["y"]+14)
+            assert y<pos["y"]+pos["height"]-8 and x<pos["x"]+pos["width"]-8,(selector,pos,target)
+            top.mouse.move(x,y);top.mouse.wheel(0,300)
+            until=time.monotonic()+3
+            while scrolling()["top"]<=before["top"]+10 and time.monotonic()<until:top.wait_for_timeout(50)
+            after=scrolling()
+            assert after["top"]>before["top"]+10 and abs(after["head"]-before["head"])<=1,(selector,before,after)
+        for width,height in ((1920,1032),(1282,820),(360,740),(760,440)):
+            top.set_viewport_size({"width":width,"height":height})
+            view_card(tile);expect(q("#detail")).to_be_visible()
+            expect(q("#detail .detail-body")).to_be_visible();assert scrolling()["top"]==0
+            q("#execution-records summary").click()
+            # Clicking an initially hidden-in-scroll summary is an explicit
+            # navigation. Reset for repeatable wheel geometry.
+            set_top(0);head=assert_geometry()["head"]
+            wheel_over("#detail-prompt")
+            wheel_over("#detail-messages .chat-bubble")
+            wheel_over("#detail-history")
+            assert abs(scrolling()["head"]-head)<=1
+            draft="\n".join("保留人工修改意见 %02d"%n for n in range(1,31))
+            page.fill("#detail-feedback",draft)
+            textarea=q("#detail-feedback").evaluate("e=>({height:e.clientHeight,scroll:e.scrollHeight,overflow:getComputedStyle(e).overflowY})")
+            assert textarea["height"]>160 and textarea["scroll"]-textarea["height"]<=2 and textarea["overflow"]=="hidden",textarea
+            assert_geometry()
+            # A completed native/user handoff arriving while this detail is
+            # open must not flood inner scrollers or send/overwrite the draft.
+            # Test a known middle reading location and keep current focus.
+            set_top(380);saved=scrolling()["top"];assert saved>200
+            newest="真实自动更新回复："+str(width)
+            task["handoffs"].append({"attemptId":attempt,"sessionId":"a-session","turn":width,
+                                    "at":"2026-12-30T01:00:01Z","text":newest+"\n\n"+"后续内容\n"*30})
+            task["version"]+=1
+            expect(q("#detail-messages")).to_contain_text(newest,timeout=12000)
+            expect(q("#detail-feedback")).to_have_value(draft);expect(q("#detail-feedback")).to_be_focused()
+            g=assert_geometry()
+            assert abs(g["top"]-saved)<=2 and abs(g["head"]-head)<=2,(saved,g)
+            assert (len(writes),len(executions),len(reworks))==baseline
+            # All content and controls remain traversable. The detail header
+            # close control never scrolls offscreen even at the end.
+            page.fill("#detail-feedback","")
+            q("#feedback-approve").scroll_into_view_if_needed();expect(q("#feedback-approve")).to_be_visible()
+            q("#detail-checklist input").scroll_into_view_if_needed();expect(q("#detail-checklist input")).to_be_enabled()
+            set_top(10**7)
+            assert scrolling()["range"]-scrolling()["top"]<=2
+            expect(q("#detail-close")).to_be_in_viewport()
+            close_detail()
+        # Long live native questions also use this same single scrollbar.
+        task.update(status="doing",version=task["version"]+1,
+            execution={"id":attempt,"sessionId":"a-session","turn":1,"phase":"waiting",
+              "sessionProgress":{"scope":"session","kind":"live","currentTurn":1,"startTurn":1,"lastTurn":1,
+                "questions":[{"callId":"q","turn":1,"state":"open","items":[{"question":"待答问题 %02d：完整文本显示"%n} for n in range(1,31)]}]}})
+        top.set_viewport_size({"width":360,"height":740})
+        expect(tile.locator(".execution-badge")).to_have_text("等待用户回复",timeout=12000)
+        view_card(tile);expect(q("#detail-native-questions li")).to_have_count(30)
+        assert q("#detail-native-questions").evaluate("e=>e.clientHeight>220&&getComputedStyle(e).overflowY==='visible'")
+        assert_geometry(False);wheel_over("#detail-native-questions");close_detail()
+        state["A"].remove(task)
+        top.set_viewport_size({"width":1200,"height":740})
+        expect(tile).to_have_count(0,timeout=12000)
+        assert (len(writes),len(executions),len(reworks))==baseline and not errors,errors
+        print("PASS: exactly one detail vertical scrollbar, fixed header, long Prompt/chat/native questions/open audit and growing draft; horizontal code/table retained; genuine wheel and passive-update scroll/focus preservation at 1920x1032,1282x820,360x740,760x440; all controls reachable, zero writes/dispatches.",flush=True)
+    test_detail_scroll()
+    if environ.get("DSH_TEST_DETAIL_SCROLL_ONLY")=="1":
+        return
     assert not q("#priority-filter,#priority,[data-priority]").count()
     boxes=[q(x).bounding_box() for x in ("#search","#new")]
     assert max(b["y"] for b in boxes)-min(b["y"] for b in boxes)<8, boxes
@@ -699,7 +819,7 @@ def run(top,url):
     expect(markdown.locator("a")).to_have_attribute("href","https://example.invalid/")
     assert not markdown.locator("img,script,iframe,object,[onerror],[onclick],a[href^=javascript],a[href^=file]").count()
     if environ.get("DSH_TEST_SCREENSHOT"):
-        chat.evaluate("(e)=>{e.scrollTop=0}")
+        q("#detail .detail-body").evaluate("(e)=>{e.scrollTop=0}")
         q("#records-title").scroll_into_view_if_needed()
         q("#detail").screenshot(path=environ["DSH_TEST_SCREENSHOT"])
 
