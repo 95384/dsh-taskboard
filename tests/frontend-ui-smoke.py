@@ -54,7 +54,10 @@ def run(top,url):
         "days":[{"day":"2026-03-01","tokens":0,"status":"ready"}]+
         [{"day":"2026-03-%02d"%day,"tokens":10*(day-1),"status":"ready"} for day in range(2,10)]+
         [{"day":"2026-03-10","tokens":123,"status":"partial"},{"day":"2026-03-11","tokens":None,"status":"unknown"},
-         {"day":"2026-12-31","tokens":163,"status":"ready"},{"day":"2026-10-11","tokens":1000000000,"status":"ready"}]}
+         {"day":"2026-12-31","tokens":163,"status":"ready"},{"day":"2026-10-11","tokens":1000000000,"status":"ready"},
+         {"day":"2026-04-01","tokens":123,"status":"ready"},{"day":"2026-04-02","tokens":0,"status":"partial"},
+         {"day":"2026-04-03","tokens":None,"status":"partial"}]+
+        [{"day":"2026-04-%02d"%(i+4),"tokens":5+i,"status":"partial"} for i in range(5)]}
 
     top.on("pageerror",lambda exc: errors.append(str(exc)))
     def card(wid,cid,**values):
@@ -448,9 +451,37 @@ def run(top,url):
     expect(q("#analytics-composition .chart-center strong")).to_have_text("163")
     q("#analytics-total").click();expect(q("#analytics-composition .chart-center strong")).to_have_text("34.6k")
     expect(q("#analytics-heatmap .heat-day")).to_have_count(365)
-    assert set(q("#analytics-heatmap .heat-day").evaluate_all("(els)=>els.map(e=>e.dataset.level)"))=={"0","1","2","3","4","partial","unknown"}
+    assert set(q("#analytics-heatmap .heat-day").evaluate_all("(els)=>els.map(e=>e.dataset.level)"))=={"0","1","2","3","4","unknown"}
     expect(q('#analytics-heatmap [data-day="2026-03-01"]')).to_have_attribute("data-level","0")
     expect(q('#analytics-heatmap [data-day="2026-03-10"]')).to_have_attribute("data-status","partial")
+    expect(q('#analytics-heatmap [data-day="2026-04-02"]')).to_have_attribute("data-status","partial")
+    expect(q('#analytics-heatmap [data-day="2026-04-02"]')).to_have_attribute("data-level","0")
+    expect(q('#analytics-heatmap [data-day="2026-04-02"]')).to_have_attribute("title","2026-04-02：0 Token，部分记录")
+    expect(q('#analytics-heatmap [data-day="2026-04-03"]')).to_have_attribute("data-level","unknown")
+    expect(q('#analytics-heatmap [data-day="2026-04-03"]')).to_have_attribute("title","2026-04-03：用量未报告，部分记录")
+    # Exact matching visual colors for equal numeric amounts, regardless of
+    # the independent partial coverage information in their accessible labels.
+    def heat_visual(day):
+        return q('#analytics-heatmap [data-day="'+day+'"]').evaluate("""e=>{
+          const s=getComputedStyle(e);return {level:e.dataset.level,background:s.backgroundColor,image:s.backgroundImage,border:s.borderStyle,borderColor:s.borderColor,shape:s.borderRadius};
+        }""")
+    assert heat_visual("2026-03-10")==heat_visual("2026-04-01") and heat_visual("2026-03-10")["image"]=="none"
+    assert heat_visual("2026-03-01")==heat_visual("2026-04-02")
+    assert heat_visual("2026-04-03")==heat_visual("2026-03-11")
+    expect(q('#analytics-heatmap [data-day="2026-03-10"]')).to_have_attribute("aria-label","2026-03-10：123 Token，部分记录")
+    assert not q(".heat-partial").count()
+    expect(q("#analytics-heat-help")).to_contain_text("按已记录量（含部分日）统一四分位着色")
+    from math import ceil
+    values=sorted(row["tokens"] for row in analytics["days"] if row["status"] in ("ready","partial") and isinstance(row["tokens"],int) and row["tokens"]>0)
+    complete_only=sorted(row["tokens"] for row in analytics["days"] if row["status"]=="ready" and isinstance(row["tokens"],int) and row["tokens"]>0)
+    def cuts(v):return [v[ceil(len(v)*pct)-1] for pct in (.25,.5,.75)]
+    def heat_level(row,thresholds):
+        tokens=row["tokens"]
+        return "unknown" if tokens is None or row["status"]=="unknown" else "0" if tokens==0 else str(1+sum(tokens>cut for cut in thresholds))
+    assert cuts(values)!=cuts(complete_only),"Fixture must distinguish complete-only thresholds"
+    assert any(heat_level(r,cuts(values))!=heat_level(r,cuts(complete_only)) for r in analytics["days"] if r["status"]=="ready")
+    for r in analytics["days"]:
+        expect(q('#analytics-heatmap [data-day="'+r["day"]+'"]')).to_have_attribute("data-level",heat_level(r,cuts(values)))
     expect(q('#analytics-heatmap [data-day="2026-03-11"]')).to_have_attribute("data-status","unknown")
     expect(q('#analytics-heatmap [data-day="2026-03-12"]')).to_have_attribute("data-status","unknown")
     expect(q('#analytics-heatmap [data-day="2026-10-11"]')).to_have_attribute("title","2026-10-11：1B Token（1,000,000,000）")
@@ -474,6 +505,40 @@ def run(top,url):
     expect(q("#usage-today")).to_have_attribute("title","163 Token")
     expect(q("#usage-input")).to_have_attribute("title","30,567 Token")
     expect(q("#usage-output")).to_have_attribute("title","4,000 Token")
+    rank_kinds=("projects","skills","tools","commands")
+    def rankings_geometry():
+        return q("#token-usage-info").evaluate("""d=>{
+          const body=d.querySelector('.analytics-body');
+          const cards=[...d.querySelectorAll('.analytics-rank-grid>.analytics-card')];
+          return {top:body.scrollTop,ranks:cards.map(card=>{
+            const list=card.querySelector('ul'),head=card.querySelector('h3'),summary=card.querySelector('p'),
+              a=card.getBoundingClientRect(),l=list.getBoundingClientRect(),h=head.getBoundingClientRect(),s=summary.getBoundingClientRect();
+            return {id:list.id,height:a.height,top:a.top,bottom:a.bottom,listTop:l.top,listBottom:l.bottom,
+              head:h.top,summary:s.bottom,pos:list.scrollTop,range:list.scrollHeight-list.clientHeight,overflow:getComputedStyle(list).overflowY,
+              contain:getComputedStyle(list).overscrollBehaviorY,tab:list.tabIndex,widthOverflow:list.scrollWidth-list.clientWidth};
+          })};
+        }""")
+    def assert_rank_cards(width,height,overflow):
+        g=rankings_geometry();r=g["ranks"]
+        assert len(r)==4 and max(c["height"] for c in r)-min(c["height"] for c in r)<=1,g
+        if width>620 and height>620:assert all(abs(c["height"]-460)<=1 for c in r),g
+        else:assert all(239<=c["height"]<=361 for c in r),g
+        for c in r:
+            assert c["listTop"]>=c["summary"]-1 and c["listBottom"]<=c["bottom"]+1 and c["listTop"]>c["head"],g
+            assert c["overflow"]=="auto" and c["contain"]=="contain" and c["tab"]==0 and c["widthOverflow"]<=2,g
+            assert (c["range"]>100 if overflow else c["range"]<=2),g
+        return g
+    # All four short lists use the same fixed outer frame too.
+    top.set_viewport_size({"width":1282,"height":820});assert_rank_cards(1282,820,False)
+    long_period=analytics["periods"]["total"]
+    saved_rankings={kind:long_period[kind] for kind in rank_kinds}
+    added_projects=[{"id":"long-%02d"%i,"name":"项目长列表 %02d"%i,"sessions":1,"tokens":i,"status":"ready"} for i in range(1,41)]
+    earlier_project=[dict(r) for r in saved_rankings["projects"]]
+    earlier_project[0]["tokens"]-=sum(r["tokens"] for r in added_projects)
+    long_period["projects"]=earlier_project+added_projects
+    for kind in rank_kinds[1:]:
+        long_period[kind]=saved_rankings[kind]+[{"name":kind+"-long-%02d"%i,"count":i} for i in range(1,41)]
+    for kind in rank_kinds:expect(q("#analytics-"+kind+" .analytics-rank-row")).to_have_count(len(saved_rankings[kind])+40,timeout=12000)
     for w,h in [(1920,1032),(1282,820),(760,420),(620,640),(360,440)]:
         top.set_viewport_size({"width":w,"height":h});assert_full_height()
         boxes=[q(x).bounding_box() for x in [".topbar .identity","#token-usage",".topbar .project"]]
@@ -485,7 +550,7 @@ def run(top,url):
         geo=q("#token-usage-info").evaluate("""d=>{
           const body=d.querySelector('.analytics-body'), cards=[...d.querySelectorAll('.analytics-main-grid>.analytics-card,.analytics-rank-grid>.analytics-card')];
           const grid=d.querySelector('.analytics-heat-scroll');
-          return {v:[...d.querySelectorAll('*')].filter(e=>e.getClientRects().length&&e.scrollHeight>e.clientHeight+2&&/auto|scroll/.test(getComputedStyle(e).overflowY)).map(e=>e.className||e.id),
+          return {v:[...d.querySelectorAll('*')].filter(e=>e.getClientRects().length&&e.scrollHeight>e.clientHeight+2&&/auto|scroll/.test(getComputedStyle(e).overflowY)).map(e=>e.id||e.className),
             outer:body.scrollWidth-body.clientWidth,heat:grid.scrollWidth-grid.clientWidth,close:d.querySelector('#analytics-close').getBoundingClientRect().bottom,
             bottom:d.getBoundingClientRect().bottom,cards:cards.length,main:getComputedStyle(d.querySelector('.analytics-main-grid')).gridTemplateColumns,
             rank:getComputedStyle(d.querySelector('.analytics-rank-grid')).gridTemplateColumns,
@@ -494,7 +559,10 @@ def run(top,url):
             header:d.querySelector('.analytics-head').getBoundingClientRect().height,
             bodyFirst:body.firstElementChild.getBoundingClientRect().height};
         }""")
-        assert geo["v"]==(["analytics-body"] if geo["range"]>2 else []) and geo["outer"]<=2 and geo["close"]<geo["bottom"] and geo["cards"]==6,geo
+        expected_vertical={"analytics-"+kind for kind in rank_kinds}
+        if geo["range"]>2:expected_vertical.add("analytics-body")
+        assert set(geo["v"])==expected_vertical and len(geo["v"])==len(expected_vertical) and geo["outer"]<=2 and geo["close"]<geo["bottom"] and geo["cards"]==6,geo
+        assert_rank_cards(w,h,True)
         assert geo["heatFirst"] and geo["header"]<100 and geo["bodyFirst"]<(330 if w<=360 else 290),geo
         expect(progress).to_be_hidden()
         if w==1282:assert len(geo["main"].split())==2 and len(geo["rank"].split())==4,geo
@@ -505,6 +573,53 @@ def run(top,url):
                 destination=Path(environ["DSH_TEST_ANALYTICS_SCREENSHOT"])
                 q("#token-usage-info").screenshot(path=str(destination.with_name(destination.stem+"-narrow.png")))
     top.set_viewport_size({"width":1282,"height":820})
+    outer=q("#token-usage-info .analytics-body")
+    outer.evaluate("e=>e.scrollTop=e.scrollHeight")
+    baseline=assert_rank_cards(1282,820,True)
+    assert baseline["top"]>5
+    screenshots=environ.get("DSH_TEST_ANALYTICS_SCREENSHOT")
+    if screenshots:
+        destination=Path(screenshots)
+        q("#token-usage-info").screenshot(path=str(destination.with_name(destination.stem+"-ranking.png")))
+    # Actual wheel events over each list move only that list. The parent
+    # modal position and all four card titles stay where they were.
+    for index,kind in enumerate(rank_kinds):
+        listing=q("#analytics-"+kind)
+        before=rankings_geometry();box=listing.bounding_box()
+        top.mouse.move(box["x"]+box["width"]/2,box["y"]+min(box["height"]/2,100));top.mouse.wheel(0,230)
+        deadline=time.monotonic()+3
+        while rankings_geometry()["ranks"][index]["pos"]<=before["ranks"][index]["pos"]+10 and time.monotonic()<deadline:top.wait_for_timeout(40)
+        after=rankings_geometry();assert after["ranks"][index]["pos"]>before["ranks"][index]["pos"]+10,(kind,before,after)
+        assert abs(after["top"]-before["top"])<=2 and all(abs(x["head"]-y["head"])<=2 for x,y in zip(before["ranks"],after["ranks"])),(kind,before,after)
+        assert all(abs(a["pos"]-b["pos"])<=2 for j,(a,b) in enumerate(zip(after["ranks"],before["ranks"])) if j!=index),(kind,after,before)
+        # The focused list itself is keyboard scrollable to both endpoints,
+        # and the actual first/last row is reachable rather than clipped.
+        listing.evaluate("e=>e.focus({preventScroll:true})")
+        expect(listing).to_be_focused();listing.press("End")
+        deadline=time.monotonic()+3
+        while listing.evaluate("e=>e.scrollHeight-e.clientHeight-e.scrollTop")>2 and time.monotonic()<deadline:top.wait_for_timeout(40)
+        assert listing.evaluate("e=>{const a=e.getBoundingClientRect(),b=e.lastElementChild.getBoundingClientRect();return e.scrollHeight-e.clientHeight-e.scrollTop<=2&&b.bottom<=a.bottom+2&&b.top>=a.top-2}"),kind
+        listing.press("Home")
+        deadline=time.monotonic()+3
+        while listing.evaluate("e=>e.scrollTop")>2 and time.monotonic()<deadline:top.wait_for_timeout(40)
+        assert listing.evaluate("e=>{const a=e.getBoundingClientRect(),b=e.firstElementChild.getBoundingClientRect();return e.scrollTop<=2&&b.top>=a.top-2&&b.bottom<=a.bottom+2}"),kind
+        before=rankings_geometry();box=listing.bounding_box()
+        top.mouse.move(box["x"]+box["width"]/2,box["y"]+min(box["height"]/2,100));top.mouse.wheel(0,-300);top.wait_for_timeout(130)
+        after=rankings_geometry()
+        assert abs(after["top"]-before["top"])<=2,"Reached list top must not chain vertical wheel to the modal"
+    # A genuine later server snapshot changes an actual ranking while all
+    # four lists have independent positions and one retains keyboard focus.
+    for j,kind in enumerate(rank_kinds):q("#analytics-"+kind).evaluate("(e,n)=>e.scrollTop=n",80+60*j)
+    q("#analytics-tools").evaluate("e=>e.focus({preventScroll:true})")
+    before=rankings_geometry();long_period["tools"].append({"name":"new-real-tool","count":99})
+    expect(q("#analytics-tools .analytics-rank-name").first).to_have_text("new-real-tool",timeout=12000)
+    after=rankings_geometry()
+    assert abs(after["top"]-before["top"])<=2 and all(abs(a["pos"]-b["pos"])<=2 and abs(a["head"]-b["head"])<=2 for a,b in zip(after["ranks"],before["ranks"])),(before,after)
+    expect(q("#analytics-tools")).to_be_focused()
+    for kind,old_rows in saved_rankings.items():long_period[kind]=old_rows
+    for kind in rank_kinds:expect(q("#analytics-"+kind+" .analytics-rank-row")).to_have_count(len(saved_rankings[kind]),timeout=12000)
+    assert_rank_cards(1282,820,False)
+    print("PASS: four fixed 460px ranking frames, equal responsive heights, four actual long-list overflow scrollers with fixed headers; real wheel/keyboard endpoints and no scroll chaining, passive update preserves focus and every independent scrollTop; partial and complete heat days share actual recorded-value quantiles/colors.",flush=True)
     q('#analytics-heatmap [data-day="2026-03-11"]').focus()
     scroll=q("#token-usage-info .analytics-body");scroll.evaluate("e=>e.scrollTop=Math.min(220,e.scrollHeight-e.clientHeight)")
     before_pos=scroll.evaluate("e=>e.scrollTop")

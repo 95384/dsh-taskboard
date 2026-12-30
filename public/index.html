@@ -68,12 +68,12 @@
     <div class="analytics-body">
       <section class="analytics-card analytics-activity" aria-labelledby="analytics-activity-heading">
         <div class="analytics-card-head"><h3 id="analytics-activity-heading"><svg class="icon" aria-hidden="true"><use href="#i-analytics-calendar"/></svg>Token 活跃热力图</h3><span id="analytics-heat-range" class="analytics-caption">近 12 个月</span></div>
-        <p id="analytics-heat-help" class="analytics-caption">按日统计；使用方向键浏览日期。部分统计和未知日不会当作零用量。</p>
+        <p id="analytics-heat-help" class="analytics-caption">按已记录量着色；部分统计保留提示，未知不按零计。使用方向键浏览日期。</p>
         <div class="analytics-heat-scroll"><div id="analytics-heatmap" class="analytics-heatmap" role="group" aria-label="过去12个月每日 Token 用量"></div></div>
         <div class="analytics-heat-foot">
           <p id="analytics-heat-detail" role="status" aria-live="polite"></p>
-          <div class="analytics-heat-legend" aria-label="颜色说明：未知、部分、零、已知非零用量由少至多">
-            <span><i class="heat-swatch heat-unknown"></i>未知</span><span><i class="heat-swatch heat-partial"></i>部分</span><span><i class="heat-swatch heat-0"></i>0</span><span>少 <i class="heat-swatch heat-1"></i><i class="heat-swatch heat-2"></i><i class="heat-swatch heat-3"></i><i class="heat-swatch heat-4"></i> 多</span>
+          <div class="analytics-heat-legend" aria-label="颜色说明：未知、零、已记录的非零用量由少至多（包括部分记录）">
+            <span><i class="heat-swatch heat-unknown"></i>未知</span><span><i class="heat-swatch heat-0"></i>0</span><span>少 <i class="heat-swatch heat-1"></i><i class="heat-swatch heat-2"></i><i class="heat-swatch heat-3"></i><i class="heat-swatch heat-4"></i> 多</span>
           </div>
         </div>
       </section>
@@ -90,10 +90,10 @@
         </section>
       </div>
       <div class="analytics-rank-grid">
-        <section class="analytics-card" aria-labelledby="analytics-projects-heading"><h3 id="analytics-projects-heading"><svg class="icon" aria-hidden="true"><use href="#i-workspace"/></svg>项目使用量</h3><p id="analytics-projects-summary" class="analytics-caption"></p><ul id="analytics-projects" class="analytics-ranking"></ul></section>
-        <section class="analytics-card" aria-labelledby="analytics-skills-heading"><h3 id="analytics-skills-heading"><svg class="icon" aria-hidden="true"><use href="#i-analytics-skill"/></svg>技能加载</h3><p id="analytics-skills-summary" class="analytics-caption"></p><ul id="analytics-skills" class="analytics-ranking"></ul></section>
-        <section class="analytics-card" aria-labelledby="analytics-tools-heading"><h3 id="analytics-tools-heading"><svg class="icon" aria-hidden="true"><use href="#i-analytics-tool"/></svg>工具调用</h3><p id="analytics-tools-summary" class="analytics-caption"></p><ul id="analytics-tools" class="analytics-ranking"></ul></section>
-        <section class="analytics-card" aria-labelledby="analytics-commands-heading"><h3 id="analytics-commands-heading"><svg class="icon" aria-hidden="true"><use href="#i-analytics-command"/></svg>命令执行</h3><p id="analytics-commands-summary" class="analytics-caption"></p><ul id="analytics-commands" class="analytics-ranking"></ul></section>
+        <section class="analytics-card" aria-labelledby="analytics-projects-heading"><h3 id="analytics-projects-heading"><svg class="icon" aria-hidden="true"><use href="#i-workspace"/></svg>项目使用量</h3><p id="analytics-projects-summary" class="analytics-caption"></p><ul id="analytics-projects" class="analytics-ranking" tabindex="0" aria-labelledby="analytics-projects-heading" aria-describedby="analytics-projects-summary"></ul></section>
+        <section class="analytics-card" aria-labelledby="analytics-skills-heading"><h3 id="analytics-skills-heading"><svg class="icon" aria-hidden="true"><use href="#i-analytics-skill"/></svg>技能加载</h3><p id="analytics-skills-summary" class="analytics-caption"></p><ul id="analytics-skills" class="analytics-ranking" tabindex="0" aria-labelledby="analytics-skills-heading" aria-describedby="analytics-skills-summary"></ul></section>
+        <section class="analytics-card" aria-labelledby="analytics-tools-heading"><h3 id="analytics-tools-heading"><svg class="icon" aria-hidden="true"><use href="#i-analytics-tool"/></svg>工具调用</h3><p id="analytics-tools-summary" class="analytics-caption"></p><ul id="analytics-tools" class="analytics-ranking" tabindex="0" aria-labelledby="analytics-tools-heading" aria-describedby="analytics-tools-summary"></ul></section>
+        <section class="analytics-card" aria-labelledby="analytics-commands-heading"><h3 id="analytics-commands-heading"><svg class="icon" aria-hidden="true"><use href="#i-analytics-command"/></svg>命令执行</h3><p id="analytics-commands-summary" class="analytics-caption"></p><ul id="analytics-commands" class="analytics-ranking" tabindex="0" aria-labelledby="analytics-commands-heading" aria-describedby="analytics-commands-summary"></ul></section>
       </div>
     </div>
   </dialog>

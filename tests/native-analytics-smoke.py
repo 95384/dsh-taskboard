@@ -8,7 +8,7 @@ synthetic runtime skill and asks the actual official skill/bash tools to load
 that harmless content and print a public test marker. No external model,
 credentials, personal files or external web access.
 """
-import json, os, re, socket, sys, tempfile, time, uuid
+import json, math, os, re, socket, sys, tempfile, time, uuid
 from pathlib import Path
 from importlib.util import spec_from_file_location,module_from_spec
 from playwright.sync_api import sync_playwright,expect
@@ -183,6 +183,62 @@ def loading_indicator(board,page,log):
     print('PASS: real scan completion hides the entire progress row with no reserved height, no additional model calls.',flush=True)
 
 
+
+def heat_palette(board,snapshot):
+    # The actual fixture has a partial known historical date (one missing
+    # report on a date with known usage), and a ready current date. Both
+    # contribute to the same numeric quartile palette.
+    rows=snapshot['analytics']['days']
+    values=sorted(r['tokens'] for r in rows if r['status'] in ('ready','partial') and isinstance(r['tokens'],int) and r['tokens']>0)
+    assert values and any(r['status']=='partial' and r['tokens'] and r['tokens']>0 for r in rows),rows[-5:]
+    assert any(r['status']=='ready' and r['tokens'] and r['tokens']>0 for r in rows),rows[-5:]
+    thresholds=[values[max(0,math.ceil(p*len(values))-1)] for p in (.25,.5,.75)]
+    palette={}
+    for row in rows:
+        if row['tokens'] is None:
+            cell=board.locator(f'#analytics-heatmap button[data-day="{row["day"]}"]')
+            expect(cell).to_have_attribute('data-level','unknown')
+            continue
+        if row['tokens']==0:continue
+        assert row['status'] in ('ready','partial'),row
+        level=str(1+sum(row['tokens']>q for q in thresholds))
+        cell=board.locator(f'#analytics-heatmap button[data-day="{row["day"]}"]')
+        expect(cell).to_have_attribute('data-status',row['status'])
+        expect(cell).to_have_attribute('data-level',level)
+        style=cell.evaluate('''el=>{
+          const expected=el.ownerDocument.querySelector('.analytics-heat-legend .heat-swatch.heat-'+el.dataset.level);
+          return {level:el.dataset.level,cell:getComputedStyle(el).backgroundColor,pattern:getComputedStyle(el).backgroundImage,
+            swatch:expected?getComputedStyle(expected).backgroundColor:null,swatchPattern:expected?getComputedStyle(expected).backgroundImage:null,
+            paletteClass:el.classList.contains('heat-'+el.dataset.level)};
+        }''')
+        assert style['paletteClass'] and style['pattern']=='none' and style['swatchPattern']=='none' and style['cell']==style['swatch'],style
+        palette[row['status']]={'tokens':row['tokens'],'level':level,'color':style['cell']}
+        if row['status']=='partial':
+            assert '部分' in (cell.get_attribute('title') or ''),cell.get_attribute('title')
+            cell.click()
+            expect(board.locator('#analytics-heat-detail')).to_contain_text(row['day'])
+            expect(board.locator('#analytics-heat-detail')).to_contain_text('部分')
+    assert set(palette)>={'ready','partial'},palette
+    return palette
+
+def ranking_geometry(modal):
+    return modal.evaluate('''el=>{
+      const r=e=>e.getBoundingClientRect();
+      return [...el.querySelectorAll('.analytics-rank-grid>.analytics-card')].map(card=>{
+        const list=card.querySelector('ul.analytics-ranking'),heading=card.querySelector('h3'),summary=card.querySelector('p');
+        const h0=r(heading).top,s0=summary?r(summary).top:null;
+        const max=list.scrollHeight-list.clientHeight;
+        list.scrollTop=Math.min(36,max);
+        const info={id:list.id,height:r(card).height,head:h0,summary:s0,listTop:r(list).top,listHeight:r(list).height,
+          contentHeight:list.scrollHeight,max,headFixed:h0===r(heading).top,summaryFixed:!summary||s0===r(summary).top,
+          order:r(heading).bottom<=r(list).top+1&&(!summary||r(summary).bottom<=r(list).top+1),
+          overflow:getComputedStyle(list).overflowY,contain:getComputedStyle(list).overscrollBehaviorY,
+          focusable:list.tabIndex===0,scrollTop:list.scrollTop};
+        list.scrollTop=0;return info;
+      });
+    }''')
+
+
 def ui(board,page,snapshot,log):
     calls=n.read_calls(log)
     # Real compact header remains visually bounded; the full detail is a
@@ -232,18 +288,32 @@ def ui(board,page,snapshot,log):
             board.locator('#analytics-'+selected).click()
             expect(board.locator('#analytics-'+selected)).to_have_attribute('aria-pressed','true')
             expect(board.locator('#analytics-commands')).to_contain_text('printf')
+        palette=heat_palette(board,snapshot)
+        ranks=ranking_geometry(modal)
         geometry=modal.evaluate('''el=>{
           const r=el.getBoundingClientRect(),scroll=el.querySelector('.analytics-body');
-          const vertical=[el,...el.querySelectorAll('*')].filter(x=>x.getBoundingClientRect().height>0&&x.scrollHeight>x.clientHeight+2&&/auto|scroll/.test(getComputedStyle(x).overflowY)).map(x=>x.className||x.id||x.tagName);
+          const vertical=[el,...el.querySelectorAll('*')].filter(x=>x.getBoundingClientRect().height>0&&x.scrollHeight>x.clientHeight+2&&/auto|scroll/.test(getComputedStyle(x).overflowY)).map(x=>x.id||x.className||x.tagName);
           return {x:r.x,y:r.y,w:r.width,h:r.height,W:innerWidth,H:innerHeight,vertical,overflow:scroll.scrollHeight-scroll.clientHeight,documentWidth:document.documentElement.scrollWidth};
         }''')
         assert geometry['x']>=-1 and geometry['y']>=-1 and geometry['x']+geometry['w']<=geometry['W']+1 and geometry['y']+geometry['h']<=geometry['H']+1,geometry
-        assert all(v=='analytics-body' for v in geometry['vertical']),geometry
-        assert geometry['overflow']<=2 or geometry['vertical']==['analytics-body'],geometry
+        allowed_ranks={'analytics-projects','analytics-skills','analytics-tools','analytics-commands'}
+        assert len(ranks)==4 and {row['id'] for row in ranks}==allowed_ranks,ranks
+        assert max(row['height'] for row in ranks)-min(row['height'] for row in ranks)<=1,ranks
+        if geometry['W']>620 and geometry['H']>620:
+            assert all(abs(row['height']-460)<=1 for row in ranks),ranks
+        else:
+            assert all(240-1<=row['height']<=360+1 for row in ranks),ranks
+        assert all(row['listHeight']>0 and row['order'] and row['headFixed'] and row['summaryFixed'] and row['overflow']=='auto' and row['contain']=='contain' and row['focusable'] for row in ranks),ranks
+        assert set(geometry['vertical'])<=allowed_ranks|{'analytics-body'},geometry
+        assert (geometry['overflow']>2)==('analytics-body' in geometry['vertical']),geometry
+        # The real small fixture may not overflow every list. Only genuinely
+        # overflowing ranking lists may acquire their own vertical scrollbar.
+        assert set(geometry['vertical'])&allowed_ranks=={row['id'] for row in ranks if row['max']>2},(ranks,geometry)
         assert geometry['documentWidth']<=geometry['W']+1,geometry
         assert ARG not in modal.inner_text() and BODY not in modal.inner_text() and REASON not in modal.inner_text()
         board.locator('#analytics-close').click();expect(modal).not_to_be_visible()
-        print(f'PASS: actual native analytics heatmap-first, six cards, removed old actual-usage table and top status row, period switch, dated heatmap button/detail, compact header, bounded modal and only outer vertical scroll at {width}x{height}: {geometry}.',flush=True)
+        rank_height=ranks[0]['height']
+        print(f'PASS: actual native analytics heatmap-first, partial/ready shared solid numeric palette {palette}, old table/status removed, six cards, period/detail, four equal ranking cards {rank_height}px, fixed headings and independent focusable list scrolls; no other nested vertical scrolling at {width}x{height}: {geometry}.',flush=True)
     assert n.read_calls(log)==calls
 
 def shell_fixture(page,sid,log):

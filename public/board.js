@@ -355,7 +355,7 @@ const analyticsPanel=(()=>{
     card.replaceChildren(wrap,legend);
   }
   function ranking(id,rows,kind,available,coveragePartial){
-    const target=el(id),project=kind==='projects';
+    const target=el(id),project=kind==='projects',scroll=target.scrollTop;
     const raw=Array.isArray(rows)?rows:[];
     // UI does not infer a count, token amount, or status from missing data.
     let items=raw.filter(r=>r&&typeof (r.name??r.title)==='string').map(r=>({
@@ -390,6 +390,9 @@ const analyticsPanel=(()=>{
       return li;
     });
     target.replaceChildren(...lis);
+    // Independent rank list viewport; keep the owner's position through
+    // passive snapshots, without moving the card header or other lists.
+    target.scrollTop=scroll;
   }
   const dayMs=86400000;
   const validDay=key=>{
@@ -426,12 +429,14 @@ const analyticsPanel=(()=>{
       const status=r?.status==='partial'?'partial':r?.status==='ready'&&r.tokens!==null?'ready':'unknown';
       all.push({day,t,status,tokens:status==='unknown'?null:r?.tokens??null});
     }
-    const distribution=all.filter(r=>r.status==='ready'&&r.tokens>0).map(r=>r.tokens).sort((a,b)=>a-b);
+    // A partial date's recorded amount is still a real amount. Give every
+    // reported nonzero date the same scale; coverage remains in its label.
+    const distribution=all.filter(r=>r.tokens!==null&&r.tokens>0).map(r=>r.tokens).sort((a,b)=>a-b);
     const quantiles=[.25,.5,.75].map(p=>distribution[Math.max(0,Math.ceil(p*distribution.length)-1)]);
     const totalReady=all.filter(r=>r.status==='ready').length;
     const totalPartial=all.filter(r=>r.status==='partial').length;
     text('analytics-heat-range',keyOf(start)+' 至 '+keyOf(end));
-    text('analytics-heat-help',totalReady+' 天已知 · '+totalPartial+' 天部分 · '+(all.length-totalReady-totalPartial)+' 天未知。非零完整日期按四分位着色；方向键可浏览。');
+    text('analytics-heat-help',totalReady+' 天完整 · '+totalPartial+' 天部分 · '+(all.length-totalReady-totalPartial)+' 天未知。按已记录量（含部分日）统一四分位着色；方向键可浏览。');
     calendar.style.setProperty('--heat-cols',String(weeks));
     const place=(n,col,row)=>{n.style.gridColumn=String(col);n.style.gridRow=String(row);return n;};
     for(const [day,label] of [[0,'周一'],[2,'周三'],[4,'周五']])calendar.append(place(node('span','heat-weekday',label),1,day+2));
@@ -462,7 +467,7 @@ const analyticsPanel=(()=>{
     };
     for(const [i,r] of all.entries()){
       const col=Math.floor((i+lead)/7)+2,row=(i+lead)%7+2;
-      const level=r.status==='unknown'?'unknown':r.status==='partial'?'partial':r.tokens===0?'0':String(1+quantiles.filter(q=>r.tokens>q).length);
+      const level=r.tokens===null?'unknown':r.tokens===0?'0':String(1+quantiles.filter(q=>r.tokens>q).length);
       const label=r.day+'：'+(r.status==='unknown'?'未知（无完整统计）':r.status==='partial'?(r.tokens===null?'用量未报告':tokenWithExact(r.tokens))+'，部分记录':tokenWithExact(r.tokens));
       labels.set(r.day,label);
       const b=node('button','heat-day heat-'+level);b.type='button';b.dataset.day=r.day;b.dataset.status=r.status;b.dataset.level=level;
