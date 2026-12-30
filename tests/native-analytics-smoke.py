@@ -166,21 +166,23 @@ def loading_indicator(board,page,log):
         scanning=initial.get('status')=='loading' or (initial.get('analytics') or {}).get('status')=='loading'
         assert scanning,('Expected official initial cold analytics scan loading',initial.get('status'),(initial.get('analytics') or {}).get('status'),initial.get('sessions'))
         expect(modal).to_be_visible()
-        expect(progress).to_be_visible()
-        assert progress.inner_text().strip(), 'Visible scan progress must not be an empty row'
-        print('PASS: first actual lazy cold-scan API response reports loading and the compact scan indicator appears in the open native analytics modal.',flush=True)
+        assert not progress.count() and not board.locator('.analytics-scan-progress').count()
+        expect(board.locator('#analytics-today')).to_have_attribute('aria-pressed','true')
+        print('PASS: first actual lazy cold-scan API response reports loading; scan runs silently, no top progress row, and native analytics opens on today.',flush=True)
     finally:
         page.unroute(pattern,gate)
         for route in held:
             try:route.continue_()
             except Exception:pass
-    expect(progress).to_be_hidden(timeout=30000)
-    assert progress.evaluate('el=>el.hidden&&el.getBoundingClientRect().height===0')
-    settled=analytics(page)
-    assert settled.get('status')!='loading' and settled.get('analytics',{}).get('status')!='loading',settled.get('status')
+    def completed():
+        value=analytics(page)
+        return value if value.get('status')!='loading' and value.get('analytics',{}).get('status')!='loading' else None
+    settled=d.wait_for(page,completed,'actual silent background scan completion',timeout=30)
+    assert not progress.count() and not board.locator('.analytics-scan-progress').count()
+
     assert n.read_calls(log)==before
     board.locator('#analytics-close').click();expect(modal).not_to_be_visible()
-    print('PASS: real scan completion hides the entire progress row with no reserved height, no additional model calls.',flush=True)
+    print('PASS: real scan completion leaves the removed progress row absent, no additional model calls.',flush=True)
 
 
 
@@ -259,8 +261,13 @@ def ui(board,page,snapshot,log):
         # are still tested independently; remove only the redundant UI table.
         assert not board.locator('#usage-metrics,#usage-breakdown,#usage-exact-heading,#usage-scope,#usage-note,#analytics-status,.analytics-account').count()
         assert not modal.get_by_role('heading',name='实际报告用量',exact=True).count()
-        expect(board.locator('#analytics-scan-progress')).to_be_hidden(timeout=20000)
-        assert board.locator('#analytics-scan-progress').evaluate('el=>el.hidden&&el.getBoundingClientRect().height===0')
+        assert not board.locator('#analytics-scan-progress,.analytics-scan-progress').count()
+        expect(board.locator('#analytics-today')).to_have_attribute('aria-pressed','true')
+        expect(board.locator('#analytics-total')).to_have_attribute('aria-pressed','false')
+        legend=board.locator('.analytics-heat-legend')
+        assert re.sub(r'\s+','',legend.inner_text())=='少多'
+        assert not legend.locator('.heat-unknown,.heat-0').count()
+        expect(legend.locator('.heat-swatch')).to_have_count(4)
         heat=board.locator('.analytics-body>.analytics-activity:first-child')
         expect(heat).to_have_count(1)
         assert modal.evaluate('''el=>{

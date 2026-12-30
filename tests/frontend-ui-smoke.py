@@ -389,44 +389,47 @@ def run(top,url):
     # Header meter: local retained sessions, not a context-window estimate.
     # Polling it must not dirty cards, move focus or add a single write.
     assert not analytics_reads,"Expensive analytics must not read while the dialog is closed"
-    # Real host loading status, not inferred from incomplete coverage.
-    # A base scan reads known session counts; a subsequent analysis scan
-    # reads its own actual total-period coverage. Completion removes the row.
+    # Both the initial and ongoing analysis scans update silently: no loading
+    # row, overlay or synthesized progress, even if the host reports loading.
+    def no_analysis_loader():
+        assert not q("#analytics-scan-progress,.analytics-scan-progress").count()
+        assert q("#token-usage-info").evaluate("d=>d.children.length===2&&d.firstElementChild.classList.contains('analytics-head')&&d.lastElementChild.classList.contains('analytics-body')")
     analytics["status"]="loading"
     analytics["periods"]["total"]["coverage"]={"covered":1,"expected":3}
-    usage.update(status="loading",today=None,total=None,sessions={"total":0,"scanned":0,"unavailable":0})
+    usage.update(status="loading",today=None,total=None,sessions={"total":3,"scanned":0,"unavailable":0})
     q("#token-usage").focus();top.keyboard.press("Enter")
     expect(q("#token-usage-info")).to_be_visible()
-    progress=q("#analytics-scan-progress")
-    expect(progress).to_have_text("正在读取会话…",timeout=12000);expect(progress).to_be_visible()
-    # Host has not discovered inventory: no fabricated 0/0 percentage,
-    # but its authoritative loading state still warrants the concise label.
-    usage["sessions"]={"total":3,"scanned":0,"unavailable":0}
-    expect(progress).to_have_text("正在读取会话 0 / 3",timeout=8000);expect(progress).to_be_visible()
-    bounds=progress.bounding_box()
-    head=q("#token-usage-info .analytics-head").bounding_box();main=q("#token-usage-info .analytics-body").bounding_box()
-    assert bounds["height"]<32 and bounds["y"]>=head["y"]+head["height"]-1 and bounds["y"]+bounds["height"]<=main["y"]+1,(bounds,head,main)
+    expect(q("#analytics-today")).to_have_attribute("aria-pressed","true")
+    expect(q("#analytics-total")).to_have_attribute("aria-pressed","false")
+    expect(q('#analytics-heatmap [data-day="2026-10-11"]')).to_have_attribute("data-status","ready",timeout=12000)
+    expect(q("#analytics-composition .chart-center strong")).to_have_text("—")
+    no_analysis_loader()
     usage.update(status="ready",today=usage_day.copy(),total=usage_total.copy(),sessions={"total":3,"scanned":3,"unavailable":0})
-    expect(progress).to_have_text("正在分析会话 1 / 3",timeout=8000)
-    # Partial is a completed but incomplete result. Even with 1/3
-    # coverage it must never show a loading row or invent percentages.
+    expect(q("#analytics-composition .chart-center strong")).to_have_text("163",timeout=8000)
+    no_analysis_loader()
     analytics["status"]="partial"
     expect(q("#analytics-composition-note")).to_contain_text("部分统计不完整",timeout=8000)
-    expect(progress).to_be_hidden();expect(progress).to_have_text("")
+    no_analysis_loader()
     analytics["status"]="ready"
     analytics["periods"]["total"]["coverage"]={"covered":3,"expected":3}
     expect(q("#analytics-composition-note")).not_to_contain_text("部分统计不完整",timeout=8000)
-    expect(progress).to_be_hidden();expect(progress).to_have_text("")
+    no_analysis_loader()
+    # Selecting cumulative must remain an explicit owner choice, and a
+    # passive update within this same dialog must not reset that choice.
+    q("#analytics-total").click()
+    expect(q("#analytics-total")).to_have_attribute("aria-pressed","true")
+    expect(q("#analytics-composition .chart-center strong")).to_have_text("34.6k")
     # Leave a normal refresh pending. A request merely being in flight
     # is not evidence of a new scan, and must not flash the progress row.
     analytics_hold[0]=True;until=time.monotonic()+6
     while not analytics_held and time.monotonic()<until:top.wait_for_timeout(50)
     assert analytics_held,"Expected a real in-flight analytics refresh"
-    expect(progress).to_be_hidden();expect(progress).to_have_text("")
+    no_analysis_loader()
     expect(q("#analytics-composition .chart-center strong")).to_have_text("34.6k")
     analytics_hold[0]=False
     for pending_read in analytics_held:pending_read.fulfill(json={**usage,"analytics":analytics})
     analytics_held.clear()
+    expect(q("#analytics-total")).to_have_attribute("aria-pressed","true")
     # Removed metadata/table/notice must not exist, even as invisible DOM.
     assert not q("#token-usage-info .eyebrow,#usage-scope,#usage-exact-heading,#usage-breakdown,#usage-metrics,#usage-note,#analytics-status,.analytics-account,.analytics-coverage").count()
     expect(q("#usage-heading")).to_have_text("Token 用量明细")
@@ -452,6 +455,16 @@ def run(top,url):
     q("#analytics-total").click();expect(q("#analytics-composition .chart-center strong")).to_have_text("34.6k")
     expect(q("#analytics-heatmap .heat-day")).to_have_count(365)
     assert set(q("#analytics-heatmap .heat-day").evaluate_all("(els)=>els.map(e=>e.dataset.level)"))=={"0","1","2","3","4","unknown"}
+    # Only the nonzero intensity scale is shown in the legend. Actual
+    # unknown and zero date cells retain their independent data, labels and
+    # keyboard/hover behavior; no independent legend marker is present.
+    legend=q(".analytics-heat-legend")
+    expect(legend.locator(".heat-swatch")).to_have_count(4)
+    assert legend.locator(".heat-unknown,.heat-0").count()==0 and "未知" not in legend.inner_text() and "0" not in legend.inner_text()
+    expect(legend).to_contain_text("少");expect(legend).to_contain_text("多")
+    expect(q('#analytics-heatmap [data-day="2026-03-01"]')).to_have_attribute("title","2026-03-01：0 Token")
+    expect(q('#analytics-heatmap [data-day="2026-03-11"]')).to_have_attribute("aria-label","2026-03-11：未知（无完整统计）")
+
     expect(q('#analytics-heatmap [data-day="2026-03-01"]')).to_have_attribute("data-level","0")
     expect(q('#analytics-heatmap [data-day="2026-03-10"]')).to_have_attribute("data-status","partial")
     expect(q('#analytics-heatmap [data-day="2026-04-02"]')).to_have_attribute("data-status","partial")
@@ -564,7 +577,7 @@ def run(top,url):
         assert set(geo["v"])==expected_vertical and len(geo["v"])==len(expected_vertical) and geo["outer"]<=2 and geo["close"]<geo["bottom"] and geo["cards"]==6,geo
         assert_rank_cards(w,h,True)
         assert geo["heatFirst"] and geo["header"]<100 and geo["bodyFirst"]<(330 if w<=360 else 290),geo
-        expect(progress).to_be_hidden()
+        no_analysis_loader()
         if w==1282:assert len(geo["main"].split())==2 and len(geo["rank"].split())==4,geo
         if w==360:
             assert geo["heat"]>20 and len(geo["main"].split())==1 and len(geo["rank"].split())==1,geo
@@ -633,7 +646,7 @@ def run(top,url):
     saved_periods=analytics["periods"]
     analytics.update(status="unavailable",periods={"today":None,"total":None})
     expect(q("#analytics-composition-note")).to_contain_text("详细分析暂不可用",timeout=8000)
-    expect(progress).to_be_hidden();expect(progress).to_have_text("")
+    no_analysis_loader()
     expect(q("#analytics-composition .chart-center strong")).to_have_text("34.6k")
     assert q("#analytics-composition .chart-amount").all_text_contents()==["—"]*9
     expect(q("#analytics-timing .chart-center strong")).to_have_text("—")
@@ -650,18 +663,21 @@ def run(top,url):
     analytics_down[0]=True
     expect(q('#analytics-heatmap [data-day="2026-10-11"]')).to_have_attribute("data-status","unknown",timeout=12000)
     expect(q("#analytics-composition .chart-center strong")).to_have_text("—")
-    expect(progress).to_be_hidden();expect(progress).to_have_text("")
+    no_analysis_loader()
     assert set(q("#analytics-heatmap .heat-day").evaluate_all("(els)=>els.map(e=>e.dataset.status)"))=={"unknown"}
     expect(q("#usage-health")).to_have_text("统计中")
     usage.update(status="ready",today=usage_day.copy(),total=usage_total.copy(),sessions={"total":3,"scanned":3,"unavailable":0})
     expect(q("#usage-total")).to_have_text("34.6k",timeout=7000)
-    expect(progress).to_be_hidden();expect(progress).to_have_text("")
+    no_analysis_loader()
     top.keyboard.press("Escape");expect(q("#token-usage-info")).to_be_hidden();expect(q("#token-usage")).to_be_focused()
     # Reopen immediately rather than waiting out network-failure backoff.
     # This also verifies closed polling at the normal healthy 2.5s interval.
     analytics_down[0]=False;analytics.update(status="ready",periods=saved_periods)
     q("#token-usage").click();expect(q('#analytics-heatmap [data-day="2026-10-11"]')).to_have_attribute("data-status","ready",timeout=8000)
-    expect(progress).to_be_hidden();expect(q("#analytics-composition .chart-center strong")).to_have_text("34.6k")
+    no_analysis_loader()
+    expect(q("#analytics-today")).to_have_attribute("aria-pressed","true")
+    expect(q("#analytics-total")).to_have_attribute("aria-pressed","false")
+    expect(q("#analytics-composition .chart-center strong")).to_have_text("163")
     # A short initial calendar fragment should keep its dates but not crowd
     # out the label for January, the first complete month of this window.
     usage["day"]="2026-12-29"
@@ -678,7 +694,7 @@ def run(top,url):
     top.keyboard.press("Escape");expect(q("#token-usage-info")).to_be_hidden()
     closed_reads=len(analytics_reads);top.wait_for_timeout(3400);assert len(analytics_reads)==closed_reads,"Closed modal must stop analytics polling"
     print("PASS: analytics 200 detail-unavailable retains exact known/partial daily cells; transport failure resets activity to unknown while independent usage still works.",flush=True)
-    print("PASS: streamlined analytics modal, no old metadata/table DOM, heatmap first, true base/analysis loading progress only and hidden on ready/partial/error, 1920/1282/760/620/360 geometry, independent failure, exact compact usage unchanged, six charts/ranks, 365-day heatmap keyboard/hover, retained focus/position, no writes.",flush=True)
+    print("PASS: streamlined analytics modal, no old metadata/table DOM, heatmap first, today default on every open, preserves explicit cumulative through refresh, no loading bar in any host state, only nonzero heat legend, 1920/1282/760/620/360 geometry, independent failure, exact compact usage unchanged, six charts/ranks, 365-day heatmap keyboard/hover, retained focus/position, no writes.",flush=True)
     top.set_viewport_size({"width":1200,"height":740})
     q("#search").focus();page.evaluate("window.__originalMeterCard=document.querySelector('.card')")
     usage.update(status="partial");usage["total"].update(missingCalls=1,cacheReadIncomplete=1,cacheReadTokens=0,unclassifiedCacheTokens=560)
@@ -686,12 +702,14 @@ def run(top,url):
     expect(q("#usage-health")).to_have_text("部分",timeout=6000)
     expect(q("#search")).to_be_focused();assert page.evaluate("window.__originalMeterCard===document.querySelector('.card')")
     q("#token-usage").click();expect(q("#analytics-composition-note")).to_contain_text("部分统计不完整",timeout=8000)
+    expect(q("#analytics-today")).to_have_attribute("aria-pressed","true")
+    q("#analytics-total").click()
     expect(q("#analytics-composition-note")).to_contain_text("缺失 1 次用量记录")
-    expect(progress).to_be_hidden()
+    no_analysis_loader()
     expect(q("#usage-total")).to_have_attribute("title","34,567 Token")
     usage.update(today=None,total=None);expect(q("#usage-total")).to_have_text("—",timeout=6000)
     expect(q("#usage-today")).to_have_text("—");expect(q("#usage-total")).to_have_attribute("title","用量未报告")
-    expect(progress).to_be_hidden()
+    no_analysis_loader()
     usage_down[0]=True;expect(q("#usage-health")).to_have_text("暂不可用",timeout=7000)
     expect(q("#new")).to_be_enabled();expect(q("#page-error")).to_be_hidden()
     usage_down[0]=False;usage.update(status="ready",today=usage_day.copy(),total=usage_total.copy())

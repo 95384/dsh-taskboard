@@ -58,13 +58,12 @@
       </div>
       <div class="analytics-head-actions">
         <div class="analytics-period" role="group" aria-label="统计时间范围">
-          <button id="analytics-today" type="button" aria-pressed="false">今日</button>
-          <button id="analytics-total" type="button" aria-pressed="true">累计</button>
+          <button id="analytics-today" type="button" aria-pressed="true">今日</button>
+          <button id="analytics-total" type="button" aria-pressed="false">累计</button>
         </div>
         <button id="analytics-close" class="icon-btn" type="button" aria-label="关闭用量明细"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
       </div>
     </header>
-    <p id="analytics-scan-progress" class="analytics-scan-progress" role="status" aria-live="polite" hidden></p>
     <div class="analytics-body">
       <section class="analytics-card analytics-activity" aria-labelledby="analytics-activity-heading">
         <div class="analytics-card-head"><h3 id="analytics-activity-heading"><svg class="icon" aria-hidden="true"><use href="#i-analytics-calendar"/></svg>Token 活跃热力图</h3><span id="analytics-heat-range" class="analytics-caption">近 12 个月</span></div>
@@ -72,8 +71,8 @@
         <div class="analytics-heat-scroll"><div id="analytics-heatmap" class="analytics-heatmap" role="group" aria-label="过去12个月每日 Token 用量"></div></div>
         <div class="analytics-heat-foot">
           <p id="analytics-heat-detail" role="status" aria-live="polite"></p>
-          <div class="analytics-heat-legend" aria-label="颜色说明：未知、零、已记录的非零用量由少至多（包括部分记录）">
-            <span><i class="heat-swatch heat-unknown"></i>未知</span><span><i class="heat-swatch heat-0"></i>0</span><span>少 <i class="heat-swatch heat-1"></i><i class="heat-swatch heat-2"></i><i class="heat-swatch heat-3"></i><i class="heat-swatch heat-4"></i> 多</span>
+          <div class="analytics-heat-legend" aria-label="颜色说明：已记录的非零用量由少至多（包括部分记录）">
+            <span>少 <i class="heat-swatch heat-1"></i><i class="heat-swatch heat-2"></i><i class="heat-swatch heat-3"></i><i class="heat-swatch heat-4"></i> 多</span>
           </div>
         </div>
       </section>

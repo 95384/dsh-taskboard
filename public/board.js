@@ -319,7 +319,7 @@ const analyticsPanel=(()=>{
     ['modelReply','模型回复',8,'replyBlocks'],['toolArguments','工具参数',2,'argumentBlocks'],
     ['toolExecution','工具执行',6,'timedToolCalls'],['other','其他开销',9,null]
   ];
-  let period='total',timer=null,controller=null,failures=0,last=null,signature='',heatSignature='',heatDay='';
+  let period='today',timer=null,controller=null,failures=0,last=null,signature='',heatSignature='',heatDay='';
   let phase='loading';
   const range=()=>period==='today'?'今日':'累计';
   const open=()=>dialog.open&&visiblePage();
@@ -495,30 +495,6 @@ const analyticsPanel=(()=>{
     signature=next;
     const top=body.scrollTop,p=analysis?.periods?.[period],reported=value?.[period];
     const partial=analysis?.status==='partial'||value?.status==='partial'||value?.status==='loading';
-    // Only a real host loading state (or the initial read before any
-    // response) can show scan progress. Partial/unavailable are outcomes,
-    // not evidence of ongoing scanning; never infer progress from gaps.
-    // A failed analysis GET has no current authoritative scan state.
-    // Use the independent compact snapshot only for the initial read, not
-    // as a stale loading flag after transport or analysis errors.
-    const base=value??(phase==='loading'?usageSnapshot:null);
-    const sessions=base?.sessions;
-    const coverage=analysis?.periods?.total?.coverage;
-    const baseLoading=base?.status==='loading';
-    const validProgress=(done,total)=>count(done)&&count(total)&&total>0&&done<=total;
-    let progress='';
-    if(baseLoading)
-      progress=validProgress(sessions?.scanned,sessions?.total)
-        ? '正在读取会话 '+fmt(sessions.scanned)+' / '+fmt(sessions.total)
-        : '正在读取会话…';
-    else if(analysis?.status==='loading')
-      progress=validProgress(coverage?.covered,coverage?.expected)
-        ? '正在分析会话 '+fmt(coverage.covered)+' / '+fmt(coverage.expected)
-        : '正在读取会话分析记录…';
-    else if(phase==='loading'&&!value)progress='正在读取会话…';
-    const progressRow=el('analytics-scan-progress');
-    text('analytics-scan-progress',progress);progressRow.hidden=!progress;
-    progressRow.title=progress;
     el('analytics-today').setAttribute('aria-pressed',String(period==='today'));
     el('analytics-total').setAttribute('aria-pressed',String(period==='total'));
     const total=count(reported?.totalTokens)?reported.totalTokens:null;
@@ -573,7 +549,7 @@ const analyticsPanel=(()=>{
   }
   function show(){
     if(dialog.open||document.querySelector('dialog[open]'))return;
-    last=null;phase='loading';signature='';heatSignature='';failures=0;
+    period='today';last=null;phase='loading';signature='';heatSignature='';failures=0;
     dialog.showModal();el('token-usage').setAttribute('aria-expanded','true');
     paint(true);body.scrollTop=0;el('analytics-close').focus({preventScroll:true});schedule(0);
   }
