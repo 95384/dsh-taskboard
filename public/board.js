@@ -32,6 +32,10 @@ const stages = {
 };
 const insideHarness = window.parent !== window;
 let data = {cards:[],sessions:[],workspaces:[]};
+// A default empty object is not an authoritative empty board. Once a complete
+// state snapshot has been received, keep it visible through transient failures.
+// `loaded` remains the separate freshness/write guard; no stale write is allowed.
+let hasSnapshot = false;
 let loading = true, loaded = false, changing = false, current = null, initial = '', conflict = false;
 let newProjectToken=null, editorGeneration=0, pendingProjectSelection=null;
 let drag = null, refreshTicket = 0, readFlight = null, revision = '', snapshotSignature = '';
@@ -709,7 +713,7 @@ async function refresh({background=false}={}) {
       }
       revision=candidate;snapshotSignature=signature;
     }
-    loaded=true;syncFailures=0;clearSyncError();
+    hasSnapshot=true;loaded=true;syncFailures=0;clearSyncError();
     applyPendingProject();
     if(!wasLoaded)redraw=true;
     if(bridgeError&&el('page-error').hidden)notice('page-error',bridgeError);
@@ -939,13 +943,17 @@ function render() {
   const horizontal=el('lanes').scrollLeft;
   const term=el('search').value.trim().toLowerCase(),filtered=!!term;
   const visible=data.cards.filter(c=>!term||(c.title+'\n'+(c.executionPrompt||'')).toLowerCase().includes(term));
-  el('project-count').textContent=loaded?'全部项目 · '+data.workspaces.length+' 个可用':'全部项目';
+  el('project-count').textContent=hasSnapshot?'全部项目 · '+data.workspaces.length+' 个可用':'全部项目';
   el('reset').hidden=!filtered;
   for(const [id,stage] of Object.entries(stages)) {
     const entry=getLane(id,stage),cards=visible.filter(c=>c.status===id),scroll=entry.stack.scrollTop;
-    entry.count.textContent=String(cards.length);
-    entry.stack.hidden=!cards.length;entry.empty.hidden=!!cards.length;
-    entry.emptyText.textContent=!loaded?'暂未加载':filtered?'没有匹配的任务':stage.empty;
+    // Before the first authoritative snapshot, only the column structure is
+    // meaningful. In particular an early model-catalog message can render now.
+    entry.count.hidden=!hasSnapshot;
+    entry.count.textContent=hasSnapshot?String(cards.length):'';
+    entry.stack.hidden=!hasSnapshot||!cards.length;
+    entry.empty.hidden=!hasSnapshot||!!cards.length;
+    entry.emptyText.textContent=hasSnapshot?(filtered?'没有匹配的任务':stage.empty):'';
     entry.create.hidden=filtered||id!=='todo'||!loaded||(!data.workspaces.length&&!insideHarness);
     const nextCards=new Map(),nextNodes=[];
     for(const c of cards) {
@@ -1989,6 +1997,8 @@ const releasePointer=()=>{pointerHeld=false;};
 document.addEventListener('pointerup',releasePointer,true);
 document.addEventListener('pointercancel',releasePointer,true);
 window.addEventListener('blur',releasePointer);
+// Create the neutral four-column frame before either host reply arrives.
+render();
 requestModels();
 await refresh();
 resumeLive();
