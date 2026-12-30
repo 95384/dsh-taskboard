@@ -31,7 +31,7 @@ PROFILE='board-acceptance'
 def executable():
     local=ROOT.parent/'DSH-Board-Studio/node_modules/@deepseek-ai/dsh/lib/bin.js'
     raw=os.getenv('DSH_TEST_CLI') or (str(local) if local.exists() else shutil.which('dsh'))
-    if not raw: raise RuntimeError('Set DSH_TEST_CLI to official DSH 0.4.0-rc.1.')
+    if not raw: raise RuntimeError('Set DSH_TEST_CLI to the tested official DSH 0.4.0-rc.1 or 0.4.0-rc.2.')
     cli=Path(raw).resolve()
     return ['node',str(cli)] if cli.suffix in ('.js','.mjs','.cjs') else [str(cli)]
 

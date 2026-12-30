@@ -1,8 +1,8 @@
 """Actual official DSH runtime + native taskboard + local deterministic LlmAdapter.
 No real provider/model calls; the one-off test profile disables built-in network
-adapters and enables only a local test adapter. Install real DSH 0.4.0-rc.1,
+adapters and enables only a local test adapter. Install real DSH 0.4.0-rc.1 or 0.4.0-rc.2,
 playwright/Chromium; set DSH_TEST_CLI and CHROMIUM_PATH, then run:
-  python tests/native-execution-smoke.py /path/to/dsh-taskboard-1.0.16.tgz
+  python tests/native-execution-smoke.py /path/to/dsh-taskboard-1.0.20.tgz
 """
 import os, sys, re, socket, time, json, signal, subprocess, tempfile, uuid, shutil, hashlib
 from pathlib import Path

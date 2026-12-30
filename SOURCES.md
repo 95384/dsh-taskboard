@@ -2,7 +2,7 @@
 
 ## 运行依赖
 - 官方指引：[DeepSeek Harness Web 快速开始](https://deepseek-harness.github.io/deepseek-harness/guide/quickstart)、[第一个插件](https://deepseek-harness.github.io/deepseek-harness/develop/basic/)、[打包与安装插件](https://deepseek-harness.github.io/deepseek-harness/develop/basic/publish)。
-- 对照源码：[deepseek-ai/deepseek-harness @ a27af8b](https://github.com/deepseek-ai/deepseek-harness/tree/a27af8b2726eccfcbdbffc1c79b5100248bb81bc)。这是核对架构时的源码快照；插件的测试宿主为固定发布版 `@deepseek-ai/dsh@0.4.0-rc.1` 及其运行时，不声称 npm 包逐字等同于该提交。
+- 对照源码：[deepseek-ai/deepseek-harness @ a27af8b](https://github.com/deepseek-ai/deepseek-harness/tree/a27af8b2726eccfcbdbffc1c79b5100248bb81bc)。这是核对架构时的源码快照；插件的初始测试宿主为固定发布版 `@deepseek-ai/dsh@0.4.0-rc.1` 及其运行时，不声称 npm 包逐字等同于该提交。
 - 官方 DSH 采用 MIT；本插件不重新分发官方运行时；保留官方来源的 [官方许可证](licenses/deepseek-harness-MIT.txt) 与[上游第三方通知](licenses/deepseek-harness-THIRD_PARTY_NOTICES.md)。官方宿主保留自身及依赖的许可。本项目不是 DeepSeek 官方插件。
 
 ## 产品参考（未引入代码）
@@ -109,3 +109,10 @@ pending:true、原 callId 表示本轮已释放但问题仍待答；迟答的原
 dsh-session-query 被动事件读取用于真实核验，PTC 事件 tool/ptc-dispatch 由 rootCallId 证明归属。
 官方 turn/end 没有普通自然语言提问的特殊结束原因；按用户选定规则仍走正常人工验收。
 独立测试仅使用隔离真实 Host 中的确定性合成模型和测试专用 preset，不使用真实模型或用户配置。
+
+
+## v1.0.20 DSH 0.4.0-rc.2 兼容
+
+- 官方 [rc.2 发布说明](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.4.0-rc.2)、[rc.1 至 rc.2 源码差异](https://github.com/deepseek-ai/deepseek-harness/compare/dsh-v0.4.0-rc.1...dsh-v0.4.0-rc.2)，以及固定源提交 [29eacede0b60be1d4943f53ab40854d55a207ffd](https://github.com/deepseek-ai/deepseek-harness/tree/29eacede0b60be1d4943f53ab40854d55a207ffd)。
+- 依据官方 [app-boot 插件兼容检查](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-rc.2/packages/boot/app-boot/src/plugin-compatibility.ts)，在包的 engines.dsh、可选 dsh-tools peer 与插件启动保护中明确限定 rc.1、rc.2 两个版本；不豁免版本检查、不声明其他版本。
+- 同版官方运行时、真实会话与认证包各自独立验证。原有看板交互、数据 schema、会话路由、派发文本与原生问答追踪不变。

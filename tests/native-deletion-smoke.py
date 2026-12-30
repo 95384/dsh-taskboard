@@ -1,6 +1,6 @@
-"""Real official DSH 0.4.0-rc.1 task-only deletion acceptance.
+"""Real official DSH 0.4.0-rc.1 or rc.2 task-only deletion acceptance.
 
-    CHROMIUM_PATH=/path/to/chromium python tests/native-deletion-smoke.py /path/to/dsh-taskboard-1.0.18.tgz
+    CHROMIUM_PATH=/path/to/chromium python tests/native-deletion-smoke.py /path/to/dsh-taskboard-1.0.20.tgz
 
 No personal profile, external models, paid requests or remote browser traffic.
 Checks actual native iframe owner action and independent official Session RPCs.
@@ -301,6 +301,12 @@ def acceptance(browser,origin,login,base,log):
         other_session=manual_session(page,other,unique('Fixture success'),log=log)
         other_card=fixture_card(board,page,other,unique('Other project unaffected fixture'),other_session)
         keep_card=fixture_card(board,page,workspace,unique('Retained unsettled execution fixture'),keep)
+        # Same native iframe, same board view: both project cards are visible
+        # simultaneously without changing a workspace or tab.
+        for visible in (other_card,keep_card):
+            expect(board.get_by_role('button',name=visible['title'],exact=True)).to_be_visible()
+        assert other_card['workspaceId']!=keep_card['workspaceId'] and other_card['sessionId']!=keep_card['sessionId']
+        print('PASS: default all-project native panel simultaneously shows both distinct workspace cards, each with its original bound Session.',flush=True)
         wrong=request_delete(page,keep_card,workspace=other)
         assert wrong['status'] in (400,404,409),wrong
         invalid=create_owner_card(page,workspace,{'title':'Foreign session binding rejected','sessionId':other_session})

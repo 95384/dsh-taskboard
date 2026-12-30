@@ -279,8 +279,9 @@ test('renamed package rejects legacy dependency, selected bundle or startup laye
   save(value);
   const status=await checkRenameProfile({dir,startedBundles});
   assert.equal(status.ready,false);assert.match(status.reason,/卸载旧插件/);
+  for(const runtimeVersion of ['0.4.0-rc.1','0.4.0-rc.2']){
   const registered=[],warnings=[];
-  const ctx={profileContext:{dir,startedBundles,runtimeVersion:'0.4.0-rc.1'},
+  const ctx={profileContext:{dir,startedBundles,runtimeVersion},
     webServer:{getOrigin:()=> 'http://127.0.0.1:4317',register:r=>registered.push(r)},
     logger:{warn:note=>warnings.push(note)},effect:fn=>fn()};
   await apply(ctx);
@@ -295,6 +296,7 @@ test('renamed package rejects legacy dependency, selected bundle or startup laye
   assert.deepEqual(await statusCall(owner),{status:200,body:{ready:false,reason:status.reason}});
   assert.equal((await statusCall(null)).status,403);
   assert.equal((await statusCall(owner,'other.invalid:4317')).status,403);
+  }
  }
  const own=join(dir,'taskboard-studio-data'),other=join(dir,'other-third-party-data');
  mkdirSync(own);mkdirSync(other);
@@ -333,4 +335,15 @@ test('Task-only DELETE is owner-local and rejects old true option, caller-suppli
  const accepted=await send({version:1,deleteSession:false});
  assert.equal(accepted.status,200);assert.deepEqual(accepted.data,{deleted:true,sessionDeleted:false});
  assert.equal(store.list('wa').length,0);
+});
+
+test('only the two explicitly supported host releases pass the exact runtime gate', async ()=>{
+ const manifest=JSON.parse(readFileSync(new URL('../package.json',import.meta.url),'utf8'));
+ const versions=['0.4.0-rc.1','0.4.0-rc.2'];
+ assert.equal(manifest.engines.dsh,versions.join(' || '));
+ assert.equal(manifest.peerDependencies['@deepseek-ai/dsh-tools'],manifest.engines.dsh);
+ for(const runtimeVersion of ['0.4.0-alpha.3','0.4.0-rc.3','0.4.0','0.4.1-alpha.1','0.4.0-rc.2-other',undefined]){
+  const ctx={profileContext:{runtimeVersion},effect(){assert.fail('Unsupported version registered routes or tools');}};
+  await assert.rejects(apply(ctx),/仅支持已验证的 DSH 0.4.0-rc.1 和 0.4.0-rc.2/);
+ }
 });

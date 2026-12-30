@@ -1,5 +1,5 @@
 // Official Desktop Host credential-provider + actual loopback HTTP regression.
-// Run with Node 24.22.3+ and a disposable DSH 0.4.0-rc.1 npm installation:
+// Run with Node 24.22.3+ and a disposable DSH 0.4.0-rc.1 or rc.2 npm installation (match auth package to host version):
 //   npm pack --pack-destination /tmp @deepseek-ai/dsh-host-authentication-desktop@0.4.0-rc.1
 //   mkdir -p /tmp/dsh-test-desktop && tar -xzf /tmp/deepseek-ai-dsh-host-authentication-desktop-0.4.0-rc.1.tgz -C /tmp/dsh-test-desktop
 //   DSH_TEST_CLI=/path/to/dsh/lib/bin.js DSH_TEST_DESKTOP_AUTH=/tmp/dsh-test-desktop/package/lib/index.js node --test tests/desktop-forward.integration.test.mjs
@@ -24,10 +24,13 @@ const runtime = createRequire(resolve(cli));
 const runtimeModule = specifier => import(pathToFileURL(runtime.resolve(specifier)).href);
 let authEntry = process.env.DSH_TEST_DESKTOP_AUTH;
 if (!authEntry) try { authEntry = runtime.resolve('@deepseek-ai/dsh-host-authentication-desktop'); } catch {}
-assert.ok(authEntry && existsSync(authEntry), 'Set DSH_TEST_DESKTOP_AUTH to official 0.4.0-rc.1 package lib/index.js, as explained above.');
+assert.ok(authEntry && existsSync(authEntry), 'Set DSH_TEST_DESKTOP_AUTH to the matching official rc.1/rc.2 package lib/index.js, as explained above.');
+const runtimeManifest=JSON.parse(readFileSync(join(dirname(resolve(cli)),'..','package.json'),'utf8'));
+assert.equal(runtimeManifest.name,'@deepseek-ai/dsh');
+assert.ok(['0.4.0-rc.1','0.4.0-rc.2'].includes(runtimeManifest.version));
 const authManifest=JSON.parse(readFileSync(join(dirname(resolve(authEntry)),'..','package.json'),'utf8'));
 assert.equal(authManifest.name,'@deepseek-ai/dsh-host-authentication-desktop');
-assert.equal(authManifest.version,'0.4.0-rc.1');
+assert.equal(authManifest.version,runtimeManifest.version);
 const oldEntry = process.env.DSH_TEST_OLD_HOST || fileURLToPath(new URL('./fixtures/v1.0.1/host.mjs', import.meta.url));
 const sourceRoots=[new URL('../',import.meta.url).href,
   pathToFileURL(dirname(resolve(authEntry))+'/').href,

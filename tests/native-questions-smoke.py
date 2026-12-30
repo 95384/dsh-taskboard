@@ -1,6 +1,6 @@
-"""Actual official DSH 0.4.0-rc.1 + taskboard question-wait acceptance.
+"""Actual official DSH 0.4.0-rc.1 or rc.2 + taskboard question-wait acceptance.
 
-    CHROMIUM_PATH=/path/to/chromium python tests/native-questions-smoke.py /path/to/dsh-taskboard-1.0.19.tgz
+    CHROMIUM_PATH=/path/to/chromium python tests/native-questions-smoke.py /path/to/dsh-taskboard-1.0.20.tgz
 
 Only an isolated disposable Host/profile, official native question/approval RPCs,
 and deterministic test provider. No external model call or personal profile.
@@ -389,7 +389,7 @@ def legacy_upgrade(old,new):
                         assert final_done['status']=='done' and final_done['execution']==old_done['execution'] and final_done['version']==old_done['version'] and final_done['history']==old_done['history'] and final_done['handoffs']==old_done['handoffs']
                         assert active_ids(page,old_done['sessionId'])=={'probe-a-call':'continued','probe-b-call':'continued'}
                         assert n.read_calls(log)==before
-                        print('PASS: real v118→v119 same-profile upgrade passively repairs only old unapproved review with genuine cold continued questions; already accepted done task/version/history unchanged. No automatic model calls.',flush=True)
+                        print('PASS: real same-profile upgrade passively repairs only old unapproved review with genuine cold continued questions; already accepted done task/version/history unchanged. No automatic model calls.',flush=True)
                     finally:ctx.close()
             finally:browser.close()
 

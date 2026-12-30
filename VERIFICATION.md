@@ -1,3 +1,79 @@
+# v1.0.20 DSH 0.4.0-rc.2 兼容，保留 rc.1
+
+基线 GitHub main `ac7dc8d8d3dca5bbf0f6d3c97712c2b98bb990f6`：与正式 v1.0.19 源码 37/37 文件逐字核对。
+
+## 版本兼容与实现范围
+
+- 官方 [rc.2 发布说明](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.4.0-rc.2)、[rc.1 到 rc.2 完整差异](https://github.com/deepseek-ai/deepseek-harness/compare/dsh-v0.4.0-rc.1...dsh-v0.4.0-rc.2)。
+  rc.2 固定提交 `29eacede0b60be1d4943f53ab40854d55a207ffd`；核对会话、工作区、问答、投影、Desktop 鉴权等
+  18 个关键源码子树未变，已有变化涉及宿主侧栏/布局/轮次分叉与文件操作权限。
+- **真实旧包不兼容复现**：官方 rc.2 CLI 在独立空 profile 安装原 v1.0.19 TGZ，因 `engines.dsh` 精确锁 rc.1 拒绝（退出 1），回退变更。
+- v1.0.20 将 `engines.dsh`、可选 `@deepseek-ai/dsh-tools` peer 及宿主启动白名单同步限定
+  `0.4.0-rc.1 || 0.4.0-rc.2`；未使用兼容豁免，不扩大到未验证的 rc.3、正式版或 alpha。
+  原 store、execution、native-wait、看板 JS/CSS/HTML、会话标识、数据路径/schema、实际 Prompt 与鉴权规则均不改。
+- 真正安装了两个固定官方 npm 宿主和各自同版 dsh-tools、Desktop 鉴权包，核对 manifest 和 CLI 版本；
+  各 suite 使用真实候选安装包、独立 Linux x64、Node 24.24.0、Chromium 158.0.8127.0、
+  不复用用户 DSH_HOME、profile、项目或 API 密钥，不调用真实模型。
+
+## 双版本回归与升级
+
+| 测试 | rc.1 | rc.2 |
+|---|---|---|
+| Node 全量（含运行时精确版本门禁） | 101/101 PASS | 101/101 PASS |
+| 匹配官方 Desktop 鉴权包的 HTTP/SSE 实测 | 4/4 PASS | 4/4 PASS |
+| 真实宿主原生执行 / UI | 30 PASS 日志，EXIT 0 | 30 PASS 日志，EXIT 0 |
+| 真实宿主原生问答、迟答跟踪 | 10 PASS 日志，EXIT 0 | 10 PASS 日志，EXIT 0 |
+| 真实宿主两项目、任务删除保护 | 9 PASS 日志，EXIT 0 | 9 PASS 日志，EXIT 0 |
+
+- 原生执行两版各证明十个 durable 用户消息 UUID，分别恰一次；模型/思考等级正确、无多余描述/标签/检查清单，
+  返工只发意见。原生导航、主界面内嵌、全高列、实时 SSE/补偿轮询、断线恢复、草稿和滚动位置、
+  取消/失败/重试、人工验收与勾选清单、重开待办、历史和重启均实际通过。
+- 原生问答两版各证明 timed A+B 超时继续等待，完整重启后迟答 A、独立普通 turn3 不关联，迟答 B 再问 C，
+  C 答后才真正待验收：原任务 request/session 不变且 relatedTurns=[1,2,4,5]。
+  原生阻塞问答和审批在同一轮原生用户操作继续，普通自然语言最终提问按用户要求直接待验收。
+  实际官方日志验证输入、回复与归属，零额外模型派发。PTC 映射仍是 pure replay 测试，未声称该专项真实宿主验证。
+- 两版本均通过两不同项目卡同一原生看板显示、各自独立绑定会话；仅删除卡片，不删原会话；
+  执行保护、版本冲突、共享会话、跨项目伪造请求与旧 `deleteSession:true` 拒绝、重启不恢复已删卡。
+- **跨宿主真实升级（8 PASS，EXIT 0）**：以 rc.1/v1.0.19 真实创建带两道未答问题、已人工验收、
+  带清单未启动三卡。完全停止后用 rc.2 CLI 在同 profile 卸旧装新；保留同一 SQLite inode/schema2、
+  三个完整卡片快照（含状态版本、历史、模型、问题 ID、验收和清单）及同一会话 ID，零被动模型调用。
+  新宿主可在原会话继续回答旧问题至真正 review；再次重启保留完整状态和历史，不重派发。
+- **rc.2 卸载与重装（2 PASS，EXIT 0）**：实测新插件卸载后完整重启，宿主原始 bundles/dependencies 恢复，
+  任务看板侧栏、boot entry、状态/就绪 API 消失，原数据库与对话仍在；安装同包后三个原始卡片/会话/历史原样恢复，无模型重发。
+- **rc.1 下 v1.0.18→v1.0.20 同 profile 历史恢复（2 PASS，EXIT 0）**：带真实原生 A+B 未答的旧未验收 review
+  自动核对后恢复 waiting，已明确人工验收的旧 done 与其 execution/version/history/handoffs 完全不变，零自动模型调用。
+- 独立 Chromium 全量 UI fixture PASS（37 次写入、5 次合成派发，无模型调用），安全 Markdown PASS（零外部网络请求）。
+
+正式实际双宿主测试的包：`dsh-taskboard-1.0.20.tgz`，18 个运行文件与源码逐字一致，147048 bytes；
+SHA1 `a878681c31c03ade1a1883641007a114db9b972a`；
+SHA256 `1c2fd8f7bf8033cdc3620f6018af9726764cd3d462e120c2374eeddc4695ae61`。
+未在用户 Windows 桌面/Electron 真机、真实模型账户或未列出的宿主版本执行测试；
+Desktop 验证使用真实官方匹配版本鉴权模块与独立模拟壳转发，非 Windows 壳实测。
+
+## 复验方式
+
+对每个已安装的固定官方宿主分别设置 `DSH_TEST_CLI` 为对应 `@deepseek-ai/dsh/lib/bin.js` 绝对路径，
+`DSH_TEST_DESKTOP_AUTH` 为同版官方 `@deepseek-ai/dsh-host-authentication-desktop/lib/index.js`，
+`CHROMIUM_PATH`、`DSH_TEST_CHROMIUM` 为独立 Chromium 路径；在源码目录运行（以下 Linux shell）：
+
+```sh
+npm pack --ignore-scripts
+node --test tests/store.test.mjs tests/native-wait.test.mjs tests/execution.test.mjs tests/host-policy.test.mjs tests/client-execution.test.mjs
+node --test tests/desktop-forward.integration.test.mjs
+python tests/frontend-ui-smoke.py
+python tests/markdown-render-smoke.py
+python tests/native-execution-smoke.py ./dsh-taskboard-1.0.20.tgz
+python tests/native-questions-smoke.py ./dsh-taskboard-1.0.20.tgz
+python tests/native-deletion-smoke.py ./dsh-taskboard-1.0.20.tgz
+# 在 rc.1 测试宿主使用对应的上一历史包，复验旧 review 恢复
+python tests/native-questions-smoke.py --upgrade /path/to/dsh-taskboard-1.0.18.tgz ./dsh-taskboard-1.0.20.tgz
+# 两版都安装的场景，复验同 profile 跨宿主升级/卸载重装
+python tests/native-host-upgrade-smoke.py /path/to/rc1/lib/bin.js /path/to/rc2/lib/bin.js /path/to/dsh-taskboard-1.0.19.tgz ./dsh-taskboard-1.0.20.tgz
+python tests/native-host-upgrade-smoke.py --lifecycle /path/to/rc2/lib/bin.js ./dsh-taskboard-1.0.20.tgz
+```
+
+---
+
 # v1.0.19 等待用户回复与原生跨轮问答
 
 基线用户 GitHub main dc1ed6fc6ef4a4489f3dc8f6781e7b850063b526，与正式 v1.0.18 源码包 34/34 文件逐字核对。

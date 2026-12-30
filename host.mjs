@@ -7,6 +7,7 @@ import { BoardStore } from './store.mjs';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { BoardExecution } from './execution.mjs';
 export const name='dsh-taskboard';
+const SUPPORTED_DSH = new Set(['0.4.0-rc.1','0.4.0-rc.2']);
 const LEGACY_PACKAGE='dsh-taskboard-studio';
 const RENAME_BLOCKED='检测到旧版 dsh-taskboard-studio 仍安装或在本次启动中加载。请在同一 DSH profile 卸载旧插件，保留 taskboard-studio-data，不删除任务或会话，然后完全退出并重新启动 DSH。';
 const PROFILE_UNCONFIRMED='无法确认 DSH profile 的旧插件状态。为保护任务数据，本插件暂未启动。请检查插件管理、卸载旧版 dsh-taskboard-studio 并重启。';
@@ -33,7 +34,7 @@ function localOrigin(ctx,req){
     return dest.origin;
   } catch { return null; }
 }
-// DSH 0.4.0-rc.1 Desktop serves dsh-app://app and forwards it through its private
+// DSH 0.4.0-rc.1/rc.2 Desktop serves dsh-app://app and forwards it through its private
 // Electron main-process channel. The official forwarder checks the app Origin,
 // strips Origin/Sec-Fetch-Site, and attaches a per-launch credential unavailable
 // to browser JavaScript. Never treat a missing Origin or a cookie name alone as trust.
@@ -243,7 +244,7 @@ export async function checkRenameProfile(profileContext){
   }catch{return {ready:false,reason:PROFILE_UNCONFIRMED};}
 }
 export async function apply(ctx){
-  if(ctx.profileContext.runtimeVersion!=='0.4.0-rc.1')throw Error('任务看板仅支持已验证的 DSH 0.4.0-rc.1。');
+  if(!SUPPORTED_DSH.has(ctx.profileContext.runtimeVersion))throw Error('任务看板仅支持已验证的 DSH 0.4.0-rc.1 和 0.4.0-rc.2。');
   // The new name can be present side-by-side at the package-manager level.
   // Expose only an independent, owner-local status endpoint if the old one
   // remains installed/started; old routes, tools and data are left alone.

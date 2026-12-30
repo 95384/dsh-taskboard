@@ -1,4 +1,4 @@
-/* Original client face for DSH 0.4.0-rc.1. React provided by running DSH;
+/* Original client face for DSH 0.4.0-rc.1 and 0.4.0-rc.2. React provided by running DSH;
    no build step, patched upstream asset, or global ctx. */
 window.__ModuleLoader__.load({
   id: 'dsh-taskboard',
