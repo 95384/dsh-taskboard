@@ -156,17 +156,17 @@ function cleanNativeWait(value, phase) {
     fail(400, '仍有原生问答待处理，不能记为已结束。');
   return { kind: fields.kind, currentTurn, relatedTurns, questions };
 }
-function cleanNativeHandoffs(value) {
+function cleanNativeHandoffs(value, observedTime = false) {
   const turns = new Set();
   return denseArray(value, 200, '官方轮次交付记录', raw => {
-    const item = objectFields(raw, ['turn', 'text', 'truncated']);
+    const item = objectFields(raw, ['turn', 'text', 'truncated', ...(observedTime ? ['at'] : [])]);
     const turn = nativeTurn(item.turn);
     if (turns.has(turn)) fail(400, '同一提交不能含重复官方轮次交付记录。');
     turns.add(turn);
     const text = string(item.text, '官方执行交付文本', 12000, { multiline: true, trim: false });
     if (has(item, 'truncated') && typeof item.truncated !== 'boolean')
       fail(400, '交付文本截取标记必须是布尔值。');
-    return { turn, text, truncated: item.truncated === true };
+    return { turn, text, truncated: item.truncated === true, ...(observedTime && has(item,'at') ? {at:sessionMessageTime(item.at)} : {}) };
   });
 }
 function verifyNativeExtension(previous, next) {
@@ -194,6 +194,73 @@ function archivedNativeWait(card) {
     attemptId: card.execution.id, sessionId: card.execution.sessionId,
     phase: card.execution.phase, turn: card.execution.turn, nativeWait: card.execution.nativeWait,
   }] };
+}
+
+// Only a trusted host journal snapshot may provide a binding or execution
+// cursor. These values never authorize constructing or sending a message.
+function journalCursor(value, min = -1) {
+  if (!Number.isSafeInteger(value) || value < min) fail(400, '官方会话日志游标无效。');
+  return value;
+}
+function cleanSessionTrack(value, sessionId) {
+  const t = objectFields(value, ['sessionId','baselineSeq','baselineAt']);
+  if (!sessionId || t.sessionId !== sessionId) fail(409, '官方会话基线与任务绑定不匹配。');
+  return { sessionId, baselineSeq: journalCursor(t.baselineSeq), baselineAt: nativeTurn(t.baselineAt, '会话基线时间') };
+}
+function cleanSessionProgress(value, phase) {
+  const p = objectFields(value,['scope','startSeq','startTurn','currentTurn','throughSeq','lastTurn','kind','questions']);
+  const phases = { running:['running'], queued:['running'], live:['waiting'], continued:['waiting'],
+    settled:['finished','canceled','failed'], uncertain:['uncertain'] };
+  if (p.scope !== 'session' || typeof p.kind !== 'string' || !has(phases,p.kind) || !phases[p.kind].includes(phase))
+    fail(400,'会话执行证据与状态不匹配。');
+  const startSeq = journalCursor(p.startSeq,0), throughSeq = journalCursor(p.throughSeq,startSeq);
+  const turn = v => v === null ? null : nativeTurn(v);
+  const startTurn = turn(p.startTurn), currentTurn = turn(p.currentTurn), lastTurn = turn(p.lastTurn);
+  if (p.kind === 'settled' && (currentTurn !== null || (phase === 'finished' && lastTurn === null)))
+    fail(400,'已结束的会话缺少可核实轮次，或仍有活动轮次。');
+  const ids = new Set();
+  let chars = 0;
+  const questions = denseArray(p.questions,100,'待答问题',raw=>{
+    const q = objectFields(raw,['callId','turn','state','items']);
+    const callId = modelIdentifier(q.callId,'问题调用编号',512);
+    if (ids.has(callId) || !['open','continued'].includes(q.state)) fail(400,'待答问题身份或状态无效。');
+    ids.add(callId);
+    const out = { callId, turn:nativeTurn(q.turn), state:q.state };
+    if (has(q,'items')) {
+      const itemIds=new Set();
+      out.items=denseArray(q.items,20,'问题条目',raw=>{
+        const item=objectFields(raw,['id','question']), id=modelIdentifier(item.id,'问题条目编号',512);
+        const question=string(item.question,'官方问题文字',2000,{multiline:true,trim:false});
+        if (itemIds.has(id) || (chars+=question.length)>100000) fail(400,'问题条目重复或文字过长。');
+        itemIds.add(id); return {id,question};
+      });
+    }
+    return out;
+  });
+  if (p.kind === 'settled' && questions.length) fail(409,'原生问题仍待回答，不能确认会话已结束。');
+  return { scope:'session',startSeq,startTurn,currentTurn,throughSeq,lastTurn,kind:p.kind,questions };
+}
+
+// Journal timestamps, not observation time or a card owner-supplied field.
+// Return a normalized ISO timestamp so user/assistant chat ordering is stable.
+function sessionMessageTime(value) {
+  const millis = typeof value === 'string' ? Date.parse(value) : value;
+  if (!Number.isSafeInteger(millis) || millis < 0 || millis > 8640000000000000)
+    fail(400,'官方消息时间无效。');
+  return new Date(millis).toISOString();
+}
+function cleanSessionUserMessages(value) {
+  const ids=new Set();
+  return denseArray(value,200,'官方会话输入记录',raw=>{
+    const item=objectFields(raw,['messageId','turn','text','at','truncated']);
+    const messageId=modelIdentifier(item.messageId,'官方消息编号',512);
+    if(ids.has(messageId))fail(400,'同一官方输入编号不能重复。');
+    ids.add(messageId);
+    const turn=nativeTurn(item.turn),at=sessionMessageTime(item.at);
+    const text=string(item.text,'会话输入内容',12000,{multiline:true,trim:false});
+    if(has(item,'truncated')&&typeof item.truncated!=='boolean')fail(400,'输入截取标记必须是布尔值。');
+    return {messageId,turn,at,text,truncated:item.truncated===true};
+  });
 }
 
 function cleanChecklist(items) {
@@ -325,6 +392,8 @@ export class BoardStore {
             reservation_id TEXT NOT NULL, abandoned_at TEXT NOT NULL,
             previous_error TEXT
           ) STRICT;
+          CREATE INDEX IF NOT EXISTS cards_by_current_session ON board_cards(json_extract(body,'$.sessionId'));
+          CREATE INDEX IF NOT EXISTS cards_by_execution_session ON board_cards(json_extract(body,'$.execution.sessionId'));
         `);
       });
     } catch (err) { this.close(); throw err; }
@@ -480,7 +549,55 @@ export class BoardStore {
     })));
   }
 
-  create(workspace, fields) {
+  // Host reconciliation only: no history, handoff text, or comments. The
+  // optional session key avoids loading other cards for native edge events.
+  linkedCards(workspaceId, sessionId) {
+    const sql = ["json_type(body,'$.sessionId') = 'text'"];
+    const args = [];
+    if (workspaceId !== undefined) { sql.push('workspace = ?'); args.push(workspaceKey(workspaceId)); }
+    if (sessionId !== undefined) { sql.push("json_extract(body,'$.sessionId') = ?"); args.push(string(sessionId,'会话编号',256)); }
+    return this.#tx(false,()=>this.#db.prepare(`
+      SELECT id, workspace AS workspaceId, json_extract(body,'$.version') AS version,
+        json_extract(body,'$.title') AS title, json_extract(body,'$.deletion') AS deletion,
+        json_extract(body,'$.status') AS status, json_extract(body,'$.sessionId') AS sessionId,
+        json_extract(body,'$.sessionTrack') AS sessionTrack, json_extract(body,'$.execution') AS execution,
+        json_extract(body,'$.createdAt') AS createdAt, json_extract(body,'$.updatedAt') AS updatedAt,
+        json_extract(body,'$.modelSelection') AS modelSelection, json_extract(body,'$.checklist') AS checklist,
+        (SELECT json_group_array(json_extract(value,'$.attemptId')) FROM json_each(board_cards.body,'$.comments')
+          WHERE json_extract(value,'$.kind')='rework' AND json_type(value,'$.attemptId')='text') AS reworkAttemptIds
+      FROM board_cards WHERE ${sql.join(' AND ')} ORDER BY rowid DESC
+    `).all(...args).map(row=>({...row,sessionTrack:JSON.parse(row.sessionTrack),execution:JSON.parse(row.execution),
+      modelSelection:JSON.parse(row.modelSelection),checklist:JSON.parse(row.checklist),deletion:JSON.parse(row.deletion),reworkAttemptIds:JSON.parse(row.reworkAttemptIds)})));
+  }
+
+  sessionLinkUnique(workspace,id,sessionId) {
+    const key=workspaceKey(workspace); id=cardId(id); sessionId=string(sessionId,'会话编号',256);
+    return this.#tx(false,()=>Boolean(this.#db.prepare("SELECT 1 FROM board_cards WHERE id=? AND workspace=? AND json_extract(body,'$.sessionId')=?")
+      .get(id,key,sessionId)) && !this.#sessionOccupied(id,sessionId));
+  }
+
+  // Before a shared historic binding is resolved, remember which journal
+  // history was shared by multiple tasks. A stale observer cannot assign
+  // that history to whichever shared row happens to be left after removal.
+  recordSharedBaseline(sessionId,cursor,at=Date.now()) {
+    sessionId=string(sessionId,'官方会话编号',256);
+    cursor=journalCursor(cursor); at=nativeTurn(at,'会话基线时间');
+    return this.#tx(true,()=>{
+      const rows=this.#db.prepare("SELECT id,workspace,body FROM board_cards WHERE json_extract(body,'$.sessionId')=?").all(sessionId);
+      if(rows.length<2)return false;
+      const write=this.#db.prepare('UPDATE board_cards SET body=? WHERE workspace=? AND id=?');
+      for(const row of rows){
+        const card=parseCard(row.body), prev=card.sessionTrack?.sessionId===sessionId?card.sessionTrack:null;
+        if(prev?.sharedCutoff===true && prev.baselineSeq>=cursor)continue;
+        card.sessionTrack={sessionId,baselineSeq:Math.max(prev?.baselineSeq??-1,cursor),
+          baselineAt:Math.max(prev?.baselineAt??0,at),sharedCutoff:true};
+        write.run(JSON.stringify(card),row.workspace,row.id);
+      }
+      return true;
+    });
+  }
+
+  create(workspace, fields, sessionTrack) {
     const key = workspaceKey(workspace);
     const changes = cleanChanges(objectFields(fields, mutable));
     if (!has(changes, 'title')) fail(400, '请填写任务标题。');
@@ -489,11 +606,11 @@ export class BoardStore {
     // older owner clients; never rewrite checked states of existing cards.
     if (has(changes, 'checklist')) changes.checklist = changes.checklist.map(item => ({ ...item, done: false }));
     return this.#tx(true, () => {
-      this.#assertBindableSession(changes.sessionId);
+      this.#ensureAvailableSession(key,'',changes.sessionId);
       const now = new Date().toISOString();
       const card = { id: randomUUID(), description: '', executionPrompt: '', status: 'todo', priority: 'normal', checklist: [], sessionId: null,
                      modelSelection: null, execution: null, intervention: defaultIntervention(), comments: [], handoffs: [], deletion: null,
-                     ...changes, version: 1, createdAt: now, updatedAt: now };
+                     ...changes, ...(sessionTrack == null ? {} : {sessionTrack:cleanSessionTrack(sessionTrack,changes.sessionId)}), version: 1, createdAt: now, updatedAt: now };
       this.#db.prepare('INSERT INTO board_cards(id, workspace, body) VALUES (?, ?, ?)').run(card.id, key, JSON.stringify(card));
       const text = '创建任务：待办';
       this.#event(card.id, now, text);
@@ -510,7 +627,7 @@ export class BoardStore {
   }
 
   // Human UI capability. A trusted adapter must not expose this to an agent.
-  update(workspace, id, fields) {
+  update(workspace, id, fields, sessionTrack) {
     const key = workspaceKey(workspace);
     id = cardId(id);
     const input = objectFields(fields, ['version', ...mutable]);
@@ -519,19 +636,29 @@ export class BoardStore {
     if (!Object.keys(changes).length) fail(400, '没有要修改的字段。');
     return this.#tx(true, () => {
       const card = this.#find(key, id, version);
+      const next = { ...card, ...changes };
+      const changed = Object.keys(changes).filter(k => JSON.stringify(changes[k]) !== JSON.stringify(card[k]));
+      if (!changed.length) return { ...card, history: this.#history(id) };
+      // Old copies may share a Session. No manual task-state mutation can
+      // side-step uniqueness or pretend that this task owns its execution.
+      // A separate safe unlink/delete or harmless edit remains available.
+      if (changed.includes('status') && [card.sessionId,card.execution?.sessionId]
+          .some(sid=>sid&&this.#sessionOccupied(id,sid)))
+        fail(409, '此会话已关联其他任务；解除旧重复关联后才能推进任务状态。');
       // Reopening is an explicit passive owner action. A completed task
       // returns to todo, preserving its execution and all session records;
       // neither reopening nor status mutation initiates a new dispatch.
       if (card.status === 'done' && (changes.status !== 'todo' || Object.keys(changes).length !== 1))
         fail(409, '已完成的任务须先重新打开到待办，再编辑或提交返工反馈。');
-      const next = { ...card, ...changes };
-      const changed = Object.keys(changes).filter(k => JSON.stringify(changes[k]) !== JSON.stringify(card[k]));
-      if (!changed.length) return { ...card, history: this.#history(id) };
       if (activeExecution(card) && changed.some(k => k !== 'priority'))
         fail(409, '执行中的任务不能修改任务内容、会话、模型或推进状态。');
       if (card.execution?.sessionId && changed.includes('sessionId'))
         fail(409, '已派发的任务固定使用原会话，重试与返工须复用该会话。');
-      if (changed.includes('sessionId')) this.#assertBindableSession(next.sessionId);
+      if (changed.includes('sessionId')) {
+        this.#ensureAvailableSession(key,id,next.sessionId);
+        delete next.sessionTrack;
+        if (sessionTrack != null) next.sessionTrack=cleanSessionTrack(sessionTrack,next.sessionId);
+      }
       if (card.execution && changed.includes('status') && card.status === 'doing' && next.status === 'review')
         fail(409, '此任务须等待对应官方执行正常结束，不能手动跳过执行核验。');
       if (card.status === 'review' && next.status === 'doing')
@@ -558,15 +685,19 @@ export class BoardStore {
       fail(409, '此会话有旧版删除记录，状态可能未知，不能重新关联。');
   }
 
-  #ensureAvailableSession(key, id, sessionId) {
+  #sessionOccupied(id,sessionId) {
+    // Use the same IMMEDIATE transaction as the write. An unconditional
+    // unique index would fail to open legitimate pre-upgrade shared rows.
+    return Boolean(this.#db.prepare(`SELECT 1 FROM board_cards WHERE id <> ?
+      AND (json_extract(body,'$.sessionId')=? OR json_extract(body,'$.execution.sessionId')=?) LIMIT 1`)
+      .get(id,sessionId,sessionId));
+  }
+
+  #ensureAvailableSession(key,id,sessionId) {
     if (!sessionId) return;
     this.#assertBindableSession(sessionId);
-    const busy = this.#db.prepare(`
-      SELECT id FROM board_cards WHERE id <> ?
-        AND (json_extract(body, '$.sessionId') = ? OR json_extract(body, '$.execution.sessionId') = ?)
-        AND json_extract(body, '$.execution.phase') IN ('preparing','submitted','running','waiting','uncertain')
-      LIMIT 1`).get(id, sessionId, sessionId);
-    if (busy) fail(409, '此会话正在执行另一个看板任务。');
+    if (this.#sessionOccupied(id,sessionId))
+      fail(409,'此会话已关联其他任务，不能再次绑定、执行或自动跟踪；请先处理旧的重复关联。');
   }
 
   // Explicit owner action commits the durable request ID and task snapshot
@@ -586,6 +717,8 @@ export class BoardStore {
       if (retryPhases.has(card.execution?.phase) !== (input.retry === true))
         fail(409, retryPhases.has(card.execution?.phase) ? '执行已失败或取消，请明确重试。' : '此任务没有失败或取消的执行可供重试。');
       const previous = card.execution;
+      if (previous?.kind === 'observed' || (previous?.sessionProgress && previous.sessionProgress.startTurn !== previous.turn && retryPhases.has(previous.phase)))
+        fail(409,'此轮由原会话直接发起，请在原会话继续；看板不会重发其他轮次的消息。');
       const rework = input.retry === true && previous?.kind === 'rework';
       if (rework) {
         const feedback = card.comments.find(comment => comment.id === previous.feedbackId && comment.kind === 'rework');
@@ -625,7 +758,7 @@ export class BoardStore {
         fail(409, '仅待验收或历史上已结束并重新打开的任务可以提交返工反馈。');
       if (!card.sessionId || (previous && previous.sessionId !== card.sessionId))
         fail(409, '返工必须复用可核实的原关联会话。');
-      if (card.comments.length >= 2000)
+      if (card.comments.filter(comment=>comment.kind!=='session-user').length >= 2000)
         fail(409, '此任务已达到 2000 条评论及反馈上限；返工未启动。');
       this.#ensureAvailableSession(key, id, card.sessionId);
       const now = new Date().toISOString();
@@ -636,9 +769,12 @@ export class BoardStore {
         prompt: feedback, modelSelection: structuredClone(card.modelSelection), sessionId: card.sessionId,
         createdAt: now, updatedAt: now,
       };
+      const checked = card.checklist.flatMap((item,i)=>item.done?[i+1]:[]);
+      const checklist = card.checklist.map(item=>({...item,done:false}));
       const text = '人工退回返工：已保存原始反馈并登记执行：' + attemptId +
-        (previous ? '；上一次执行：' + previous.id : '');
-      return this.#save(key, card, { ...card, ...archivedNativeWait(card), status: 'doing', execution, comments: [...card.comments, comment] }, text, now);
+        (previous ? '；上一次执行：' + previous.id : '') +
+        (checked.length?'；上次验收已勾选第 '+checked.join('、')+' 项，此轮须重新验收':'');
+      return this.#save(key, card, { ...card, ...archivedNativeWait(card), status: 'doing', execution, checklist, comments: [...card.comments, comment] }, text, now);
     });
   }
 
@@ -652,6 +788,8 @@ export class BoardStore {
       const card = this.#find(key, id, version);
       if (card.status !== 'doing' || !['preparing', 'uncertain'].includes(card.execution?.phase))
         fail(409, '仅准备中或状态待确认的执行可以恢复。');
+      if (card.execution.kind === 'observed' || card.execution.sessionProgress)
+        fail(409,'当前状态来自原会话的真实执行，请在原会话核对，不会重新派发。');
       if (card.execution.nativeWait)
         fail(409, '此执行已进入原生问答；请在原会话操作或等待官方状态核对，不会重新派发。');
       this.#ensureAvailableSession(key, id, card.sessionId);
@@ -859,6 +997,149 @@ export class BoardStore {
     });
   }
 
+  // Trusted passive reducer for the uniquely bound official Session. A CAS
+  // covers ownership, evidence, checklist invalidation and visible delivery.
+  // No code here creates, submits, resumes, or cancels any native request.
+  applySessionProgress(workspace,id,version,fields) {
+    const key=workspaceKey(workspace); id=cardId(id); expectedVersion({version});
+    const input=objectFields(fields,['sessionId','baselineCursor','baselineAt','phase','progress','handoffs','userMessages','reopen','accepted','rootTurn','legacyRecovery','error']);
+    const sid=string(input.sessionId,'官方会话编号',256);
+    const cutoff=has(input,'baselineCursor')?journalCursor(input.baselineCursor):undefined;
+    const at=has(input,'baselineAt')?nativeTurn(input.baselineAt,'会话基线时间'):Date.now();
+    for(const flag of ['reopen','accepted','legacyRecovery'])
+      if(has(input,flag)&&typeof input[flag]!=='boolean')fail(400,'会话核实标记无效。');
+    const rootTurn=input.rootTurn==null?null:nativeTurn(input.rootTurn);
+    const progress=input.progress===undefined?null:cleanSessionProgress(input.progress,input.phase);
+    const handoffs=input.handoffs===undefined?[]:cleanNativeHandoffs(input.handoffs,true);
+    const userMessages=input.userMessages===undefined?[]:cleanSessionUserMessages(input.userMessages);
+    const error=input.error==null?'':string(input.error,'核实摘要',1000,{empty:true,multiline:true});
+    if (!progress && (cutoff===undefined||input.phase!==undefined||handoffs.length||userMessages.length||rootTurn!==null||error||input.reopen||input.legacyRecovery))
+      fail(400,'没有可核实的会话进度或基线。');
+    if(error && !['uncertain','failed','canceled'].includes(input.phase))fail(400,'正常执行或等待不能记录错误。');
+    return this.#tx(true,()=>{
+      const card=this.#find(key,id,version);
+      const existing=card.execution;
+      if(card.sessionId!==sid || (existing?.sessionId&&existing.sessionId!==sid))fail(409,'会话不属于此任务。');
+      this.#ensureAvailableSession(key,id,sid);
+      const unchanged=()=>({...card,history:this.#history(id)});
+      let track=card.sessionTrack?.sessionId===sid?card.sessionTrack:null;
+      if(!track && cutoff!==undefined)track={sessionId:sid,baselineSeq:cutoff,baselineAt:at};
+      if(!progress){
+        if(!card.sessionTrack && track){
+          // Metadata only; existing owner revision, history, updatedAt and UI
+          // invalidation stay untouched. The IMMEDIATE write cannot race a bind.
+          card.sessionTrack=track;
+          this.#db.prepare('UPDATE board_cards SET body=? WHERE workspace=? AND id=?').run(JSON.stringify(card),key,id);
+        }
+        return unchanged();
+      }
+      if(existing && existing.kind!=='observed' && ['preparing','submitted'].includes(existing.phase) &&
+         !existing.sessionProgress && (input.accepted!==true || !existing.submittedAt))
+        fail(409,'尚未核实此派发请求已受理，不能由观察者替其完成或再次发送。');
+      const prev=existing?.sessionProgress;
+      const floor=track?.baselineSeq??-1;
+      const same=prev?.scope==='session' && progress.startSeq===prev.startSeq;
+      if(prev && (progress.throughSeq<prev.throughSeq || progress.startSeq<prev.startSeq))
+        fail(409,'过期的会话进度不能回退已记录的状态。');
+      if(same && prev.kind==='settled') {
+        if(progress.kind!=='settled' || input.phase!==existing.phase)
+          fail(409,'历史已结束轮次不能重新激活。');
+        return unchanged(); // includes already human-approved and explicitly reopened cards
+      }
+      const passiveReopen=card.status!=='doing';
+      // Earlier versions could persist a reopened task as doing while still
+      // retaining the previous finished execution and its checked criteria.
+      // Treat a newer real session cycle from that terminal execution just
+      // like a review/done/todo reopen, without replaying its old root.
+      const newCycle=passiveReopen||(!same&&['finished','failed','canceled'].includes(existing?.phase));
+      const legacyRecovery=input.legacyRecovery===true;
+      if(legacyRecovery && (card.status!=='review'||prev||track?.sharedCutoff||
+         !existing?.submittedAt||existing.sessionId!==sid||existing.kind==='observed'||
+         input.accepted!==true||rootTurn===null||existing.turn!=null&&existing.turn!==rootTurn||
+         progress.startTurn!==rootTurn||!input.reopen||input.phase==='finished'))
+        fail(409,'仅真实核实的旧待验收原始执行可恢复，不可任意重开或覆盖验收。');
+      if(track?.sharedCutoff && progress.startSeq<=floor)
+        fail(409,'此轮属于旧版共享会话时期，不能自动归到剩余任务。');
+      if((newCycle || (prev&& !same)) && ((!legacyRecovery&&progress.startSeq<=floor) ||
+         (prev && progress.startSeq<=prev.throughSeq) || (passiveReopen && input.reopen!==true)))
+        fail(409,'需要绑定基线之后的真实新执行，不能因历史轮次重新打开任务。');
+      if(!same && prev && prev.kind!=='settled' && !track?.sharedCutoff)
+        fail(409,'不能覆盖尚未核实结束的执行周期。');
+      if(same && ((prev.startTurn!==null && prev.startTurn!==progress.startTurn) ||
+        (prev.lastTurn!==null && (progress.lastTurn===null||progress.lastTurn<prev.lastTurn))))
+        fail(409,'会话轮次与此前记录不一致。');
+      if(rootTurn!==null && (!existing || existing.kind==='observed' ||
+          !existing.submittedAt || input.accepted!==true ||
+          (existing.turn!=null && existing.turn!==rootTurn)))
+        fail(409,'不能将其他轮次当作任务派发的原始轮次。');
+      if(!track)track={sessionId:sid,baselineSeq:progress.startSeq-1,baselineAt:at};
+      const now=new Date().toISOString();
+      const e=existing?{...existing}:{id:randomUUID(),kind:'observed',createdAt:now,sessionId:sid};
+      const oldError=e.error??'';
+      const rootAdded=rootTurn!==null && e.turn==null;
+      if(rootAdded)e.turn=rootTurn;
+      const archive=e.nativeWait && progress.kind!=='uncertain'?archivedNativeWait(card):{};
+      if(archive.nativeWaitHistory)delete e.nativeWait;
+      // A cursor change with no semantic change is not a new card revision:
+      // e.g. each additional ordinary tool's progress within a long turn.
+      const semantic=prev && JSON.stringify({...prev,throughSeq:0})===JSON.stringify({...progress,throughSeq:0});
+      const all=[...card.handoffs]; let added=0;
+      for(const h of handoffs){
+        if(h.turn===progress.currentTurn || progress.lastTurn===null || h.turn>progress.lastTurn ||
+           (progress.startTurn!==null&&h.turn<progress.startTurn))fail(409,'交接记录不是本次已结束的会话轮次。');
+        const old=all.find(x=>x.sessionId===sid&&x.turn===h.turn);
+        if(old){
+          if(old.text!==h.text||(old.truncated===true)!==h.truncated)fail(409,'已保存的官方轮次文本不能覆盖。');
+          continue;
+        }
+        if(all.length>=2000)break; // 原会话保留完整结果，镜像上限不应阻止状态同步。
+        all.push({attemptId:e.id,sessionId:sid,turn:h.turn,at:h.at??now,text:h.text,...(h.truncated?{truncated:true}:{})}); added++;
+      }
+      // Real human inputs in the same uniquely owned conversation are chat
+      // context, never dispatch instructions or synthetic rework feedback.
+      // The trusted prover supplies only current-cycle manual user messages.
+      const comments=[...card.comments]; let userAdded=0;
+      for(const m of userMessages){
+        if(progress.startTurn===null || progress.lastTurn===null ||
+           m.turn<progress.startTurn || m.turn>progress.lastTurn)
+          fail(409,'会话输入不属于本次已核实的会话轮次。');
+        const old=comments.find(x=>x.kind==='session-user'&&x.sessionId===sid&&x.messageId===m.messageId);
+        if(old){
+          if(old.turn!==m.turn||old.at!==m.at||old.text!==m.text||(old.truncated===true)!==m.truncated)
+            fail(409,'此前核实的原生用户输入不能覆盖。');
+          continue;
+        }
+        // The original conversation retains every message. Keep the optional
+        // read-only mirror bounded without making session status or explicit
+        // rework fail solely because its chat mirror is large.
+        if(comments.length>=2000)break;
+        comments.push({id:randomUUID(),kind:'session-user',sessionId:sid,messageId:m.messageId,
+          turn:m.turn,at:m.at,text:m.text,...(m.truncated?{truncated:true}:{})}); userAdded++;
+      }
+      const status=input.phase==='finished'?'review':'doing';
+      if(semantic && oldError===error && e.phase===input.phase && status===card.status && !added && !userAdded && !rootAdded &&
+         !archive.nativeWaitHistory)return unchanged();
+      e.sessionProgress=progress; e.phase=input.phase; e.updatedAt=now;
+      if(error)e.error=error; else delete e.error;
+      // Keep the shared inclusive baseline even after accepting a genuinely
+      // newer cycle. The marker no longer needs to block that new cycle, but
+      // remains until trustworthy new proof actually replaces the old scope.
+      const nextTrack=track;
+      const next={...card,...archive,execution:e,sessionTrack:nextTrack,status,handoffs:all,comments};
+      if(progress.kind==='settled')next.sessionTrack={sessionId:sid,baselineSeq:Math.max(floor,progress.throughSeq),baselineAt:at};
+      let event='关联会话：'+phaseLabel[input.phase];
+      if(newCycle){
+        const checked=card.checklist.flatMap((item,i)=>item.done?[i+1]:[]);
+        next.checklist=card.checklist.map(item=>({...item,done:false}));
+        event='关联会话有真实新执行：'+statusLabel[card.status]+' → '+statusLabel[status]+'；'+event+
+          (checked.length?'；上次验收已勾选第 '+checked.join('、')+' 项，此轮须重新验收':'');
+      }
+      if(added)event+='；新增官方交付 '+added+' 条';
+      if(userAdded)event+='；新增原生会话输入 '+userAdded+' 条';
+      return this.#save(key,card,next,event,now);
+    });
+  }
+
   // Host-only official result capture, never an owner or model mutation
   // capability. Call only with text from the exact officially completed turn.
   // Preserve previous handoffs when the owner starts rework or retries.
@@ -918,7 +1199,7 @@ export class BoardStore {
     const text = string(input.text, '评论', 4000, { multiline: true, trim: false });
     return this.#tx(true, () => {
       const card = this.#find(key, id, version);
-      if (card.comments.length >= 2000) fail(409, '此任务已达到 2000 条评论上限；既有评论未被删除。');
+      if (card.comments.filter(comment=>comment.kind!=='session-user').length >= 2000) fail(409, '此任务已达到 2000 条评论上限；既有评论未被删除。');
       const at = new Date().toISOString();
       const comment = { id: randomUUID(), at, text };
       return this.#save(key, card, { ...card, comments: [...card.comments, comment] }, '用户添加评论', at);
@@ -944,6 +1225,8 @@ export class BoardStore {
         const text = '代理提交验收说明（等待官方执行结束）' + (note ? '：' + note : '');
         return this.#save(key, card, { ...card }, text);
       }
+      if (card.sessionId && this.#sessionOccupied(id,card.sessionId))
+        fail(409,'此会话已关联其他任务；解除旧重复关联后才能推进任务状态。');
       return this.#save(key, card, { ...card, status: 'review' }, '代理提交人工验收' + (note ? '：' + note : ''));
     });
   }

@@ -976,12 +976,34 @@ def acceptance(browser,origin,login,log):
           {'id':card['id'],'ws':card['workspaceId'],'version':card['version']})
         assert retry==409
         assert len(calls_for(log,first))==1
-        # Start by drag from todo to doing. Reuse the real existing session
-        # explicitly selected for a new card, and apply its different effort.
+        # Each new task may use an existing unbound official session, but a
+        # session already linked to another card is not a second task target.
+        before_unique=read_calls(log)
+        rejected=page.evaluate("""async arg=>{
+          const r=await fetch('/studio-taskboard-api/cards?workspace='+encodeURIComponent(arg.w),
+            {method:'POST',headers:{'Content-Type':'application/json','X-Board-Request':'local'},
+             body:JSON.stringify({title:'Duplicate session must not be created',sessionId:arg.sid})});
+          return {status:r.status,body:await r.json()};
+        }""",{'w':done['workspaceId'],'sid':done['sessionId']})
+        assert rejected['status']==409,rejected
+        assert not any(c['title']=='Duplicate session must not be created' for c in state(page)['cards'])
+        assert read_calls(log)==before_unique
+        fresh_session=page.evaluate("""async arg=>{
+          const r=await fetch('/api/session/create',{method:'POST',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({type:'client-request',rpcId:crypto.randomUUID(),method:'session/create',
+            payload:{args:{request:{workspaceId:arg.w,sessionId:arg.sid}}}})});
+          const value=await r.json();return value.result;
+        }""",{'w':done['workspaceId'],'sid':str(uuid.uuid4())})
+        assert fresh_session.get('ok') is True and fresh_session['value'].get('sessionId'),fresh_session
+        drag_session=fresh_session['value']['sessionId']
+        assert drag_session!=done['sessionId']
+        print('PASS: actual owner duplicate binding to a card is rejected; no additional card, model call or session dispatch.',flush=True)
+        # Start by drag from todo to doing, explicitly choosing a real
+        # existing unbound official session and applying its different effort.
         dragtitle='Fixture drag '+uuid.uuid4().hex[:5]
         expect(board.locator('#new')).to_be_enabled()
         dragprompt='  Use the supplied task facts only.\nPreserve line breaks.  '
-        dragged=create(board,page,dragtitle,'fixture-success',effort='fixture-quick',session=done['sessionId'],prompt=dragprompt,legacy_description=LEGACY_DESC+' drag',legacy_priority='high')
+        dragged=create(board,page,dragtitle,'fixture-success',effort='fixture-quick',session=drag_session,prompt=dragprompt,legacy_description=LEGACY_DESC+' drag',legacy_priority='high')
         assert not calls_for(log,dragtitle)
         # Searching the actual user Prompt still locates the card, unlike the
         # old description, and neither search gesture dispatches.
@@ -1004,7 +1026,7 @@ def acceptance(browser,origin,login,log):
         dragged_done=await_card(page,dragtitle,'finished')
         expect(board.locator('.lane[data-status="review"]').locator('article[data-id="'+dragged['id']+'"]')).to_be_visible(timeout=15000)
         assert_collapsed(board,dragged_tile)
-        assert dragged_done['sessionId']==done['sessionId'] and dragged_done['status']=='review'
+        assert dragged_done['sessionId']==drag_session and dragged_done['status']=='review'
         dragcalls=calls_for(log,dragtitle)
         assert len(dragcalls)==1 and dragcalls[0]['effort']=='fixture-quick'
         verify_message(attestations,dragged_done,dragcalls[0],exact_prompt(dragtitle,dragprompt))
@@ -1251,8 +1273,23 @@ def acceptance(browser,origin,login,log):
         assert len(revived_calls)==1
         verify_message(attestations,revived,revived_calls[0],feedback3)
         revived=assert_handoff(board,page,revived,feedback3)
+        # Real new work invalidates previous acceptance checks. They
+        # remain preserved on the passive reopen above, but must be checked
+        # afresh after explicit rework before approval is possible.
+        detail(board,first)
+        check_items(board,[False,False,False],texts=EDITED_CHECK_TEXTS)
+        expect(board.locator('#feedback-approve')).to_be_disabled()
+        before_recheck=read_calls(log)
+        for i in range(3):
+            current=card_of(page,first)
+            saved=checklist_patch(board,page,current,i,200)
+            await_field(page,first,lambda c:c['checklist']==saved)
+            check_items(board,[j<=i for j in range(3)],texts=EDITED_CHECK_TEXTS)
+        expect(board.locator('#feedback-approve')).to_be_enabled()
+        assert read_calls(log)==before_recheck
+        print('PASS: explicit new rework resets previously approved checklist; actual UI blocks approval until every item is checked again, no additional model calls.',flush=True)
         # A human accepted card still ends done, never by feedback completion.
-        approve(board,first)
+        approve(board,first,already_open=True)
         final_accepted=await_field(page,first,lambda c:c['status']=='done')
         assert final_accepted['execution']['id']==revived['execution']['id']
         assert len(calls_body(log,feedback3))==1

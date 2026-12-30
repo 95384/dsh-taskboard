@@ -113,3 +113,54 @@ test('model route mismatch, abort, noncompleted follow-up fail closed',()=>{
  const cancel=ask([...root(false),question(1),end(1,'aborted')]);assert.equal(cancel.phase,'canceled');assert.equal(cancel.nativeWait.questions[0].state,'closed');
  const fault=ask([...a,...start(2,[answer('late')]),end(2,'error')],{projection:projection([],[settled()])},{...exe,nativeWait:pre.nativeWait});assert.equal(fault.phase,'failed');
 });
+
+// An actual RC1/RC2 repeat notice is a next-step host context produced
+// by the completed ordinary tool. It is not a second human command.
+const officialNotice=(id='host-reminder')=>({role:'user',id,source:{kind:'repeat-tool-reminder',form:'notice',summary:'bash × 3'},content:[{type:'text',text:'Host-generated context'}]});
+function repeatNotice(turn,notice=officialNotice(),target='next-step',producer=true){
+ const callId='repeat-'+turn;
+ return [
+  ...(producer?[e('tool/call',{turn,step:1,callId,name:'bash',arguments:'{"command":"synthetic"}'}),
+    e('tool/result',{turn,step:1,message:{role:'tool',source:{kind:'tool',callId},toolCallId:callId,isError:false,content:[]}},'append')]:[]),
+  splice([notice],0,target),splice([],1,target),e('user/message',notice,'append'),
+ ];
+}
+test('legitimate rework with a same-turn official repeat context remains ordinary and repairs old false native uncertainty',()=>{
+ const old=[...start(1,[msg('previous','previous-request')]),head(false),text(1,'previous'),end(1)];
+ const rework={...exe,id:'attempt',turn:2};
+ const history=[...old,...start(2,[msg('feedback',rework.id)]),head(false),...repeatNotice(2)];
+ // The primary current request is a normal rework, not a native question.
+ assert.equal(ask(history,{liveRunning:true},rework),null);
+ // v1.0.21 persisted an empty uncertain native snapshot when it mistook
+ // the internal context for another person. Complete proof may recover.
+ const prior={kind:'uncertain',currentTurn:null,relatedTurns:[2],questions:[]};
+ const repaired=ask(history,{liveRunning:true},{...rework,nativeWait:prior});
+ assert.equal(repaired.phase,'running');assert.equal(repaired.nativeWait.currentTurn,2);
+ assert.deepEqual(repaired.nativeWait.relatedTurns,[2]);assert.deepEqual(repaired.nativeWait.questions,[]);
+ const done=ask([...history,text(2,'actual rework output'),end(2)],{}, {...rework,nativeWait:prior});
+ assert.equal(done.phase,'finished');assert.equal(done.nativeWait.kind,'settled');
+ assert.deepEqual(done.handoffs,[{turn:2,text:'actual rework output'}]);
+});
+test('known repeat context does not turn genuine foreign steer, missing producer or foreign queue into exclusive ownership',()=>{
+ const own=[...root(false),...repeatNotice(1)];
+ const manual=msg('manual-steer','other-request');
+ const mixed=[...own,splice([manual],0,'next-step'),splice([],1,'next-step'),e('user/message',manual,'append'),text(1),end(1)];
+ const prior={kind:'uncertain',currentTurn:null,relatedTurns:[1],questions:[]};
+ for(const events of [
+   mixed,
+   [...root(false),...repeatNotice(1,officialNotice(),'next-step',false),text(1),end(1)],
+   [...root(false),...repeatNotice(1,officialNotice(),'next-turn'),text(1),end(1)],
+   [...root(false),...repeatNotice(1,{...officialNotice(),source:{...officialNotice().source,rpcId:'other-request'}}),text(1),end(1)],
+ ]){
+   const proof=ask(events,{}, {...exe,nativeWait:prior});
+   assert.equal(proof.phase,'uncertain');assert.deepEqual(proof.handoffs,[]);
+ }
+});
+test('native continued answer turn may contain its own official repeat context, but still requires exact reply and final settlement',()=>{
+ const a=timedRoot(),prior=ask(a,{projection:projection([active()])});
+ const follow=[...a,...start(2,[answer('late')]),...repeatNotice(2),text(2,'actual answer followup'),end(2)];
+ const x=ask(follow,{projection:projection([],[settled()])},{...exe,nativeWait:prior.nativeWait});
+ assert.equal(x.phase,'finished');assert.deepEqual(x.nativeWait.relatedTurns,[1,2]);
+ assert.equal(x.nativeWait.questions[0].replyMessageId,'late');
+ assert.deepEqual(x.handoffs,[{turn:1,text:'Pending actual'},{turn:2,text:'actual answer followup'}]);
+});

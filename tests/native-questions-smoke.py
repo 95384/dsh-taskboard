@@ -130,11 +130,11 @@ def assert_waiting(page,board,card,expected_ids=None,expected_pending=None):
     current=n.await_card(page,card['title'],'waiting',timeout=18000);assert current['status']=='doing' and current['execution']['id']==card['execution']['id'],current
     s=d.official_state(page,current['sessionId']);actual=active_ids(page,current['sessionId'])
     if expected_ids is not None:assert actual==expected_ids,actual
-    native=current['execution'].get('nativeWait')
+    native=current['execution'].get('sessionProgress');assert native and native['scope']=='session',current
     if expected_ids:
         assert native and native['kind']=='continued' and native['currentTurn'] is None,native
         assert {q['callId']:q['state'] for q in native['questions'] if q['state'] in ('open','continued')}==expected_ids,native
-        assert native['relatedTurns'][0]==card['execution']['turn'],native
+        assert native['startTurn']==card['execution']['turn'],native
     if expected_pending is not None:
         assert native and native['kind']=='live' and native['currentTurn']==card['execution']['turn'],native
     if expected_pending is not None:assert expected_pending in s['pendingInput'] and s['running'],s
@@ -153,7 +153,7 @@ def assert_waiting(page,board,card,expected_ids=None,expected_pending=None):
             letter=key.split('-')[1].upper()
             expect(board.locator('#detail-native-questions')).to_contain_text('question '+letter+':')
     n.close_detail(board)
-    print('WAITING',current['title'],json.dumps({'status':current['status'],'phase':current['execution']['phase'],'attemptId':current['execution']['id'],'nativeWait':current.get('nativeWait') or current['execution'].get('nativeWait'),'active':s['active'],'running':s['running'],'pendingInput':s['pendingInput'],'questionProjection':actual},ensure_ascii=False),flush=True)
+    print('WAITING',current['title'],json.dumps({'status':current['status'],'phase':current['execution']['phase'],'attemptId':current['execution']['id'],'nativeWait':current['execution'].get('sessionProgress'),'active':s['active'],'running':s['running'],'pendingInput':s['pendingInput'],'questionProjection':actual},ensure_ascii=False),flush=True)
     return current
 
 
@@ -178,7 +178,7 @@ def timed_initial(browser,origin,login,log):
         # remain until every exact structured question is answered.
         card=d.record(page,card);card=assert_waiting(page,board,card,{'probe-a-call':'continued','probe-b-call':'continued'})
         assert not d.official_state(page,sid)['running'] and not d.official_state(page,sid)['pendingInput']
-        assert card['execution']['nativeWait']['relatedTurns']==[card['execution']['turn']]
+        assert card['execution']['sessionProgress']['lastTurn']==card['execution']['turn']
         assert len(related_calls(log,sid))==2
         before=n.read_calls(log)
         for _ in range(5):n.state(page);projection(page,sid)
@@ -200,20 +200,23 @@ def timed_continue(browser,origin,login,card,before,log):
         d.wait_for(page,lambda:any('probe-a-call' in x['answeredIds'] for x in related_calls(log,sid)),'actual first late answer claimed')
         wait_idle(page,sid)
         card=assert_waiting(page,board,card,{'probe-b-call':'continued'})
-        followed=card['execution']['nativeWait']['relatedTurns'];assert len(followed)==2,followed
+        followed=card['execution']['sessionProgress']['lastTurn'];assert followed>card['execution']['turn'],followed
         calls=n.read_calls(log);direct_answer(page,sid,'a',False);assert n.read_calls(log)==calls
         unrelated_id=d.send_prompt(page,sid,'Synthetic unrelated manual exchange')
         d.wait_for(page,lambda:any(x.get('unrelated') for x in related_calls(log,sid)),'independent manual prompt')
         wait_idle(page,sid)
         card=assert_waiting(page,board,card,{'probe-b-call':'continued'})
-        assert card['execution']['id']==original and card['execution']['nativeWait']['relatedTurns']==followed
-        assert all(h['text']!='UNRELATED MANUAL DELIVERY' for h in card.get('handoffs',[]))
-        print('PASS: first native late answer resolves only call A, B remains; repeated settled answer false, unrelated manual new UUID does not attach or review.',flush=True)
+        assert card['execution']['id']==original and card['execution']['sessionProgress']['lastTurn']>followed
+        manual_handoff=[h for h in card.get('handoffs',[]) if h['text']=='UNRELATED MANUAL DELIVERY']
+        assert len(manual_handoff)==1,card
+        manual_comment=[m for m in card.get('comments',[]) if m.get('kind')=='session-user' and m['text']=='Synthetic unrelated manual exchange']
+        assert len(manual_comment)==1 and manual_comment[0]['turn']==manual_handoff[0]['turn'],card
+        print('PASS: exact late answer resolves only call A; ordinary work in the unique bound Session is reflected once in task chat, but pending call B still blocks review.',flush=True)
         direct_answer(page,sid,'b')
         d.wait_for(page,lambda:active_ids(page,sid)=={'probe-c-call':'continued'},'new official follow-up timed call C pending')
         wait_idle(page,sid)
         card=assert_waiting(page,board,card,{'probe-c-call':'continued'})
-        assert card['execution']['id']==original and len(card['execution']['nativeWait']['relatedTurns'])==3
+        assert card['execution']['id']==original and card['execution']['sessionProgress']['lastTurn']>manual_handoff[0]['turn']
         print('PASS: last initial question B triggers exact related turn, which asks new timed C; still doing/waiting rather than premature review.',flush=True)
         direct_answer(page,sid,'c')
         d.wait_for(page,lambda:any('probe-c-call' in x['answeredIds'] for x in related_calls(log,sid)),'actual final late reply claimed')
@@ -221,9 +224,9 @@ def timed_continue(browser,origin,login,card,before,log):
         assert not active_ids(page,sid)
         final=assert_final(page,board,card,'TIMED FINAL DELIVERY')
         assert final['execution']['id']==original
-        wait=final['execution']['nativeWait'];assert wait['kind']=='settled' and wait['currentTurn'] is None and len(wait['relatedTurns'])==4,wait
-        assert all(h['text']!='UNRELATED MANUAL DELIVERY' for h in final['handoffs'])
-        assert final['handoffs'][-1]['turn']==wait['relatedTurns'][-1]
+        wait=final['execution']['sessionProgress'];assert wait['kind']=='settled' and wait['currentTurn'] is None and not wait['questions'],wait
+        assert final['handoffs'].count(manual_handoff[0])==1
+        assert final['handoffs'][-1]['turn']==wait['lastTurn']
         calls=n.read_calls(log)
         direct_answer(page,sid,'a',False);direct_answer(page,sid,'b',False);direct_answer(page,sid,'c',False)
         for _ in range(5):n.state(page);projection(page,sid)
@@ -255,9 +258,27 @@ def blocking_and_plain(browser,origin,login,log):
         assert not active_ids(page,plain['sessionId']) and not d.official_state(page,plain['sessionId'])['pendingInput']
         ordinary=d.send_prompt(page,plain['sessionId'],'Synthetic plain human answer: yes')
         d.wait_for(page,lambda:any(x['plainReply'] for x in related_calls(log,plain['sessionId'])),'ordinary manual prompt reply');wait_idle(page,plain['sessionId'])
-        same=d.record(page,plain);assert same['execution']['id']==plain['execution']['id'] and same['status']=='review' and same['handoffs'][-1]['text']==plain['handoffs'][-1]['text']
-        out['plain']=same;out['plainReplyId']=ordinary
-        print('PASS: ordinary unstructured final text question remains genuine review; independent later ordinary prompt not silently attached.',flush=True)
+        same=assert_final(page,board,plain,'PLAIN FINAL DELIVERY')
+        assert same['execution']['id']==plain['execution']['id'] and same['version']>plain['version']
+        assert same['handoffs'][:-1]==plain['handoffs']
+        comments=[c for c in same['comments'] if c.get('kind')=='session-user']
+        assert len(comments)==1 and comments[0]['text']=='Synthetic plain human answer: yes',same
+        # Viewing details alone must not revoke acceptance. An actual second
+        # native composer input after approval legitimately reopens the task.
+        n.approve(board,title);accepted=n.await_field(page,title,lambda c:c['status']=='done')
+        calls=n.read_calls(log);n.detail(board,title);n.close_detail(board)
+        page.wait_for_timeout(300)
+        assert d.record(page,accepted)==accepted and n.read_calls(log)==calls
+        extra=d.send_prompt(page,plain['sessionId'],'Synthetic plain human answer: yes')
+        d.wait_for(page,lambda:len(n.read_calls(log))==len(calls)+1,'new actual work after acceptance')
+        wait_idle(page,plain['sessionId'])
+        final=n.await_field(page,title,lambda c:c['status']=='review' and len(c['handoffs'])==len(accepted['handoffs'])+1)
+        assert final['execution']['id']==plain['execution']['id'] and final['sessionId']==accepted['sessionId']
+        assert final['handoffs'][:-1]==accepted['handoffs'] and final['handoffs'][-1]['text']=='PLAIN FINAL DELIVERY'
+        assert len([c for c in final['comments'] if c.get('kind')=='session-user'])==2
+        assert len(n.read_calls(log))==len(calls)+1
+        out['plain']=final;out['plainReplyId']=ordinary;out['plainDoneReplyId']=extra
+        print('PASS: ordinary final text question remains genuine review; a real subsequent native human reply is reflected in the same task; merely viewing accepted task preserves done, actual further native work reopens and returns to review without plugin dispatch.',flush=True)
         return out
     finally:ctx.close()
 
@@ -295,10 +316,10 @@ def durable(base,done):
             assert len({x['id'] for x in answers})==3 and len({x['turn'] for x in answers})==3
             unrelated=[x for x in inputs if x['source'].get('rpcId')==done['unrelatedId']];assert len(unrelated)==1
             assert root<answers[0]['turn']<unrelated[0]['turn']<answers[1]['turn']<answers[2]['turn']
-            proof=c['execution']['nativeWait'];assert proof['relatedTurns']==[root,*[m['turn'] for m in answers]],proof
-            qmap={q['callId']:q for q in proof['questions']}
-            for m in answers:
-                q=qmap[m['source']['callId']];assert q['state']=='answered' and q['replyMessageId']==m['id'] and q['replyTurn']==m['turn'],(q,m)
+            proof=c['execution']['sessionProgress'];assert proof['scope']=='session' and proof['startTurn']==root and proof['lastTurn']==answers[-1]['turn'] and proof['kind']=='settled' and not proof['questions'],proof
+            comment=[m for m in c['comments'] if m.get('kind')=='session-user' and m['messageId']==unrelated[0]['id']]
+            assert len(comment)==1 and comment[0]['turn']==unrelated[0]['turn'],comment
+            assert any(h['turn']==unrelated[0]['turn'] and h['text']=='UNRELATED MANUAL DELIVERY' for h in c['handoffs'])
             assert len(ends)==5 and {x['callId'] for x in tools}=={'probe-a-call','probe-b-call','probe-c-call'}
             assert [x['turn'] for x in tools if x['callId']=='probe-c-call']==[answers[1]['turn']]
             assert any(a['turn']==answers[2]['turn'] and a['text']==['TIMED FINAL DELIVERY'] for a in assist)
@@ -307,7 +328,10 @@ def durable(base,done):
             assert len(ends)==1 and len(approval)==2 and all(a['turn']==root for a in approval)
             assert approval[0]['value']['id']==approval[1]['value']['id'] and approval[1]['value']['outcome']=='allowed-once'
         else:
-            replies=[x for x in inputs if x['source'].get('rpcId')==done['plainReplyId']];assert len(replies)==1 and replies[0]['turn']>root and len(ends)==2 and not tools
+            replies=[x for x in inputs if x['source'].get('rpcId') in (done['plainReplyId'],done['plainDoneReplyId'])]
+            assert len(replies)==2 and root<replies[0]['turn']<replies[1]['turn'] and len(ends)==3 and not tools
+            assert {m['messageId'] for m in c['comments'] if m.get('kind')=='session-user'}=={m['id'] for m in replies}
+            assert c['execution']['sessionProgress']['lastTurn']==replies[-1]['turn']
 
 
 def prepare_fixture(base,env,pkgs,log):
@@ -347,7 +371,7 @@ def run(tgz):
                 print('SYNTHETIC PROVIDER CALLS',json.dumps(n.read_calls(log),ensure_ascii=False),flush=True);raise
             finally:browser.close()
         durable(base,done)
-        print('PASS: actual official durable logs confirm exact original board request IDs, distinct ordinary manual UUIDs, native answer call/message IDs, related continuation turns and approval audit. No external model calls.',flush=True)
+        print('PASS: actual official durable logs confirm exact original board request IDs, distinct ordinary manual UUIDs reflected in the bound card, native answer call/message IDs, related continuation turns and approval audit. No external model calls.',flush=True)
 
 
 def legacy_upgrade(old,new):

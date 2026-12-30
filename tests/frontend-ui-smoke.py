@@ -47,6 +47,13 @@ def run(top,url):
     state["B"].append(card("B","old-b",title="乙的旧任务",sessionId="b-session",description=legacy_description,priority="high",checklist=[{"text":"旧已核对","done":True},{"text":"旧未核对","done":False}]))
     state["O"].append(card("O","orphan",title="孤立任务",status="done",sessionId="missing"))
 
+    def session_row(k,title):
+        sid=sessions[k]; owners=[c for c in state[k] if c["sessionId"]==sid]
+        return {"id":sid,"workspaceId":k,"title":title+"会话","boundCount":len(owners),
+                "boundCardId":owners[0]["id"] if len(owners)==1 else None,
+                "boundCardTitle":owners[0]["title"] if len(owners)==1 else None,
+                "sessionShared":len(owners)>1}
+
     def api(route):
         req=route.request;u=urlparse(req.url);m=req.method
         if m=="GET":
@@ -71,7 +78,7 @@ def run(top,url):
                     failure["state"]=None;route.abort();return
                 result={"workspace":"","workspaces":[{"id":k,"title":v} for k,v in projects.items()],
                         "cards":[c for rows in state.values() for c in rows],
-                        "sessions":[{"id":sessions[k],"workspaceId":k,"title":v+"会话"} for k,v in projects.items() if k in sessions]}
+                        "sessions":[session_row(k,v) for k,v in projects.items() if k in sessions]}
                 revision=hashlib.sha256(json.dumps(result,sort_keys=True).encode()).hexdigest()
                 result={"unchanged":True,"revision":revision} if parse_qs(u.query).get("known")==[revision] else {**result,"revision":revision}
         else:
@@ -484,6 +491,52 @@ def run(top,url):
     state["A"].append(plain);ordinary=q('.card[data-id=ordinary-question]');expect(ordinary).to_have_count(1,timeout=12000)
     view_card(ordinary);expect(q("#detail .detail-phase")).to_have_text("待验收");expect(q("#detail-native-wait")).to_be_hidden()
     expect(q("#feedback-form")).to_be_visible();expect(q("#feedback-approve")).to_be_visible();expect(q("#detail-messages")).to_contain_text("请问是否希望继续？")
+    # Session-wide authoritative snapshots supersede historical turn proofs.
+    # A user's pending review draft is retained while native turns start/settle;
+    # the iframe must neither send it nor offer a second action while busy.
+    page.fill("#detail-feedback","暂存的个人意见，不应自动发送")
+    def session_snapshot(status,phase,kind,current,questions=None):
+        plain.update(status=status,version=plain["version"]+1)
+        e=plain["execution"]
+        e.update(kind="observed",phase=phase,sessionProgress={"scope":"session","kind":kind,
+            "currentTurn":current,"startTurn":3,"lastTurn":current if current is not None else 3,
+            "questions":questions or []})
+        # A superseded v119 status must not be resurrected.
+        e["nativeWait"]={"kind":"continued","questions":[{"state":"continued","items":[{"question":"旧问题不可见"}]}]}
+    session_snapshot("doing","running","queued",None)
+    expect(q("#detail .detail-status")).to_have_text("进行中",timeout=12000)
+    expect(q("#detail-native-wait")).to_be_hidden();expect(q("#detail .detail-phase")).to_have_text("会话已排队")
+    expect(q("#feedback-approve")).to_be_hidden();expect(q("#feedback-send")).to_be_disabled()
+    expect(q("#detail-feedback")).to_have_value("暂存的个人意见，不应自动发送")
+    assert not ordinary.locator(".cancel-action").count()
+    session_snapshot("doing","running","running",4)
+    expect(q("#detail .detail-phase")).to_have_text("执行中",timeout=12000)
+    expect(ordinary.locator(".cancel-action")).to_have_count(1)
+    expect(q("#detail-native-wait")).to_be_hidden();expect(q("#detail-execute")).to_be_hidden()
+    expect(q("#detail-open-session")).to_have_text("打开会话")
+    session_snapshot("doing","waiting","live",4,[{"callId":"private-current","state":"open","items":[{"question":"当前会话要等你确认"}]}])
+    expect(q("#detail-native-questions li")).to_have_text("当前会话要等你确认",timeout=12000)
+    assert "旧问题不可见" not in q("#detail").inner_text() and "private-current" not in q("#detail").inner_text()
+    expect(ordinary.locator(".cancel-action")).to_have_count(1);expect(q("#detail-open-session")).to_have_text("打开会话处理")
+    session_snapshot("doing","uncertain","uncertain",None)
+    expect(q("#detail-native-wait-title")).to_have_text("会话状态需要核验",timeout=12000)
+    expect(q("#detail-execute")).to_be_hidden();expect(ordinary.locator(".cancel-action")).to_have_count(0)
+    session_snapshot("doing","failed","settled",None)
+    expect(q("#detail .detail-phase")).to_have_text("执行失败",timeout=12000)
+    expect(q("#detail-execute")).to_be_hidden();expect(q("#detail-native-wait")).to_be_hidden()
+    expect(q("#feedback-status")).to_contain_text("不会重发")
+    session_snapshot("review","finished","settled",None)
+    expect(q("#detail .detail-status")).to_have_text("待验收",timeout=12000)
+    expect(q("#feedback-send")).to_be_enabled();expect(q("#detail-feedback")).to_have_value("暂存的个人意见，不应自动发送")
+    expect(q("#detail-native-wait")).to_be_hidden();expect(q("#feedback-approve")).to_be_visible()
+    page.fill("#detail-feedback","")
+    session_snapshot("done","finished","settled",None)
+    expect(q("#detail .detail-status")).to_have_text("已完成",timeout=12000);expect(q("#feedback-approve")).to_be_hidden()
+    session_snapshot("doing","running","running",5)
+    expect(q("#detail .detail-status")).to_have_text("进行中",timeout=12000);expect(q("#detail-execute")).to_be_hidden()
+    expect(q("#detail-native-wait")).to_be_hidden();expect(ordinary.locator(".cancel-action")).to_have_count(1)
+    assert len(writes)==before_native and len(executions)==before_exec and not reworks
+    print("PASS: session-wide queued, normal running, real native wait, uncertain, observed failure and settled review; review/done reopen on external state, no fabricated question or replay; draft and open detail retained.",flush=True)
     close_detail();state["A"].clear();expect(ordinary).to_have_count(0,timeout=12000)
     assert len(writes)==before_native and len(executions)==before_exec
     legacy=q(".card[data-id=old-b]")
@@ -529,7 +582,8 @@ def run(top,url):
     legacy.locator(".card-title").click()
     base_writes=len(writes)
     page.click("#new");expect(q("#workspace")).to_have_value("");expect(q("#save")).to_be_disabled();expect(q("#status")).to_be_disabled();expect(q("#status")).to_have_value("todo")
-    page.select_option("#workspace","B");page.select_option("#session","b-session")
+    page.select_option("#workspace","B")
+    occupied=q('#session option[value="b-session"]');expect(occupied).to_be_disabled();assert "乙的旧任务已编辑" in occupied.text_content()
     page.select_option("#workspace","A");expect(q("#session")).to_have_value("")
     assert q("#session option").evaluate_all("(opts)=>opts.map(o=>o.value)")==["","a-session"]
     page.fill("#title","<img onerror=test> 甲任务");page.fill("#execution-prompt","执行原文\n\n第二段  ")
@@ -913,14 +967,20 @@ def run(top,url):
 
     # Both shared and unique associations are left intact. Deleting either
     # task never affects the other task or the actual DSH session registry.
-    state["A"].extend([card("A","delete-shared",title="共享会话任务一",sessionId="a-session"),
-        card("A","delete-exclusive",title="共享会话任务二",sessionId="a-session"),
+    state["A"].extend([card("A","delete-shared",title="共享会话任务一",sessionId="a-session",sessionShared=True),
+        card("A","delete-exclusive",title="共享会话任务二",sessionId="a-session",sessionShared=True,status="review"),
         card("A","delete-plain",title="无会话任务")])
     shared=q('.card[data-id=delete-shared]');other=q('.card[data-id=delete-exclusive]');plain=q('.card[data-id=delete-plain]')
     expect(shared).to_have_count(1,timeout=12000)
     assert not shared.get_by_role("button",name="删除任务",exact=True).count()
     session_snapshot=dict(sessions)
-    view_card(shared);page.click("#detail-delete");verify_delete_confirm("共享会话任务一");page.click("#confirm-yes")
+    view_card(other);expect(q("#feedback-approve")).to_be_hidden();expect(q("#feedback-form")).to_be_hidden()
+    expect(q("#feedback-status")).to_contain_text("同时关联多张旧任务卡")
+    expect(other).to_have_attribute("draggable","false");expect(other.locator(".cancel-action")).to_have_count(0)
+    close_detail();view_card(shared);expect(q("#detail-execute")).to_be_hidden();expect(q("#detail-delete")).to_be_enabled()
+    page.click("#detail-edit");expect(q('#session option[value="a-session"]')).to_be_enabled()
+    expect(q("#session")).to_have_value("a-session");expect(q("#session-hint")).to_contain_text("同时关联多张旧任务卡")
+    page.click("#cancel");page.click("#detail-delete");verify_delete_confirm("共享会话任务一");page.click("#confirm-yes")
     expect(shared).to_have_count(0);expect(q("#detail")).to_be_hidden();expect(other).to_have_count(1)
     assert set(writes[-1][2])=={"version"} and sessions==session_snapshot
     view_card(other);page.click("#detail-delete");verify_delete_confirm("共享会话任务二");page.click("#confirm-yes")

@@ -8,7 +8,7 @@ import {BoardStore} from '../store.mjs';
 import {BoardExecution,executionProof,exclusiveTaskTurn} from '../execution.mjs';
 
 const selected={provider:'local',model:'mock',reasoningEffort:'high'};
-const msg=id=>({id:'message-'+id,content:[{type:'text',text:'Task'}],source:{kind:'user',rpcId:id}});
+const msg=id=>({id:'message-'+id,role:'user',content:[{type:'text',text:'Task'}],source:{kind:'user',rpcId:id}});
 const ev=(type,data)=>({type,data});
 const log=(id,kind='completed',route=selected)=>[
  ev('agent/inbox/spliced',{target:'next-turn',start:0,removedCount:0,inserted:[msg(id)]}),
@@ -44,7 +44,7 @@ function fixture(t){
    async resolveAgent(sid){return {agent:agents.get(sid)};},
    cancel(payload){cancelCalls.push(payload);return {accepted:true};},
    async updateQueue(payload){queueCalls.push(payload);return {accepted:true};},
-   async prompt(payload){calls.push(payload);const s=sessions.get(payload.sessionId);s.events.push(...log(payload.requestId).map((x,i)=>({...x,seq:i})).slice(0,1));if(hold)throw Error('ack lost');return {accepted:true};}
+   async prompt(payload){calls.push(payload);const s=sessions.get(payload.sessionId);s.events.push({...log(payload.requestId)[0],seq:s.events.length,time:Date.now()});if(hold)throw Error('ack lost');return {accepted:true};}
   }};
  const engine=new BoardExecution(ctx,store);
  t.after(()=>{engine.close();store.close();rmSync(dir,{recursive:true,force:true});});
@@ -69,7 +69,7 @@ test('explicit start binds real session fixture, applies local selection, dedupl
  s.events.push(...data.slice(1,4));engine.onClaim({agent:a,message:msg(c.execution.id),turn:7});
  engine.onPause({agent:a,id:'wait'});c=store.list('w')[0];assert.equal(c.execution.phase,'waiting');
  engine.onResume({agent:a,id:'wait'});assert.equal(store.list('w')[0].execution.phase,'running');
- s.events.push(...data.slice(4));engine.onSessionEvent(s,data.at(-1));a.status='idle';
+ s.events.push(...data.slice(4));engine.onSessionEvent(s,data.at(-1));a.status='idle';engine.onAgentStatus({agent:a,status:'idle'});
  c=store.list('w')[0];assert.equal(c.status,'review');assert.equal(c.execution.phase,'finished');
  const old=c.execution.id,sessionId=c.sessionId;
  assert.throws(()=>store.update('w',c.id,{version:c.version,status:'doing'}),{status:409});
@@ -103,8 +103,8 @@ test('lost acknowledgement and passive sync never resend; accepted request canno
  c=await engine.start('w',c.id,{version:c.version});
  assert.equal(calls.length,1);
  await engine.synchronize();
- c=store.list('w')[0];assert.equal(c.execution.phase,'uncertain');assert.equal(calls.length,1);
- c=await engine.start('w',c.id,{version:c.version,resume:true});assert.equal(calls.length,1);
+ c=store.list('w')[0];assert.equal(c.execution.phase,'running');assert.equal(c.execution.sessionProgress.kind,'queued');assert.equal(calls.length,1);
+ await assert.rejects(engine.start('w',c.id,{version:c.version,resume:true}),{status:409});assert.equal(calls.length,1);
 });
 
 
@@ -116,29 +116,31 @@ const ownStart=(id)=>[
  ownSurface('user/message',msg(id)),
  ev('request/header',{header:{config:selected}}),
 ];
-const assistant=(text,extra={})=>ownSurface('assistant/message',{turn:7,step:0,message:{role:'assistant',content:[
+const assistant=(text,extra={})=>ownSurface('assistant/message',{turn:7,step:0,message:{role:'assistant',source:{kind:'model',provider:selected.provider,model:selected.model},content:[
  {type:'reasoning',text:'Private reasoning sentinel'},
  {type:'text',text},
  {type:'tool-call',arguments:'Private tool arguments sentinel'}
 ]},...extra});
-const seq=events=>events.map((e,i)=>({...e,seq:i}));
+const seq=events=>events.map((e,i)=>({...e,seq:i,time:Date.now()+i+1}));
 const doneEvent=kind=>ev('turn/end',{turn:7,reason:{kind}});
-test('real final visible response only, never reasoning/tool args, replaced message or later unrelated turn',async t=>{
+test('real final visible responses only, never reasoning/tool args or replaced message; later real input in same session belongs to task',async t=>{
  const {store,engine,sessions,agents}=fixture(t);
  let c=store.create('w',{title:'Task',modelSelection:selected});
  c=await engine.start('w',c.id,{version:c.version});
  const s=sessions.get(c.sessionId),a=agents.get(c.sessionId);
  const messages=[...ownStart(c.execution.id),assistant('Earlier interim output'),assistant('Final visible response\nWith validation',{step:2}),
   {...assistant('Compaction replacement'),surfaceOp:{op:'replace',startSeq:2,endSeq:3}},doneEvent('completed'),
-  ev('turn/start',{turn:8}),ownSurface('user/message',msg('unrelated')),ownSurface('assistant/message',{turn:8,message:{role:'assistant',content:[{type:'text',text:'Unrelated conversation'}]}}),ev('turn/end',{turn:8,reason:{kind:'completed'}})];
+  ev('agent/inbox/spliced',{target:'next-turn',start:0,removedCount:0,inserted:[msg('manual')]}),ev('turn/start',{turn:8}),ev('agent/inbox/spliced',{target:'next-turn',start:0,removedCount:1,inserted:[]}),ownSurface('user/message',msg('manual')),ev('request/header',{header:{config:selected}}),assistant('Manual continuation result',{turn:8}),ev('turn/end',{turn:8,reason:{kind:'completed'}})];
  s.events.splice(0,s.events.length,...seq(messages));a.status='idle';
- engine.onSessionEvent(s,messages[8]);
+ engine.onSessionEvent(s,messages.at(-1));
  c=store.list('w')[0];
  assert.equal(c.execution.phase,'finished');assert.equal(c.status,'review');
- assert.equal(c.handoffs.length,1);
+ assert.equal(c.handoffs.length,2);
+ assert.equal(c.handoffs[1].text,'Manual continuation result');
+ assert.equal(c.comments.find(x=>x.kind==='session-user').messageId,'message-manual');
  assert.equal(c.handoffs[0].text,'Final visible response\nWith validation');
  assert.equal(c.handoffs[0].attemptId,c.execution.id);
- assert.equal((await engine.detail('w',c.id)).handoffs.length,1);
+ assert.equal((await engine.detail('w',c.id)).handoffs.length,2);
  // Explicit inspection of a legacy finished card is a passive exact log read;
  // old assistant text is archived without dispatch.
 });
@@ -147,12 +149,12 @@ test('legacy completed card can recover final real text on detail inspection, on
  let c=store.create('w',{title:'Legacy',modelSelection:selected});
  c=await engine.start('w',c.id,{version:c.version});
  const s=sessions.get(c.sessionId);
- s.events.splice(0,s.events.length,...seq([...ownStart(c.execution.id),assistant('Actual legacy reply'),doneEvent('completed')]));
+ s.events.splice(0,s.events.length,...seq([...ownStart(c.execution.id),assistant('Actual legacy reply'),doneEvent('completed')]).map(e=>({...e,time:Date.now()-60000+e.seq})));
  c=store.recordExecutionTurn('w',c.id,c.execution.id,7);
  c=store.setExecutionPhase('w',c.id,c.execution.id,'finished');
  assert.equal(c.handoffs.length,0);
  c=await engine.detail('w',c.id);
- assert.equal(c.handoffs[0].text,'Actual legacy reply');assert.equal(calls.length,1);
+ assert.equal(c.handoffs[0].text,'Actual legacy reply');assert.equal(c.execution.sessionProgress,undefined);assert.equal(c.status,'review');assert.equal(calls.length,1);
  const again=await engine.detail('w',c.id);assert.deepEqual(again.handoffs,c.handoffs);assert.equal(again.version,c.version);
 });
 test('exclusive cancellation proof rejects another claimed input even before its user/message event',()=>{
@@ -182,16 +184,15 @@ test('cancel exact live owned turn only: ack cannot mark canceled; durable abort
  c=store.list('w')[0];
  await assert.rejects(engine.cancel('w',c.id,{version:c.version-1}),{status:409});
  await assert.rejects(engine.cancel('w',c.id,{version:c.version,sessionId:'other'}),{status:400});
- // An unrelated manually entered prompt during the open turn is never canceled.
- s.events.push({...ownSurface('user/message',msg('unrelated')),seq:s.events.length});
- await assert.rejects(engine.cancel('w',c.id,{version:c.version}),{status:409});
+ // The uniquely bound session's valid manual steer belongs to the card,
+ // but cancellation still only affects this native session's actual turn.
+ const m=msg('manual-steer');s.events.push(...[ev('agent/inbox/spliced',{target:'next-step',start:0,removedCount:0,inserted:[m]}),ev('agent/inbox/spliced',{target:'next-step',start:0,removedCount:1,inserted:[]}),ownSurface('user/message',m)].map((e,i)=>({...e,seq:s.events.length+i,time:Date.now()+i})));
  assert.equal(cancelCalls.length,0);
- s.events.pop();
  const ack=await engine.cancel('w',c.id,{version:c.version});
  assert.equal(cancelCalls.length,1);assert.deepEqual(cancelCalls[0],{sessionId:c.sessionId});
  assert.equal(ack.execution.phase,'running');assert.equal(ack.status,'doing');
  await engine.cancel('w',c.id,{version:c.version});assert.equal(cancelCalls.length,1);
- const terminal={...doneEvent('aborted'),seq:s.events.length};s.events.push(terminal);engine.onSessionEvent(s,terminal);
+ const terminal={...doneEvent('aborted'),seq:s.events.length};s.events.push(terminal);engine.onSessionEvent(s,terminal);a.status='idle';engine.onAgentStatus({agent:a,status:'idle'});
  c=store.list('w')[0];assert.equal(c.execution.phase,'canceled');assert.equal(c.status,'doing');
  assert.equal(queueCalls.length,0);assert.equal(c.handoffs.length,0);
  await assert.rejects(engine.cancel('w',c.id,{version:c.version}),{status:409});
@@ -209,7 +210,7 @@ test('cancel exact queued message ID, preserving unrelated pending work and awai
  assert.equal(cancelCalls.length,0);
  const gone={...ev('agent/inbox/spliced',{target:'next-turn',start:0,removedCount:1,inserted:[],outcome:'canceled'}),seq:s.events.length};
  s.events.push(gone);a.inbox.nextTurn.shift();engine.onSessionEvent(s,gone);
- c=store.list('w')[0];assert.equal(c.execution.phase,'canceled');assert.equal(a.inbox.nextTurn[0].source.rpcId,'manual-other');
+ c=store.list('w')[0];assert.equal(c.execution.phase,'running');assert.equal(c.execution.sessionProgress.kind,'queued');assert.equal(a.inbox.nextTurn[0].source.rpcId,'manual-other');
 });
 
 
@@ -248,9 +249,9 @@ test('lost rework acknowledgement preserves comment + exact request ID, stale su
  assert.equal(calls.length,2);assert.equal(c.comments.length,1);
  const id=c.execution.id;
  await assert.rejects(engine.rework('w',c.id,{version:oldVersion,feedback}),{status:409});
- await engine.synchronize();c=store.list('w')[0];assert.equal(c.execution.phase,'uncertain');
+ await engine.synchronize();c=store.list('w')[0];assert.equal(c.execution.phase,'running');assert.equal(c.execution.sessionProgress.kind,'queued');
  assert.equal(c.execution.id,id);assert.equal(c.execution.prompt,feedback);
- c=await engine.start('w',c.id,{version:c.version,resume:true});
+ await assert.rejects(engine.start('w',c.id,{version:c.version,resume:true}),{status:409});
  assert.equal(calls.length,2);assert.equal(c.comments.length,1);assert.equal(c.execution.id,id);
 });
 
@@ -330,15 +331,17 @@ test('accepted old request can reconcile exact original UUID without another pro
  assert.deepEqual(calls[1].content,[{type:'text',text:'Current\n\nPure Prompt'}]);
 });
 
-test('v1.0.18 explicit task deletion never touches any native DSH service; old true refuses',async t=>{
+test('explicit task deletion never invokes a native DSH mutation; duplicate new binding and old true refuse',async t=>{
  const dir=mkdtempSync(join(tmpdir(),'board-task-only-delete-')),store=new BoardStore(dir);
  // Any attempt to read or invoke a native provider, session controller,
  // persistence service, archive or deletion API is itself a test failure.
  const prohibited=new Proxy({}, {get(_target,key){throw Error('Task-only delete touched DSH: '+String(key));}});
- const engine=new BoardExecution(prohibited,store);
+ const ctx={workspaceRegistry:{get:id=>({getSessionHeaders:()=>[{id:'first'},{id:'second'},{id:'other'}]}),archivedSessionIds:[]},agents:new Map(),sessions:new Map(),sessionQuery:{readSession:async()=>({events:[]})},get llm(){return prohibited;},get sessionController(){return {projections:async()=>({cursor:-1,projections:{userQuestions:{active:[],settled:[]}}})};}};
+ const engine=new BoardExecution(ctx,store);
  t.after(()=>{engine.close();store.close();rmSync(dir,{recursive:true,force:true});});
- const a=store.create('w',{title:'One',sessionId:'same'}),b=store.create('w',{title:'Two',sessionId:'same'}),
+ const a=store.create('w',{title:'One',sessionId:'first'}),b=store.create('w',{title:'Two',sessionId:'second'}),
   other=store.create('other',{title:'Other',sessionId:'other'}),plain=store.create('w',{title:'Standalone'});
+ assert.throws(()=>store.create('w',{title:'Duplicate',sessionId:'first'}),{status:409});
  const before=store.listAll();
  for(const body of [{version:1,deleteSession:true},{version:1,deleteSession:'true'},
   {version:1,sessionId:'same'},{version:0}]){
@@ -349,13 +352,13 @@ test('v1.0.18 explicit task deletion never touches any native DSH service; old t
  await assert.rejects(engine.deleteTask('other',a.id,{version:1}),{status:404});
  assert.deepEqual(await engine.deleteTask('w',a.id,{version:1}),{deleted:true,sessionDeleted:false});
  assert.deepEqual(await engine.deleteTask('w',plain.id,{version:1,deleteSession:false}),{deleted:true,sessionDeleted:false});
- assert.deepEqual(store.listAll().map(c=>[c.id,c.sessionId]),[[other.id,'other'],[b.id,'same']]);
+ assert.deepEqual(store.listAll().map(c=>[c.id,c.sessionId]),[[other.id,'other'],[b.id,'second']]);
  await assert.rejects(engine.deleteTask('w',a.id,{version:1}),{status:404});
  assert.deepEqual(await engine.deleteTask('w',b.id,{version:1}),{deleted:true,sessionDeleted:false});
 });
 test('task-only deletion refuses in-flight host operation, unresolved/manual doing and active task attempts',async t=>{
  const dir=mkdtempSync(join(tmpdir(),'board-task-only-guard-')),store=new BoardStore(dir);
- const engine=new BoardExecution(new Proxy({}, {get(){throw Error('Unexpected DSH call');}}),store);
+ const engine=new BoardExecution({workspaceRegistry:{get:()=>null,archivedSessionIds:[]},get sessionController(){throw Error('Unexpected DSH mutation');}},store);
  t.after(()=>{engine.close();store.close();rmSync(dir,{recursive:true,force:true});});
  let a=store.create('w',{title:'Active',sessionId:'same'});
  a=store.beginExecution('w',a.id,{version:1});
@@ -372,4 +375,24 @@ test('task-only deletion refuses in-flight host operation, unresolved/manual doi
  const results=await Promise.allSettled([engine.deleteTask('w',c.id,{version:1}),engine.deleteTask('w',c.id,{version:1})]);
  assert.equal(results.filter(x=>x.status==='fulfilled').length,1);
  assert.equal(results.find(x=>x.status==='rejected').reason.status,404);
+});
+
+test('exclusive ordinary task proof ignores only verified same-turn host tool context, not unknown or independent human input',()=>{
+ const e={id:'own',turn:7};
+ const callId='tool-actual',notice={id:'notice',role:'user',source:{kind:'repeat-tool-reminder',form:'notice',summary:'bash × 3'},content:[{type:'text',text:'host'}]};
+ const tool=[ev('tool/call',{turn:7,step:1,callId,name:'bash',arguments:'{}'}),
+  ownSurface('tool/result',{turn:7,step:1,message:{role:'tool',source:{kind:'tool',callId},toolCallId:callId,isError:false,content:[]}})];
+ const insert=m=>ev('agent/inbox/spliced',{target:'next-step',start:0,removedCount:0,inserted:[m]});
+ const remove=ev('agent/inbox/spliced',{target:'next-step',start:0,removedCount:1,inserted:[]});
+ const start=ownStart('own');
+ const valid=[...start,...tool,insert(notice),remove,ownSurface('user/message',notice)];
+ assert.equal(exclusiveTaskTurn(valid,e).active,true);
+ const final=[...valid,assistant('real result'),doneEvent('completed')];
+ assert.equal(exclusiveTaskTurn(final,e).finished.output,'real result');
+ for(const other of [
+   [...start,insert(notice),remove,ownSurface('user/message',notice)],
+   [...start,...tool,insert(notice),remove],
+   [...valid,insert(msg('manual')),remove,ownSurface('user/message',msg('manual'))],
+   [...start,...tool,insert({...notice,source:{...notice.source,rpcId:'other'}}),remove,ownSurface('user/message',notice)],
+ ])assert.equal(exclusiveTaskTurn(other,e).active,false);
 });

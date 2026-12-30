@@ -10,6 +10,7 @@ import { mkdtempSync, rmSync, writeFileSync, existsSync, mkdirSync, readFileSync
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { BoardStore } from '../store.mjs';
+import { DatabaseSync } from 'node:sqlite';
 const own = process.env.DSH_TEST_CLI || fileURLToPath(new URL('../../DSH-Board-Studio/node_modules/@deepseek-ai/dsh/lib/bin.js',import.meta.url));
 const dshRequire = createRequire(resolve(own));
 const dshToolsUrl=pathToFileURL(dshRequire.resolve('@deepseek-ai/dsh-tools')).href;
@@ -19,10 +20,36 @@ const hook=registerHooks({resolve(specifier, context, next) {
 }});
 const {linkedEvent, boardHandler,linkedTaskView,createBoardWatch,checkRenameProfile,apply,name}=await import('../host.mjs');
 hook.deregister();
+const fixtureDirs=new WeakMap();
 function setup(t){
  const dir=mkdtempSync(join(tmpdir(),'dsh-plugin-policy-')),store=new BoardStore(dir);
+ fixtureDirs.set(store,dir);
  t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});
  return store;
+}
+// A fully known, unstarted cold Session; only official passive methods are
+// available to the adapter. No create/resolve/submit/cancel API or provider.
+function idleJournal(sessions,observed=[]){
+ const ids=new Set(sessions);
+ const requireId=(id,method)=>{assert.ok(ids.has(id),'unexpected session: '+id);observed.push([method,id]);};
+ return {
+  agents:{get:()=>undefined}, sessions:{get:()=>undefined},
+  sessionController:{
+   async state({sessionId}){requireId(sessionId,'state');return {cursor:-1,running:false,queue:[],pendingInput:[]};},
+   async projections({sessionId}){requireId(sessionId,'projections');return {asOfSeq:-1,values:{userQuestions:{active:[],settled:[]}}};}
+  },
+  sessionQuery:{async readSession(id){requireId(id,'read');return {events:[],inheritedEventCount:0};}}
+ };
+}
+// Manufacture a historical duplicate *only* in this disposable fixture DB.
+// Current API must reject creating the same data.
+function historicalLink(store,w,id,sessionId){
+ const db=new DatabaseSync(join(fixtureDirs.get(store),'board.sqlite'));
+ try{
+  const {body}=db.prepare('SELECT body FROM board_cards WHERE workspace=? AND id=?').get(w,id);
+  db.prepare('UPDATE board_cards SET body=? WHERE workspace=? AND id=?')
+    .run(JSON.stringify({...JSON.parse(body),sessionId}),w,id);
+ }finally{db.close();}
 }
 test('legacy linked card without exact request is never auto-promoted by ordinary or native turn/end',t=>{
   const store=setup(t),w='wa',sid='sa';
@@ -43,8 +70,9 @@ test('host route policy: owner, local binding, exact origin, workspace membershi
   const w2={id:'wb',title:'B',getSessionHeaders:()=>[{id:'sb',origin:'human'}]};
   const owner={principal:{kind:'owner'},signal:new AbortController().signal};
   let bound='http://127.0.0.1:4317';
-  const ctx={logger:{warn(){}},webServer:{getOrigin:()=>bound},workspaceRegistry:{list:()=>[ws,w2],get:id=>[ws,w2].find(w=>w.id===id),archivedSessionIds:[]},
-    sessions:{get:()=>undefined},sessionProjections:{getProjectionsFromCache:()=>({values:{title:'test'}})}};
+  const observed=[];
+  const ctx={...idleJournal(['sa','sb'],observed),logger:{warn(){}},webServer:{getOrigin:()=>bound},workspaceRegistry:{list:()=>[ws,w2],get:id=>[ws,w2].find(w=>w.id===id),archivedSessionIds:[]},
+    sessionProjections:{getProjectionsFromCache:()=>({values:{title:'test'}})}};
   const run=boardHandler(ctx,store),root='/studio-taskboard-api';
   const common={'host':'127.0.0.1:4317',origin:'http://127.0.0.1:4317','x-board-request':'local','content-type':'application/json'};
   async function invoke(url, method='GET',body, headers=common,peer=owner){
@@ -64,6 +92,17 @@ test('host route policy: owner, local binding, exact origin, workspace membershi
   assert.equal(store.list('wa').length,0);
   const a=await invoke(cards+'?workspace=wa','POST',{title:'Valid',sessionId:'sa'});
   assert.equal(a.status,201);
+  assert.equal(a.data.sessionShared,false);
+  assert.equal(a.data.sessionTrack.sessionId,'sa');assert.equal(a.data.sessionTrack.baselineSeq,-1);
+  assert.ok(Number.isSafeInteger(a.data.sessionTrack.baselineAt));assert.ok(observed.some(([method,id])=>method==='state'&&id==='sa'));
+  assert.equal((await invoke(cards+'?workspace=wa','POST',{title:'Duplicate',sessionId:'sa'})).status,409);
+  const draft=await invoke(cards+'?workspace=wa','POST',{title:'Unlinked'});
+  assert.equal(draft.status,201);
+  assert.equal((await invoke(cards+'/'+draft.data.id+'?workspace=wa','PATCH',{version:1,sessionId:'sa'})).status,409);
+  assert.equal(store.list('wa').find(c=>c.id===draft.data.id).sessionId,null);
+  assert.equal(store.list('wa').find(c=>c.id===draft.data.id).version,1);
+  assert.equal((await invoke(cards+'/'+draft.data.id+'?workspace=wa','DELETE',{version:1})).status,200);
+  assert.equal(store.list('wa').length,1);
   assert.equal((await invoke(cards+'/'+a.data.id+'?workspace=wb','PATCH',{version:1,title:'Cross-workspace'})).status,404);
   const change=await invoke(cards+'/'+a.data.id+'?workspace=wa','PATCH',{version:1,status:'doing'});
   assert.equal(change.status,200);
@@ -71,13 +110,18 @@ test('host route policy: owner, local binding, exact origin, workspace membershi
   const b=await invoke(cards+'?workspace=wb','POST',{title:'B task',sessionId:'sb'});
   assert.equal(b.status,201);
   const gone=store.create('gone',{title:'Previously removed project task'});
-  const all=(await invoke(root+'/state')).data;
-  assert.equal(all.workspace,'');
+  const allResponse=await invoke(root+'/state');assert.equal(allResponse.status,200,JSON.stringify(allResponse.data));
+  const all=allResponse.data;assert.equal(all.workspace,'');
   assert.deepEqual(all.cards.map(c=>c.workspaceId).sort(),['gone','wa','wb']);
   assert.equal(all.cards.find(c=>c.id===a.data.id).workspaceTitle,'A');
   assert.equal(all.cards.find(c=>c.id===b.data.id).workspaceTitle,'B');
   assert.equal(all.cards.find(c=>c.id===gone.id).workspaceAvailable,false);
   assert.deepEqual(all.sessions.map(s=>s.workspaceId).sort(),['wa','wb']);
+  for(const [id,card] of [['sa',a.data],['sb',b.data]]){
+   const x=all.sessions.find(x=>x.id===id);
+   assert.equal(x.boundCount,1);assert.equal(x.boundCardId,card.id);assert.equal(x.boundCardTitle,card.title);
+   assert.equal(x.sessionShared,false);
+  }
   const scoped=(await invoke(root+'/state?workspace=wb')).data;
   assert.equal(scoped.workspace,'wb');
   assert.deepEqual(scoped.cards.map(c=>c.id),[b.data.id]);
@@ -196,7 +240,11 @@ test('linked agent task tool exposes title and optional prompt, never hidden des
  const store=setup(t);
  const mine=store.create('w',{title:'Mine',description:'Historical hidden desc',executionPrompt:'Visible Prompt',priority:'high',sessionId:'s',checklist:[{text:'Check',done:false}]});
  store.create('w',{title:'Another session',description:'other private',sessionId:'s2'});
- store.create('other',{title:'Other project',sessionId:'s'});
+ assert.throws(()=>store.create('other',{title:'Other project duplicate',sessionId:'s'}),{status:409});
+ const other=store.create('other',{title:'Other project',sessionId:'foreign'});
+ // Existing duplicate data is retained, but the passive tool is workspace
+ // scoped: even a previous-version duplicate must not expose another card.
+ historicalLink(store,'other',other.id,'s');
  const rows=linkedTaskView(store,'w','s');
  assert.deepEqual(rows,[{id:mine.id,title:'Mine',executionPrompt:'Visible Prompt',status:'todo',version:1,checklist:mine.checklist}]);
  assert.equal(store.list('w').find(c=>c.id===mine.id).description,'Historical hidden desc');
@@ -315,7 +363,8 @@ test('renamed package rejects legacy dependency, selected bundle or startup laye
 test('Task-only DELETE is owner-local and rejects old true option, caller-supplied session ID and wrong workspace',async t=>{
  const store=setup(t), owner={principal:{kind:'owner'},signal:new AbortController().signal};
  const origin='http://127.0.0.1:4317', ws={id:'wa',title:'A',getSessionHeaders:()=>[{id:'sa',origin:'human'}]},other={id:'wb',title:'B',getSessionHeaders:()=>[]};
- const ctx={logger:{warn(){}},webServer:{getOrigin:()=>origin},workspaceRegistry:{list:()=>[ws,other],get:id=>[ws,other].find(w=>w.id===id),archivedSessionIds:[]},sessions:{get:()=>undefined},sessionProjections:{}};
+ const observed=[];
+ const ctx={...idleJournal(['sa'],observed),logger:{warn(){}},webServer:{getOrigin:()=>origin},workspaceRegistry:{list:()=>[ws,other],get:id=>[ws,other].find(w=>w.id===id),archivedSessionIds:[]},sessionProjections:{}};
  const run=boardHandler(ctx,store),card=store.create('wa',{title:'Delete',sessionId:'sa'});
  const headers={host:'127.0.0.1:4317',origin,'x-board-request':'local','content-type':'application/json'};
  async function send(body,workspace='wa',h=headers,peer=owner){
@@ -332,9 +381,76 @@ test('Task-only DELETE is owner-local and rejects old true option, caller-suppli
  assert.equal((await send({...checked,sessionId:'sa'})).status,400);
  assert.equal((await send({version:1,deleteSession:'yes'})).status,400);
  assert.deepEqual(store.list('wa').map(c=>[c.id,c.version,c.sessionId]),[[card.id,1,'sa']]);
+ assert.deepEqual(observed,[],'denied requests must not read actual sessions');
  const accepted=await send({version:1,deleteSession:false});
  assert.equal(accepted.status,200);assert.deepEqual(accepted.data,{deleted:true,sessionDeleted:false});
  assert.equal(store.list('wa').length,0);
+ assert.deepEqual(observed,[['read','sa'],['projections','sa']],'only cold passive session proof; no session mutation');
+ assert.deepEqual(ws.getSessionHeaders(),[{id:'sa',origin:'human'}]);
+});
+
+test('legacy shared binding is visible, passively protected while busy or pending, and permits only explicitly confirmed card cleanup',async t=>{
+ const store=setup(t), owner={principal:{kind:'owner'},signal:new AbortController().signal};
+ const origin='http://127.0.0.1:4317',ws={id:'wa',title:'A',getSessionHeaders:()=>[{id:'sa',origin:'human'}]};
+ const observed=[];
+ const ctx={...idleJournal(['sa'],observed),logger:{warn(){}},webServer:{getOrigin:()=>origin},
+  workspaceRegistry:{list:()=>[ws],get:id=>id==='wa'?ws:undefined,archivedSessionIds:[]},sessionProjections:{}};
+ let running=false,queued=[],pending=[],questionActive=[],cursor=17,bump=false;
+ ctx.sessionController.state=async({sessionId})=>{
+  assert.equal(sessionId,'sa');observed.push(['state',sessionId]);
+  return {cursor:bump?cursor++:cursor,running,queue:queued,pendingInput:pending};
+ };
+ ctx.sessionController.projections=async({sessionId})=>{
+  assert.equal(sessionId,'sa');observed.push(['projections',sessionId]);
+  return {asOfSeq:cursor,values:{userQuestions:{active:questionActive,settled:[]}}};
+ };
+ const a=store.create('wa',{title:'Original task',sessionId:'sa'});
+ const b=store.create('wa',{title:'Previous version duplicate'});
+ historicalLink(store,'wa',b.id,'sa');
+ const run=boardHandler(ctx,store),headers={host:'127.0.0.1:4317',origin,'x-board-request':'local','content-type':'application/json'};
+ async function send(path,method='GET',body,h=headers,peer=owner){
+   let result; const req={url:'/studio-taskboard-api/'+path+'?workspace=wa',method,headers:h,async *[Symbol.asyncIterator](){if(body!==undefined)yield Buffer.from(JSON.stringify(body));}};
+   await run(req,{writeHead(status){result={status};},end(s){result.data=JSON.parse(s);}},peer);
+   return result;
+ }
+ let response=await send('state');
+ assert.equal(response.status,200);
+ assert.equal(response.data.cards.length,2);assert.ok(response.data.cards.every(c=>c.sessionShared===true));
+ assert.equal(response.data.sessions[0].sessionShared,true);assert.equal(response.data.sessions[0].boundCount,2);
+ assert.equal(response.data.sessions[0].boundCardId,null);
+ const cardPath='cards/'+b.id,initial=store.list('wa').map(c=>[c.id,c.version,c.sessionId,c.status]);
+ assert.equal((await send(cardPath+'/start','POST',{version:1})).status,409);
+ assert.equal((await send(cardPath+'/cancel','POST',{version:1})).status,409);
+ assert.equal((await send('cards','POST',{title:'New duplicate',sessionId:'sa'})).status,409);
+ running=true;
+ assert.equal((await send(cardPath,'DELETE',{version:1})).status,409);
+ assert.equal((await send(cardPath,'PATCH',{version:1,sessionId:null})).status,409);
+ running=false;queued=[{id:'queued'}];
+ assert.equal((await send(cardPath,'DELETE',{version:1})).status,409);
+ queued=[];pending=['question'];
+ assert.equal((await send(cardPath,'DELETE',{version:1})).status,409);
+ pending=[];questionActive=[{callId:'pending-native'}];
+ assert.equal((await send(cardPath,'DELETE',{version:1})).status,409);
+ questionActive=[];bump=true;
+ assert.equal((await send(cardPath,'DELETE',{version:1})).status,409);
+ bump=false;
+ assert.deepEqual(store.list('wa').map(c=>[c.id,c.version,c.sessionId,c.status]),initial);
+ assert.equal((await send(cardPath,'DELETE',{version:2})).status,409);
+ assert.deepEqual(store.list('wa').map(c=>[c.id,c.version,c.sessionId,c.status]),initial);
+ assert.equal((await send(cardPath,'DELETE',{version:1,deleteSession:true})).status,400);
+ const removed=await send(cardPath,'DELETE',{version:1});
+ assert.equal(removed.status,200,JSON.stringify(removed.data));assert.deepEqual(removed.data,{deleted:true,sessionDeleted:false});
+ assert.equal(store.list('wa').length,1);assert.equal(store.list('wa')[0].id,a.id);
+ assert.ok(store.list('wa')[0].sessionTrack?.sharedCutoff===true);
+ assert.ok(store.list('wa')[0].sessionTrack?.baselineSeq>=17);
+ assert.deepEqual(ws.getSessionHeaders(),[{id:'sa',origin:'human'}]);
+ // Same session is now unique; the formerly shared history was not adopted
+ // as a known turn and the surviving task retains the original todo status.
+ response=await send('state');assert.equal(response.status,200);
+ assert.equal(response.data.cards[0].status,'todo');assert.equal(response.data.cards[0].sessionShared,false);
+ assert.equal(response.data.sessions[0].boundCardId,a.id);
+ assert.equal(response.data.sessions[0].boundCount,1);
+ assert.ok(observed.every(([method,id])=>['state','projections','read'].includes(method)&&id==='sa'));
 });
 
 test('only the two explicitly supported host releases pass the exact runtime gate', async ()=>{

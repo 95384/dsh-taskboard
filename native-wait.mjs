@@ -1,3 +1,4 @@
+import { TurnToolContexts } from './trusted-context.mjs';
 // Pure, passive interpretation of the RC1 Session journal. No provider calls,
 // subscriptions, wall clock, tool invocation, or mutation of its arguments.
 const ASK='ask_user_question';
@@ -93,11 +94,11 @@ export function nativeQuestionProof(events,execution,{projection,livePending=fal
   function begin(turn){
     return {turn,roots:0,replies:0,touchedOwn:false,mixed:false,unsafe:!queueKnown,claims:new Map(),appended:new Set(),
       questions:cloneQs(questions),timed:new Set(timed),calls:new Map(),seen:false,modelMismatch:false,
-      output:null,native:false};
+      output:null,native:false,contexts:new TurnToolContexts(turn)};
   }
   function belongs(t){
     return (t.roots===1&&t.turn===root||t.replies>0)&&t.roots<=1&&!t.mixed&&!t.unsafe&&
-      [...t.claims.values()].every(c=>c.own&&c.admitted);
+      t.contexts.complete()&&[...t.claims.values()].every(c=>(c.own||c.context)&&c.admitted);
   }
   function ownedCandidate(message,t){
     if(message?.source?.kind==='user'&&message.source.rpcId===execution.id)
@@ -148,6 +149,7 @@ export function nativeQuestionProof(events,execution,{projection,livePending=fal
   }
   for(const event of events){
     const d=event?.data??{};
+    current?.contexts.observe(event);
     if(event?.type==='turn/start'){
       if(current){if(current.roots||current.replies)unsafe=true;}
       current=turnOk(d.turn)?begin(d.turn):null;
@@ -162,15 +164,29 @@ export function nativeQuestionProof(events,execution,{projection,livePending=fal
         queueKnown=false;if(current)current.unsafe=true;continue;
       }
       const taken=q.splice(d.start,n,...d.inserted);
-      if(current&&d.outcome!=='canceled')for(const m of taken){
-        if(!idOk(m?.id)||current.claims.has(m.id)){current.unsafe=true;continue;}
-        const own=ownedCandidate(m,current);
-        if(m?.source?.kind==='user-question-reply'&&current.questions.has(m.source.callId))current.touchedOwn=true;
-        current.claims.set(m.id,{own,admitted:false,source:m.source});
-        if(!own)current.mixed=true;
+      if(current){
+        for(const m of taken){
+          // Official next-step tool contexts with same-turn producer evidence
+          // are not another user's request. Nothing unknown is exempted.
+          const contextual=current.contexts.remove(d.target,m,{canceled:d.outcome==='canceled'});
+          if(d.outcome==='canceled')continue;
+          if(!idOk(m?.id)||current.claims.has(m.id)){current.unsafe=true;continue;}
+          const own=ownedCandidate(m,current);
+          if(m?.source?.kind==='user-question-reply'&&current.questions.has(m.source.callId))current.touchedOwn=true;
+          current.claims.set(m.id,{own,context:contextual,admitted:false,source:m.source});
+          if(!own&&!contextual)current.mixed=true;
+        }
+        for(const m of d.inserted)current.contexts.insert(d.target,m);
       }
     }else if(event?.type==='user/message'&&event.surfaceOp==='append'&&current){
       const src=d.source,taskRoot=src?.kind==='user'&&src.rpcId===execution.id;
+      if(current.contexts.append(d)){
+        const claim=current.claims.get(d.id);
+        if(!claim?.context||claim.admitted)current.unsafe=true;
+        else claim.admitted=true;
+        continue;
+      }
+      if(current.contexts.isTracked(d.id)){current.unsafe=true;continue;}
       const ownQ=src?.kind==='user-question-reply'?current.questions.get(src.callId):undefined;
       if(taskRoot||ownQ){
         if(ownQ)current.touchedOwn=true;

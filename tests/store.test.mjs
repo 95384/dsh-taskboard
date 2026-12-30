@@ -20,6 +20,18 @@ function setup(t) {
 const blocked = (status, fn) => assert.throws(fn, { name: 'BoardError', status });
 const move = (db, card, status) => db.update('w', card.id, { version: card.version, status });
 
+// Build genuine pre-v1.0.22 shared-session rows without opening a new
+// production route for creating duplicate links.
+function legacyLink(dir,card,sid) {
+  const raw=new DatabaseSync(join(dir,'board.sqlite'));
+  try {
+    const old=JSON.parse(raw.prepare('SELECT body FROM board_cards WHERE id=?').get(card.id).body);
+    old.sessionId=sid;if(old.execution)old.execution.sessionId=sid;
+    raw.prepare('UPDATE board_cards SET body=? WHERE id=?').run(JSON.stringify(old),card.id);
+    return {...card,...old};
+  } finally {raw.close();}
+}
+
 test('newest-first listing, defaults, Unicode, independent returned values and persistence after restart', t => {
   const { db, open } = setup(t);
   const checklist = [{ text: ' 测试显示 ', done: false }];
@@ -269,6 +281,9 @@ test('reads existing v1 DB in place; global workspace identity is from SQL and o
   assert.deepEqual(legacy.prepare('SELECT * FROM board_cards ORDER BY rowid').all(), cardsBefore);
   assert.deepEqual(legacy.prepare('SELECT * FROM board_events ORDER BY seq').all(), eventsBefore);
   assert.equal(db.list('known-project')[0].modelSelection, null);
+  assert.equal(db.sessionLinkUnique('known-project',legacyOne.id,legacyOne.sessionId),false);
+  blocked(409,()=>db.beginExecution('known-project',legacyOne.id,{version:legacyOne.version}));
+  db.update('removed-project',orphan.id,{version:orphan.version,sessionId:null});
   const started = db.beginExecution('known-project', legacyOne.id, { version: legacyOne.version });
   assert.equal(started.execution.modelSelection, null);
   assert.equal(started.execution.sessionId, legacyOne.sessionId);
@@ -442,15 +457,16 @@ test('execution binds an immutable session, stays workspace-scoped and excludes 
   const second=open();
   blocked(409,()=>bind(second,c,'different'));
   assert.deepEqual(bind(second,c,'s'),c);
-  const task2=db.create('w',{title:'Competing task',sessionId:'s'});
-  blocked(409,()=>start(second,task2));
+  blocked(409,()=>db.create('w',{title:'Competing task',sessionId:'s'}));
+  const task2=db.create('w',{title:'Competing task'});
   const task3=start(db,db.create('w',{title:'Other new task'}));
   blocked(409,()=>bind(second,task3,'s'));
   c=claim(db,c);
   blocked(409,()=>bind(db,c,'s'));
   c=recordTurn(db,c,0);
   c=phase(db,c,'finished');
-  assert.equal(start(db,task2).sessionId,'s');
+  blocked(409,()=>db.update('w',task2.id,{version:task2.version,sessionId:'s'}));
+  assert.equal(db.sessionLinkUnique('w',c.id,'s'),true);
   assert.equal(db.list('w').find(card=>card.id===task3.id).sessionId,null);
 });
 
@@ -1004,7 +1020,7 @@ test('rework failure or cancel retries preserve only original feedback, same fee
 });
 
 test('rework validates exact payload, states, original session ownership and competing active sessions',t=>{
-  const {db}=setup(t);
+  const {db,dir}=setup(t);
   const todo=db.create('w',{title:'Not reviewed',sessionId:'s'});
   blocked(409,()=>rework(db,todo,'feedback'));
   const doing=move(db,todo,'doing');
@@ -1018,10 +1034,12 @@ test('rework validates exact payload, states, original session ownership and com
   }
   for(const version of [undefined,null,0,'1',2.2])blocked(400,()=>db.beginRework('w',c.id,{version,feedback:'valid'}));
   blocked(404,()=>db.beginRework('other',c.id,{version:c.version,feedback:'valid'}));
-  const competitor=start(db,db.create('w',{title:'Busy same session',sessionId:'s'}));
+  const competitor=legacyLink(dir,start(db,db.create('w',{title:'Legacy shared',sessionId:'old-other'})),'s');
   blocked(409,()=>rework(db,c,'Session busy'));
   assert.deepEqual(db.list('w').find(x=>x.id===c.id),c);
-  phase(db,competitor,'canceled');
+  const canceled=phase(db,competitor,'canceled');
+  blocked(409,()=>rework(db,c,'Still shared'));
+  db.remove('w',canceled.id,{version:canceled.version});
   const attempt=rework(db,c,'x'.repeat(12000));
   assert.equal(attempt.execution.prompt.length,12000);
   assert.equal(attempt.comments.at(-1).text,attempt.execution.prompt);
@@ -1621,7 +1639,7 @@ const abandonmentRows=raw=>raw.prepare('SELECT * FROM board_session_deletion_aba
 
 test('only explicit versioned task deletion exists; linked/shared and unlinked tasks delete without touching session records',t=>{
   const {db,dir,open}=setup(t);
-  const a=db.create('w',{title:'Linked task A',sessionId:'shared'});
+  let a=db.create('w',{title:'Linked task A'});
   let b=db.create('other',{title:'Linked task B',sessionId:'shared'});
   b=db.beginExecution('other',b.id,{version:b.version});
   b=db.recordExecutionModel('other',b.id,b.execution.id,model);
@@ -1630,6 +1648,7 @@ test('only explicit versioned task deletion exists; linked/shared and unlinked t
   b=db.setExecutionPhase('other',b.id,b.execution.id,'finished');
   // A historical handoff is equally unaffected.
   b=db.recordExecutionSummary('other',b.id,b.execution.id,'Original verified result');
+  a=legacyLink(dir,a,'shared');
   const unlinked=db.create('w',{title:'Unlinked'});
   for(const name of ['reserveDeletion','finishDeletion','failDeletion','assertDeletionWorker'])
     assert.equal(typeof db[name],'undefined',name+' is not a current store capability');
@@ -1640,7 +1659,7 @@ test('only explicit versioned task deletion exists; linked/shared and unlinked t
   assert.deepEqual(db.remove('w',a.id,{version:a.version}),{});
   assert.deepEqual(db.remove('w',unlinked.id,{version:unlinked.version}),{});
   assert.deepEqual(db.list('other'),[b]);
-  assert.equal(db.create('w',{title:'Session remains bindable',sessionId:'shared'}).sessionId,'shared');
+  blocked(409,()=>db.create('w',{title:'Still owned by B',sessionId:'shared'}));
   const raw=new DatabaseSync(join(dir,'board.sqlite'));
   try {
     assert.deepEqual(reservationRows(raw),[]);
@@ -1649,6 +1668,7 @@ test('only explicit versioned task deletion exists; linked/shared and unlinked t
   db.close();
   const restored=open();
   assert.deepEqual(restored.list('other'),[b]);
+  restored.remove('other',b.id,{version:b.version});
   assert.equal(restored.create('w',{title:'Still no retirement',sessionId:'shared'}).sessionId,'shared');
 });
 
@@ -1978,8 +1998,7 @@ test('timed native question root completes but task remains pending through mult
   blocked(409,()=>db.beginExecution('w',c.id,{version:c.version}));
   blocked(409,()=>db.beginExecution('w',c.id,{version:c.version,retry:true}));
   blocked(409,()=>db.beginRework('w',c.id,{version:c.version,feedback:'Wrong new request'}));
-  const other=db.create('other-workspace',{title:'Same official session',sessionId:'native-session'});
-  blocked(409,()=>db.beginExecution('other-workspace',other.id,{version:other.version})); // global active reservation
+  blocked(409,()=>db.create('other-workspace',{title:'Same official session',sessionId:'native-session'}));
   const stored=c;
   const raw=new DatabaseSync(join(dir,'board.sqlite'));
   try {
@@ -2145,10 +2164,11 @@ test('legacy v118 unapproved false review can recover proven continued ask; appr
     blocked(409,()=>nativeProgress(restored,legacy,'uncertain',waitShape('uncertain',null,[100],[])));
     blocked(409,()=>nativeProgress(restored,approved,'waiting',waitShape('continued',null,[50],[nativeQuestion('q',50,'continued')])));
     blocked(409,()=>nativeProgress(restored,locked,'waiting',waitShape('continued',null,[70],[nativeQuestion('q',70,'continued')])));
-    const conflicting=nativeTask(restored,102,'other','native-session');
+    const conflicting=legacyLink(dir,nativeTask(restored,102,'other','old-side-session'),'native-session');
     blocked(409,()=>nativeProgress(restored,legacy,'waiting',waitShape('continued',null,[100],[question('continued')]),
       {handoffs:[rootHandoff]})); // do not seize another task's active global session
-    restored.setExecutionPhase('other',conflicting.id,conflicting.execution.id,'finished');
+    const finished=restored.setExecutionPhase('other',conflicting.id,conflicting.execution.id,'finished');
+    restored.remove('other',finished.id,{version:finished.version});
     const recovered=nativeProgress(restored,legacy,'waiting',waitShape('continued',null,[100],[question('continued')]),
       {handoffs:[rootHandoff]});
     assert.equal(recovered.status,'doing');
@@ -2255,4 +2275,259 @@ test('native progress handoffs and status are one transaction; rollback or racin
     assert.deepEqual(db.applyNativeProgress('w',current.id,current.execution.id,current.version,fields),current);
     assert.deepEqual(seen,[]);
   } finally {raw.close();}
+});
+
+// A passive host observation can change a card but never dispatch a model
+// request. Test through two independent SQLite clients, including stale CAS.
+const sessionProgress=(kind,startSeq,throughSeq,startTurn,currentTurn,lastTurn,questions=[])=>({
+  scope:'session',kind,startSeq,startTurn,currentTurn,throughSeq,lastTurn,questions,
+});
+const sessionInput=(db,card,phase,progress,extra={},workspace='w')=>db.applySessionProgress(workspace,card.id,card.version,{
+  sessionId:card.sessionId,phase,progress,...extra,
+});
+test('session ownership is global and includes inactive rows; trusted baselines are CAS-protected and invisible updates', t=>{
+  const {db,open,dir}=setup(t), other=open(), observed=[];
+  db.subscribeChanges(()=>observed.push('change'));
+  const baseline={sessionId:'s1',baselineSeq:40,baselineAt:1000};
+  const c=db.create('w',{title:'Linked',sessionId:'s1'},baseline);
+  assert.deepEqual(c.sessionTrack,baseline);
+  blocked(400,()=>db.create('w',{title:'Forged baseline',sessionTrack:baseline}));
+  blocked(409,()=>other.create('different',{title:'One owner only',sessionId:'s1'}));
+  const loose=other.create('other',{title:'New link'});
+  blocked(409,()=>other.update('other',loose.id,{version:loose.version,sessionId:'s1'},baseline));
+  assert.equal(db.sessionLinkUnique('w',c.id,'s1'),true);
+  assert.equal(db.sessionLinkUnique('other',c.id,'s1'),false);
+  assert.equal(db.sessionLinkUnique('other',loose.id,'s1'),false);
+  const track2={sessionId:'s2',baselineSeq:-1,baselineAt:2000};
+  const bound=other.update('other',loose.id,{version:loose.version,sessionId:'s2'},track2);
+  assert.deepEqual(bound.sessionTrack,track2);
+  const renamed=other.update('other',loose.id,{version:bound.version,sessionId:'s2',title:'No new capture'},{...track2,baselineSeq:99});
+  assert.deepEqual(renamed.sessionTrack,track2);
+  assert.deepEqual(db.linkedCards(undefined,'s2').map(x=>x.id),[loose.id]);
+  assert.deepEqual(db.linkedCards('w','s2'),[]);
+  assert.deepEqual(db.linkedCards('w').map(x=>x.id),[c.id]);
+  assert.equal(Object.hasOwn(db.linkedCards('other')[0],'comments'),false);
+  other.update('other',loose.id,{version:renamed.version,sessionId:null});
+  assert.deepEqual(db.linkedCards('other'),[]);
+  assert.deepEqual(db.sessionLinkUnique('w',c.id,'s1'),true);
+  const legacy=db.create('w',{title:'Older',sessionId:'s3'}), writes=[...observed];
+  const seed=db.applySessionProgress('w',legacy.id,legacy.version,{sessionId:'s3',baselineCursor:75,baselineAt:3000});
+  assert.deepEqual([seed.status,seed.version,seed.updatedAt,seed.history],[legacy.status,legacy.version,legacy.updatedAt,legacy.history]);
+  assert.deepEqual(seed.sessionTrack,{sessionId:'s3',baselineSeq:75,baselineAt:3000});
+  assert.deepEqual(observed,writes);
+  assert.deepEqual(db.applySessionProgress('w',seed.id,seed.version,{sessionId:'s3',baselineCursor:90}).sessionTrack,seed.sessionTrack);
+  blocked(409,()=>sessionInput(db,seed,'running',sessionProgress('running',70,80,5,5,5),{reopen:true}));
+  blocked(409,()=>sessionInput(db,seed,'running',sessionProgress('running',76,78,6,6,6),{reopen:false}));
+  const pre=db.create('w',{title:'v1.0.21 legacy A'}), shared=legacyLink(dir,pre,'s1');
+  assert.equal(db.sessionLinkUnique('w',c.id,'s1'),false);
+  blocked(409,()=>sessionInput(db,c,'running',sessionProgress('running',41,44,2,2,2),{reopen:true}));
+  blocked(409,()=>db.beginExecution('w',shared.id,{version:shared.version}));
+  other.remove('w',shared.id,{version:shared.version});
+  assert.equal(db.sessionLinkUnique('w',c.id,'s1'),true);
+});
+test('observed-only Session cycles cannot dispatch; fast review/done reopen once, no replay, pending/failed/queued sticky',t=>{
+  const {db,open}=setup(t), second=open();
+  const track={sessionId:'same',baselineSeq:8,baselineAt:1000};
+  const draft=db.create('w',{title:'Passive',sessionId:'same',checklist:[{text:'Inspect again',done:false}]},track);
+  const running=sessionInput(db,draft,'running',sessionProgress('queued',10,10,null,null,null),{reopen:true});
+  const id=running.execution.id;
+  assert.equal(running.status,'doing');assert.equal(running.execution.kind,'observed');
+  for(const f of ['prompt','turn','submittedAt','actualModelSelection'])assert.equal(Object.hasOwn(running.execution,f),false);
+  blocked(409,()=>db.claimSubmission('w',running.id,id));
+  blocked(409,()=>sessionInput(second,draft,'finished',sessionProgress('settled',10,20,3,null,3),{reopen:true}));
+  const current=sessionInput(db,running,'running',sessionProgress('running',10,14,3,3,3));
+  const noExtra=sessionInput(db,current,'running',sessionProgress('running',10,16,3,3,3));
+  assert.deepEqual(noExtra,current); // ordinary steps don't churn board timestamps/versions
+  blocked(409,()=>sessionInput(db,current,'running',sessionProgress('running',10,13,3,3,3)));
+  const h={turn:3,text:'Result of the actual native follow-up'};
+  let reviewed=sessionInput(db,current,'finished',sessionProgress('settled',10,23,3,null,3),{handoffs:[h]});
+  assert.equal(reviewed.sessionTrack.baselineSeq,23);assert.equal(reviewed.status,'review');
+  assert.deepEqual(reviewed.handoffs.map(x=>[x.sessionId,x.turn,x.text]),[['same',3,h.text]]);
+  reviewed=db.update('w',reviewed.id,{version:reviewed.version,checklist:[{text:'Inspect again',done:true}]});
+  const approved=move(db,reviewed,'done');
+  const quiet=sessionInput(db,approved,'finished',sessionProgress('settled',10,23,3,null,3),{handoffs:[h]});
+  assert.deepEqual(quiet,approved);
+  blocked(409,()=>sessionInput(db,approved,'running',sessionProgress('running',22,25,4,4,4),{reopen:true}));
+  const again=sessionInput(db,approved,'finished',sessionProgress('settled',24,31,4,null,4),{reopen:true,handoffs:[{turn:4,text:'short new turn'}]});
+  assert.equal(again.status,'review');assert.equal(again.execution.id,id);
+  assert.equal(again.checklist[0].done,false);assert.equal(again.handoffs.length,2);
+  assert.ok(again.history.some(x=>x.text.includes('人工验收通过')));
+  assert.equal(again.history.filter(x=>x.text.includes('上次验收已勾选第')).length,1);
+  assert.deepEqual(sessionInput(db,again,'finished',sessionProgress('settled',24,31,4,null,4),{reopen:true}),again);
+  const reopened=sessionInput(db,again,'running',sessionProgress('running',33,34,5,5,5),{reopen:true});
+  const uncertain=sessionInput(db,reopened,'uncertain',sessionProgress('uncertain',33,36,5,null,5),{error:'官方日志尚不完整'});
+  blocked(409,()=>db.resumeExecution('w',uncertain.id,{version:uncertain.version}));
+  const ended=sessionInput(db,uncertain,'failed',sessionProgress('settled',33,39,5,null,5),{error:'官方失败'});
+  blocked(409,()=>db.beginExecution('w',ended.id,{version:ended.version,retry:true}));
+  assert.equal(ended.status,'doing'); assert.equal(ended.execution.id,id);
+  const manual=sessionInput(db,ended,'finished',sessionProgress('settled',41,45,6,null,6));
+  const retry=db.beginRework('w',manual.id,{version:manual.version,feedback:'Please change this.'});
+  assert.equal(retry.execution.kind,'rework');assert.equal(retry.execution.prompt,'Please change this.');
+  assert.notEqual(retry.execution.id,id);assert.equal(retry.sessionId,'same');
+});
+test('unique-session scope preserves frozen original attempt, archives legacy native evidence only when proven, and stores handoffs once',t=>{
+  const {db,open}=setup(t);
+  let c=nativeTask(db,100);
+  c=nativeProgress(db,c,'uncertain',waitShape('uncertain',null,[100],[question('continued')]),{error:'旧归属不明'});
+  const original=c.execution, legacy=structuredClone(original.nativeWait);
+  const q={callId:'call-id-1',turn:100,state:'continued',items:questionItems};
+  let ambiguous=sessionInput(db,c,'uncertain',sessionProgress('uncertain',10,12,100,null,100,[q]),{error:'核实中'});
+  assert.deepEqual(ambiguous.execution.nativeWait,legacy);assert.equal(ambiguous.nativeWaitHistory,undefined);
+  const h={turn:100,text:'Waiting for your real reply'};
+  let waiting=sessionInput(db,ambiguous,'waiting',sessionProgress('continued',10,17,100,null,100,[q]),{handoffs:[h]});
+  assert.deepEqual(waiting.nativeWaitHistory,[{attemptId:original.id,sessionId:c.sessionId,phase:'uncertain',turn:100,nativeWait:legacy}]);
+  assert.equal(waiting.execution.nativeWait,undefined);
+  const canonical=waiting.nativeWaitHistory;
+  blocked(409,()=>sessionInput(db,waiting,'finished',sessionProgress('settled',10,18,100,null,100,[q])));
+  blocked(409,()=>sessionInput(db,waiting,'running',sessionProgress('running',10,21,100,101,101),{handoffs:[{turn:100,text:'not the real output'}]}));
+  blocked(409,()=>sessionInput(db,waiting,'running',sessionProgress('running',10,21,100,101,101),{rootTurn:101,accepted:true}));
+  let active=sessionInput(db,waiting,'running',sessionProgress('running',10,21,100,101,101),{handoffs:[h]});
+  let done=sessionInput(db,active,'finished',sessionProgress('settled',10,26,100,null,101),{handoffs:[h,{turn:101,text:'Actual native answer'}]});
+  assert.deepEqual(done.nativeWaitHistory,canonical); assert.equal(done.handoffs.length,2);
+  const reopened=sessionInput(db,done,'running',sessionProgress('running',27,28,102,102,102),{reopen:true});
+  for(const f of ['id','turn','prompt','submittedAt','sessionId','actualModelSelection','modelSelection'])
+    assert.deepEqual(reopened.execution[f],original[f]);
+  assert.deepEqual(reopened.nativeWaitHistory,canonical);assert.deepEqual(reopened.handoffs,done.handoffs);
+  db.close(); assert.deepEqual(open().list('w'),[reopened]);
+});
+test('official manual input mirror is read-only, exact per native message ID/session, ordered by journal timestamps and never used for dispatch', t=>{
+  const {db,open}=setup(t);
+  const draft=db.create('w',{title:'Original task',sessionId:'source'}, {sessionId:'source',baselineSeq:8,baselineAt:1000});
+  const m={messageId:'native-real-id',turn:3,text:'  Actual native input  \n',at:'2026-08-01T00:00:01.000Z',truncated:false};
+  const running=sessionInput(db,draft,'running',sessionProgress('running',9,12,3,3,3),{reopen:true,userMessages:[m]});
+  assert.equal(running.comments.length,1);
+  const c=running.comments[0];
+  assert.equal(c.kind,'session-user');assert.equal(c.text,m.text);assert.equal(c.messageId,m.messageId);
+  assert.equal(c.at,m.at);assert.equal(c.sessionId,'source');assert.equal(c.turn,3);
+  assert.deepEqual(sessionInput(db,running,'running',sessionProgress('running',9,15,3,3,3),{userMessages:[m]}),running);
+  blocked(409,()=>sessionInput(db,running,'running',sessionProgress('running',9,15,3,3,3),{userMessages:[{...m,text:'fake'}]}));
+  blocked(409,()=>sessionInput(db,running,'running',sessionProgress('running',9,15,3,3,3),{userMessages:[{...m,messageId:'historic',turn:2}]}));
+  blocked(400,()=>sessionInput(db,running,'running',sessionProgress('running',9,15,3,3,3),{userMessages:[{...m,at:'unparseable'}]}));
+  const actualAnswerAt='2026-08-01T00:00:04.000Z';
+  const h={turn:3,text:'Actual final response',at:actualAnswerAt};
+  const review=sessionInput(db,running,'finished',sessionProgress('settled',9,17,3,null,3),{handoffs:[h],userMessages:[m]});
+  assert.equal(review.handoffs[0].at,actualAnswerAt);assert.equal(review.comments.length,1);
+  const rework=db.beginRework('w',review.id,{version:review.version,feedback:'Explicit board feedback'});
+  assert.equal(rework.comments.length,2);assert.deepEqual(rework.comments[0],c);
+  assert.equal(rework.execution.prompt,'Explicit board feedback');assert.equal(rework.comments[1].kind,'rework');
+  const [meta]=db.linkedCards('w','source');
+  assert.equal(meta.title,'Original task');assert.deepEqual(meta.reworkAttemptIds,[rework.execution.id]);
+  assert.equal(Object.hasOwn(meta,'comments'),false);
+  db.close();assert.deepEqual(open().list('w'),[rework]);
+});
+test('shared epoch baseline persists silently for all legacy rows and rejects stale adoption after inactive duplicate removal',t=>{
+  const {db,dir,open}=setup(t);
+  const first=db.create('w',{title:'Original',sessionId:'s'},{sessionId:'s',baselineSeq:3,baselineAt:1000});
+  const second=legacyLink(dir,db.create('else',{title:'Legacy duplicate'}),'s');
+  const notifications=[];db.subscribeChanges(()=>notifications.push(1));
+  assert.equal(db.recordSharedBaseline('s',20,2000),true);
+  assert.equal(db.recordSharedBaseline('s',19,3000),true);
+  for(const [wid,c] of [['w',first],['else',second]]){
+    const stored=db.list(wid)[0];
+    assert.equal(stored.version,c.version);assert.equal(stored.updatedAt,c.updatedAt);
+    assert.deepEqual(stored.history,c.history);assert.deepEqual(stored.sessionTrack,{sessionId:'s',baselineSeq:20,baselineAt:2000,sharedCutoff:true});
+  }
+  assert.deepEqual(notifications,[]);
+  db.remove('else',second.id,{version:second.version});
+  assert.equal(db.recordSharedBaseline('s',25,4000),false);
+  assert.equal(db.sessionLinkUnique('w',first.id,'s'),true);
+  blocked(409,()=>sessionInput(db,first,'running',sessionProgress('running',19,22,1,1,1),{reopen:true}));
+  const started=sessionInput(db,first,'running',sessionProgress('running',21,25,2,2,2),{reopen:true});
+  assert.equal(started.status,'doing');assert.equal(started.execution.kind,'observed');
+  assert.equal(started.sessionTrack.baselineSeq,20);assert.equal(started.sessionTrack.sharedCutoff,true);
+  const active=sessionInput(db,started,'running',sessionProgress('running',21,27,2,2,2));
+  assert.equal(active.sessionTrack.sharedCutoff,true);
+  const settled=sessionInput(db,active,'finished',sessionProgress('settled',21,29,2,null,2));
+  assert.equal(settled.sessionTrack.baselineSeq,29);assert.equal(settled.sessionTrack.sharedCutoff,undefined);
+  db.close();assert.deepEqual(open().list('w'),[settled]);
+});
+test('trusted legacy false-review recovery needs matching old root and cannot override shared baseline or approval', t=>{
+  const {db,dir}=setup(t);
+  let old=nativeTask(db,100);
+  old=phase(db,old,'finished');
+  old=db.applySessionProgress('w',old.id,old.version,{sessionId:old.sessionId,baselineCursor:90,baselineAt:1000});
+  const q={callId:'call-id-1',turn:100,state:'continued',items:questionItems};
+  const wait=sessionProgress('continued',20,91,100,null,100,[q]);
+  const same={reopen:true,accepted:true,rootTurn:100};
+  blocked(409,()=>sessionInput(db,old,'waiting',wait,same));
+  blocked(409,()=>sessionInput(db,old,'waiting',wait,{...same,legacyRecovery:true,rootTurn:101}));
+  const legacyDup=legacyLink(dir,db.create('old',{title:'Legacy duplicate'}),old.sessionId);
+  db.recordSharedBaseline(old.sessionId,90,1100);
+  db.remove('old',legacyDup.id,{version:legacyDup.version});
+  blocked(409,()=>sessionInput(db,old,'waiting',wait,{...same,legacyRecovery:true}));
+  let recoverable=nativeTask(db,100,'w','unique-alt');
+  recoverable=phase(db,recoverable,'finished');
+  recoverable=db.applySessionProgress('w',recoverable.id,recoverable.version,{sessionId:recoverable.sessionId,baselineCursor:90,baselineAt:1000});
+  const recovery=sessionInput(db,recoverable,'waiting',wait,{...same,legacyRecovery:true});
+  assert.equal(recovery.status,'doing');assert.equal(recovery.execution.id,recoverable.execution.id);
+  assert.equal(recovery.execution.turn,100);assert.deepEqual(recovery.execution.sessionProgress.questions,[q]);
+});
+test('legacy human reopening preserves old approval until real new native work or explicit feedback; old root cannot replay',t=>{
+  const {db,dir}=setup(t);
+  let done=nativeTask(db,100,'w','done-with-legacy-root');
+  done=phase(db,done,'finished');
+  done=db.update('w',done.id,{version:done.version,checklist:[{text:'Review final output',done:true}]});
+  done=move(db,done,'done');
+  const oldId=done.execution.id,original=done.execution;
+  let todo=move(db,done,'todo');
+  assert.equal(todo.checklist[0].done,true);
+  assert.deepEqual(todo.execution,original);
+  todo=db.applySessionProgress('w',todo.id,todo.version,{sessionId:todo.sessionId,baselineCursor:80,baselineAt:Date.now()});
+  blocked(409,()=>sessionInput(db,todo,'running',sessionProgress('running',40,82,100,100,100),{reopen:true,accepted:true,rootTurn:100}));
+  blocked(409,()=>sessionInput(db,todo,'waiting',sessionProgress('continued',40,82,100,null,100,[{callId:'prior-q',turn:100,state:'continued'}]),
+    {reopen:true,legacyRecovery:true,accepted:true,rootTurn:100}));
+  assert.equal(db.list('w')[0].status,'todo');
+  assert.equal(db.list('w')[0].checklist[0].done,true);
+  const resumed=sessionInput(db,todo,'running',sessionProgress('running',81,83,101,101,101),{reopen:true});
+  assert.equal(resumed.status,'doing');assert.equal(resumed.checklist[0].done,false);
+  assert.equal(resumed.execution.id,oldId);assert.equal(resumed.execution.turn,100);
+  const review=sessionInput(db,resumed,'finished',sessionProgress('settled',81,84,101,null,101));
+  const checked=db.update('w',review.id,{version:review.version,checklist:[{text:'Review final output',done:true}]});
+  const approved=move(db,checked,'done'), reopened=move(db,approved,'todo');
+  assert.deepEqual(sessionInput(db,reopened,'finished',sessionProgress('settled',81,84,101,null,101)),reopened);
+  assert.equal(reopened.checklist[0].done,true);
+  const rework=db.beginRework('w',reopened.id,{version:reopened.version,feedback:'New explicit feedback'});
+  assert.equal(rework.checklist[0].done,false);assert.equal(rework.execution.prompt,'New explicit feedback');
+  assert.notEqual(rework.execution.id,oldId);assert.equal(rework.sessionId,done.sessionId);
+  assert.match(rework.history.at(-1).text,/上次验收已勾选第 1 项/);
+  assert.ok(rework.history.some(x=>x.text.includes('人工验收通过')));
+  // Earlier releases sometimes left status=doing with a finished execution
+  // after reopening. Opening a new conversation turn must also clear those
+  // old checks. Simulate that old persisted row, not a new status bypass.
+  let old=nativeTask(db,100,'w','historic-doing');
+  old=phase(db,old,'finished');
+  old=db.update('w',old.id,{version:old.version,checklist:[{text:'Review final output',done:true}]});
+  old=move(db,move(db,old,'done'),'todo');
+  old=db.applySessionProgress('w',old.id,old.version,{sessionId:old.sessionId,baselineCursor:70});
+  const raw=new DatabaseSync(join(dir,'board.sqlite'));
+  try{
+    const stored=JSON.parse(raw.prepare('SELECT body FROM board_cards WHERE id=?').get(old.id).body);
+    stored.status='doing';raw.prepare('UPDATE board_cards SET body=? WHERE id=?').run(JSON.stringify(stored),old.id);
+  }finally{raw.close();}
+  old=db.list('w').find(c=>c.id===old.id);
+  blocked(409,()=>sessionInput(db,old,'running',sessionProgress('running',65,75,100,100,100)));
+  const newer=sessionInput(db,old,'running',sessionProgress('running',71,74,102,102,102));
+  assert.equal(newer.checklist[0].done,false);assert.equal(newer.execution.id,old.execution.id);
+  assert.ok(newer.history.some(x=>x.text.includes('人工验收通过')));
+});
+test('legacy shared session cards cannot change task status through manual PATCH or legacy agent review; passive edits and safe unlink/delete remain', t=>{
+  const {db,dir}=setup(t);
+  const primary=db.create('w',{title:'Primary',sessionId:'legacy-shared'});
+  let doing=move(db,db.create('w',{title:'Legacy doing'}),'doing');
+  let review=move(db,move(db,db.create('w',{title:'Legacy review'}),'doing'),'review');
+  let done=move(db,move(db,move(db,db.create('w',{title:'Legacy done'}),'doing'),'review'),'done');
+  doing=legacyLink(dir,doing,'legacy-shared');review=legacyLink(dir,review,'legacy-shared');
+  done=legacyLink(dir,done,'legacy-shared');
+  for(const [card,target] of [[primary,'doing'],[doing,'review'],[review,'done'],[done,'todo']]){
+    assert.deepEqual(move(db,card,card.status),card);
+    blocked(409,()=>move(db,card,target));
+    assert.deepEqual(db.list('w').find(c=>c.id===card.id),card);
+  }
+  blocked(409,()=>db.submitForReview('w',doing.id,{version:doing.version}));
+  blocked(409,()=>db.update('w',review.id,{version:review.version,sessionId:null,status:'done'}));
+  const edit=db.update('w',review.id,{version:review.version,title:'Harmless edit'});
+  assert.equal(edit.title,'Harmless edit');assert.equal(edit.status,'review');
+  const detached=db.update('w',edit.id,{version:edit.version,sessionId:null});
+  assert.equal(detached.sessionId,null);assert.equal(move(db,detached,'done').status,'done');
+  assert.deepEqual(db.remove('w',done.id,{version:done.version}),{});
 });

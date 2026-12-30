@@ -124,3 +124,7 @@ dsh-session-query 被动事件读取用于真实核验，PTC 事件 tool/ptc-dis
 - [Session fork](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-rc.2/packages/core/session/src/fork.ts) 明确继承源日志前缀；使用官方 `inheritedEventCount` 排除此段。仅统计归属该保留会话本身的实际消耗。
 - [官方 sessionData 状态注册、只读打开](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-rc.2/packages/core/session-data/src/data.ts) 与 [持久化 snapshot/revision 合同](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-rc.2/packages/core/session-persistence/src/index.ts)；当前挂载 persistence.list/stat + sessions.list 合并唯一身份，使用官方只读 data.open 的数值投影，继承切点与 revision 对照，不直接扫描其他文件、不激活 Agent。会话库数字缓存不保留或传输正文，不能提供完整账号账单。
 - 基于官方 `assistant/message`、`assistant/attempt` 与 retry 生命周期、独立 `compaction/summary` 已记录用量事件，承认无有效报告或未记录的附带请求不可确知。
+
+## v1.0.22 以唯一原生会话为任务归属
+
+核对[官方 rc.2 源码标签](https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.4.0-rc.2)与 rc.1/rc.2 已安装 npm 包的 @deepseek-ai/dsh-api-session-controller 原生 state / queue / pendingInput / cursor、agent-loop/Session durable events、user-question projection。早期误报经真实宿主复现：@deepseek-ai/dsh-repeat-tool-reminder 与 PTC 图片附带上下文经 next-step 入队领取，旧插件误判非看板请求。按用户后续明确要求，一张卡只绑定一个真实主会话，卡片状态跟踪该会话的真实整体执行，不以同一请求的排他性为条件。请求 UUID 仍用于派发幂等；原会话独立只读同步不因此发送任何模型请求。共享历史保守基线、不串卡；仅证据充分的旧误报恢复。原生实际等待、真实结束和可见交接基于官方日志，不按自然语言猜测。

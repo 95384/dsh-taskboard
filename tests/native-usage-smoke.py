@@ -140,7 +140,7 @@ def run(old,new=None):
                         try:verify_subagent(q,base,log,evidence,None)
                         finally:c.close()
                     return
-                assert v(new)=='1.0.21'
+                assert v(new) in ('1.0.21','1.0.22')
                 # Actual new version is installed into the same isolated profile.
                 u.cli_cmd(cli,ws,env,'plugin','--profile',u.PROFILE,'remove','dsh-taskboard')
                 u.cli_cmd(cli,ws,env,'plugin','--profile',u.PROFILE,'add',str(new))

@@ -84,6 +84,28 @@ function sessionRows(ctx,w){
   const archived=new Set(ctx.workspaceRegistry.archivedSessionIds);
   return w.getSessionHeaders().filter(h=>h.origin!=='subagent'&&!archived.has(h.id)).map(h=>({id:h.id,title:titleOf(ctx,h)}));
 }
+function sessionBindings(store){
+  const bySession=new Map();
+  for(const card of store.linkedCards()){
+    const list=bySession.get(card.sessionId)??[];
+    list.push(card);bySession.set(card.sessionId,list);
+  }
+  return bySession;
+}
+function bindingDetails(bySession,id){
+  const rows=bySession.get(id)??[];
+  return {boundCardId:rows.length===1?rows[0].id:null,boundCardTitle:rows.length===1?rows[0].title:null,
+    boundCount:rows.length,sessionShared:rows.length>1};
+}
+async function sessionBaseline(ctx,id){
+  if(!id)return undefined;
+  try{
+    const state=await ctx.sessionController?.state?.({sessionId:id},AbortSignal.timeout(5000));
+    if(Number.isSafeInteger(state?.cursor)&&state.cursor>=-1)
+      return {sessionId:id,baselineSeq:state.cursor,baselineAt:Date.now()};
+  }catch{/* the first read establishes a conservative baseline */}
+  return undefined;
+}
 export function linkedEvent(_store,_workspaceId,_sessionId,_event){
   // Legacy cards without an exact submitted request/turn cannot identify
   // whether a native conversation completion is for this card, a pending
@@ -163,7 +185,8 @@ export function boardHandler(ctx,store,execution=new BoardExecution(ctx,store),w
         const projects=ctx.workspaceRegistry.list(), workspaces=projects.map(w=>({id:w.id,title:w.title}));
         const byWorkspace=new Map(workspaces.map(w=>[w.id,w]));
         const scoped=wid?[workspaceOf(ctx,wid)]:projects;
-        const sessions=scoped.flatMap(w=>sessionRows(ctx,w).map(session=>({...session,workspaceId:w.id})));
+        const bindings=sessionBindings(store);
+        const sessions=scoped.flatMap(w=>sessionRows(ctx,w).map(session=>({...session,...bindingDetails(bindings,session.id),workspaceId:w.id})));
         const known=u.searchParams.get('known');
         if(known&&/^[0-9a-f]{64}$/.test(known)){
           const compact=stateRevision(wid,workspaces,sessions,store.revisionRows(wid||undefined));
@@ -171,7 +194,7 @@ export function boardHandler(ctx,store,execution=new BoardExecution(ctx,store),w
         }
         const cards=(wid?store.list(wid):store.listAll()).map(card=>{
           const workspaceId=wid||card.workspaceId,w=byWorkspace.get(workspaceId);
-          return {...card,workspaceId,workspaceTitle:w?.title??('已移除的工作区 · '+String(workspaceId).slice(0,12)),workspaceAvailable:Boolean(w)};
+          return {...card,workspaceId,workspaceTitle:w?.title??('已移除的工作区 · '+String(workspaceId).slice(0,12)),workspaceAvailable:Boolean(w),sessionShared:!!card.sessionId&&(bindings.get(card.sessionId)?.length??0)>1};
         });
         // Recompute from the actual returned snapshot: an external SQLite
         // writer may have committed between the compact read and list().
@@ -181,7 +204,8 @@ export function boardHandler(ctx,store,execution=new BoardExecution(ctx,store),w
       const projects=ctx.workspaceRegistry.list(), byWorkspace=new Map(projects.map(w=>[w.id,w]));
       const decorate=(card,workspaceId=card.workspaceId)=>{
         const w=byWorkspace.get(workspaceId);
-        return {...card,workspaceId,workspaceTitle:w?.title??('已移除的工作区 · '+String(workspaceId).slice(0,12)),workspaceAvailable:Boolean(w)};
+        return {...card,workspaceId,workspaceTitle:w?.title??('已移除的工作区 · '+String(workspaceId).slice(0,12)),workspaceAvailable:Boolean(w),
+          sessionShared:!!card.sessionId&&!store.sessionLinkUnique(workspaceId,card.id,card.sessionId)};
       };
       const detail=/^\/studio-taskboard-api\/cards\/([\w-]+)\/detail$/.exec(p);
       if(detail&&req.method==='GET'){
@@ -207,7 +231,10 @@ export function boardHandler(ctx,store,execution=new BoardExecution(ctx,store),w
         return json(res,200,decorate(card,w.id));
       }
       if(body.sessionId!=null&&!sessionRows(ctx,w).some(s=>s.id===body.sessionId))throw error(400,'关联的会话不属于当前工作区，或已归档。');
-      if(p==='/studio-taskboard-api/cards'&&req.method==='POST')return json(res,201,decorate(store.create(w.id,body),w.id));
+      if(p==='/studio-taskboard-api/cards'&&req.method==='POST'){
+        const track=await sessionBaseline(ctx,body.sessionId);
+        return json(res,201,decorate(store.create(w.id,body,track),w.id));
+      }
       const m=/^\/studio-taskboard-api\/cards\/([\w-]+)$/.exec(p);
       if(!m)throw error(404,'未找到该接口');
       if(req.method==='PATCH'){
@@ -215,7 +242,11 @@ export function boardHandler(ctx,store,execution=new BoardExecution(ctx,store),w
         // continued question is found, its CAS changes the version, so the
         // stale owner's approval cannot skip unresolved work.
         if(body.status==='done'&&typeof execution.refreshReview==='function')await execution.refreshReview(w.id,m[1]);
-        return json(res,200,decorate(store.update(w.id,m[1],body),w.id));
+        const current=store.list(w.id).find(c=>c.id===m[1]);
+        if(current&&Object.hasOwn(body,'sessionId')&&body.sessionId!==current.sessionId&&typeof execution.verifySharedIdle==='function')
+          await execution.verifySharedIdle({...current,workspaceId:w.id});
+        const track=Object.hasOwn(body,'sessionId')&&body.sessionId!==current?.sessionId?await sessionBaseline(ctx,body.sessionId):undefined;
+        return json(res,200,decorate(store.update(w.id,m[1],body,track),w.id));
       }
       if(req.method==='DELETE')return json(res,200,await execution.deleteTask(w.id,m[1],body));
       throw error(405,'不支持此操作');
@@ -294,6 +325,7 @@ export async function apply(ctx){
   ctx.on('session/disposed',()=>usage.noteLifecycle(),{global:true});
   ctx.on('agent/inbox/claimed',payload=>{try{execution.onClaim(payload);}catch{}},{global:true});
   ctx.on('agent/inbox/discarded',payload=>{try{execution.onDiscard(payload);}catch{}},{global:true});
+  ctx.on('agent/status',payload=>{try{execution.onAgentStatus(payload);}catch{}},{global:true});
   ctx.on('agent/paused',payload=>{try{execution.onPause(payload);}catch{}},{global:true});
   ctx.on('agent/resumed',payload=>{try{execution.onResume(payload);}catch{}},{global:true});
   ctx.tools.register(defineTool({name:'studio_my_cards',host:'independent',description:'Read task cards explicitly linked to your current DSH session. Does not list other sessions or workspaces.',parameters:{},output,isConcurrencySafe:()=>true,execute:async(_args,exec)=>{
