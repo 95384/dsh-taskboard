@@ -186,6 +186,34 @@ dialog::backdrop{background:#12191370}#editor{width:min(600px,calc(100vw - 28px)
 .agent-markdown hr{border:0;border-top:1px solid var(--line);margin:10px 0}
 .agent-markdown a{color:var(--accent);text-decoration:underline;text-underline-offset:2px;overflow-wrap:anywhere}
 .agent-markdown .markdown-link-inert,.agent-markdown .markdown-image-placeholder{color:var(--muted);overflow-wrap:anywhere}
+/* Verified local handoff media. Chat continues to use the detail's sole
+   vertical viewport; the separate viewer fits the whole image to the window. */
+.handoff-status{display:flex;align-items:center;gap:8px;justify-content:space-between;color:var(--muted);font-size:12px;overflow-wrap:anywhere;margin:5px 0}
+.handoff-status .plain{flex:none;white-space:nowrap}
+.handoff-text-block{min-width:0}
+.handoff-text-block+.handoff-text-block{margin-top:7px}
+.handoff-image{display:block;max-width:100%;min-width:0;margin:7px 0}
+.handoff-image-button{display:block;max-width:100%;min-width:0;padding:3px;border:1px solid var(--line);border-radius:7px;background:var(--paper);text-align:center;color:var(--muted)}
+.handoff-image-button:not(:disabled){cursor:zoom-in}
+.handoff-image-button:disabled{opacity:1}
+.handoff-image-button img{display:block;width:auto;height:auto;max-width:100%;max-height:min(360px,55dvh);object-fit:contain;border-radius:4px}
+.handoff-resource-fallback{display:inline-flex;align-items:baseline;flex-wrap:wrap;gap:5px;color:var(--muted);font-size:12px;overflow-wrap:anywhere}
+.handoff-resource-fallback .plain{font-size:12px;padding:0 2px}
+.handoff-file{display:flex;flex-wrap:wrap;align-items:center;gap:7px;max-width:100%;padding:9px;margin:7px 0;border:1px solid var(--line);border-radius:7px;background:var(--paper);white-space:normal}
+.handoff-file-info{flex:1 1 150px;min-width:0;overflow-wrap:anywhere}
+.handoff-file-info strong{display:block}
+.handoff-file-info span{display:block;font-size:12px;color:var(--muted)}
+.handoff-file-actions{display:flex;gap:5px;flex-wrap:wrap;align-items:center}
+.handoff-file-actions .secondary{white-space:nowrap;min-height:28px;padding:4px 8px;font-size:12px}
+.handoff-resource-link{display:inline;background:none;color:var(--accent);border:0;padding:0;text-decoration:underline;text-underline-offset:2px;overflow-wrap:anywhere;text-align:inherit;font-weight:inherit}
+#handoff-preview{width:min(1050px,calc(100vw - 24px));max-height:calc(100dvh - 24px);overflow:hidden}
+#handoff-preview[open]{display:flex;flex-direction:column}
+.handoff-preview-head{display:flex;justify-content:space-between;gap:10px;align-items:center;padding:9px 13px;border-bottom:1px solid var(--line);flex:none}
+.handoff-preview-head h3{min-width:0;overflow-wrap:anywhere;font-size:14px}
+.handoff-preview-head .icon-btn{flex:none}
+.handoff-preview-body{display:grid;place-items:center;min-height:0;min-width:0;padding:8px;flex:1 1 auto}
+#handoff-preview-image{display:block;object-fit:contain;max-width:100%;max-height:calc(100dvh - 112px);width:auto;height:auto}
+
 
 .card-prompt{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:anywhere;white-space:pre-wrap;font-size:12px;color:var(--muted);line-height:1.6}
 

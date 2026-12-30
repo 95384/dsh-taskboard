@@ -202,6 +202,7 @@ async function api(path, method = 'GET', body, workspaceId, readOptions) {
   const opts = {method, credentials:'same-origin', cache:'no-store'};
   if(readOptions?.signal)opts.signal=readOptions.signal;
   if(readOptions?.analytics===true&&path==='analytics'&&method==='GET')opts.headers={'X-Board-Analytics':'local'};
+  if(readOptions?.handoff===true&&method==='GET'){opts.headers={'X-Board-Handoff':'local'};opts.redirect='error';}
   if(readOptions?.known)url.searchParams.set('known',readOptions.known);
   if (body !== undefined) {
     opts.headers = {'Content-Type':'application/json','X-Board-Request':'local'};
@@ -771,11 +772,11 @@ function ensureWatch(delay=0) {
 }
 function resumeLive() {
   if(!visiblePage())return;
-  scheduleSync(0);ensureWatch();usageMeter.resume();analyticsPanel.resume();
+  scheduleSync(0);ensureWatch();usageMeter.resume();analyticsPanel.resume();resumeHandoffs();
 }
 function pauseLive() {
   if(syncTimer!==null)clearTimeout(syncTimer);
-  syncTimer=null;syncDue=Infinity;stopWatch();abandonBackgroundRead();usageMeter.pause();analyticsPanel.pause();
+  syncTimer=null;syncDue=Infinity;stopWatch();abandonBackgroundRead();usageMeter.pause();analyticsPanel.pause();pauseHandoffs();
 }
 function stateDate(value, full = false) {
   if (!value) return '';
@@ -1183,7 +1184,7 @@ function deletionNotice(intent, text) {
 function completeDeletion(intent) {
   if(el('editor').open&&sameCard(current,intent.card))el('editor').close();
   if(el('detail').open&&sameCard(detailRef,intent.card)) {
-    el('detail').close();detailRef=null;detailSignature='';el('detail-feedback').value='';
+    closeHandoffView();el('detail').close();detailRef=null;detailSignature='';el('detail-feedback').value='';
   }
   notify('已确认任务删除。本次未删除会话。');
   if(!el('editor').open&&!el('detail').open&&!el('confirm').open)el('new').focus();
@@ -1317,7 +1318,7 @@ function renderDetailContent() {
     el('detail-sections').hidden=true; el('detail-edit').hidden=true;
     el('detail-open-session').hidden=true; el('detail-execute').hidden=true;el('detail-delete').hidden=true;
     notice('detail-deletion-status');renderNativeWait(null,false);
-    detailSignature=''; controlDetail(); return;
+    closeHandoffView();detailSignature=''; controlDetail(); return;
   }
   el('detail-missing').hidden=true; el('detail-sections').hidden=false;
   const permitted=editable(c), phase=c.execution?.phase, eligible=canRework(c), act=executionAction(c);
@@ -1365,7 +1366,7 @@ function renderDetailContent() {
 }
 function openDetail(c) {
   if (changing||loading||!loaded||el('detail').open||el('editor').open) return;
-  detailRef={id:c.id,workspaceId:c.workspaceId};detailSignature='';
+  closeHandoffView();detailRef={id:c.id,workspaceId:c.workspaceId};detailSignature='';
   el('detail-feedback').value=''; el('execution-records').open=false;
   notice('detail-error'); notice('detail-action-status');
   el('detail').showModal();renderDetail();el('detail-close').focus({preventScroll:true});detailScroller().scrollTop=0;
@@ -1392,7 +1393,7 @@ async function closeDetail(action) {
   if(changing)return;
   if(detailDraft()&&!(await ask('放弃未保存的记录？','修改意见尚未发送。','放弃并继续')))return;
   const ref=detailRef;
-  el('detail').close();detailRef=null;detailSignature='';
+  closeHandoffView();el('detail').close();detailRef=null;detailSignature='';
   if(typeof action==='function')action();
   else if(ref)titleFocus(ref.id,ref.workspaceId);
 }
@@ -1402,31 +1403,387 @@ el('detail-edit').addEventListener('click',()=>{const c=detailCard();if(editable
 el('detail-delete').addEventListener('click',()=>void deleteCard(detailCard()));
 el('detail-execute').addEventListener('click',()=>{const c=detailCard();if(c)execute(c);});
 el('detail-open-session').addEventListener('click',()=>{const c=detailCard();if(c)void closeDetail(()=>sendOpen(c));});
-// Actual exchange only; old annotation/audit history remains separate and unchanged.
+// Owner-local, read-only full handoffs. The global state remains the small,
+// durable audit mirror; only the currently open task asks for official content.
+// Do not replace a legacy excerpt until every page in one snapshot is received.
+let handoffView=null,detailMessagesSignature='',previewFocus=null,previewAsset=null;
+const resourceId=id=>typeof id==='string'&&/^[a-f0-9]{32}$/.test(id);
+const handoffInt=n=>Number.isSafeInteger(n)&&n>=0;
+const mediaTypes=new Set(['image/png','image/jpeg','image/webp','image/gif']);
+const handoffEligible=c=>!!c&&!!c.sessionId&&editable(c)&&!shared(c)&&!deleting(c)&&scopedSessions(c.workspaceId).some(s=>s.id===c.sessionId);
+const handoffHasEvidence=c=>!!c?.handoffs?.length||c?.execution?.phase==='finished'||handoffInt(scopedProgress(c)?.lastTurn);
+const viewLive=v=>!!v&&handoffView===v&&el('detail').open&&handoffEligible(detailCard())&&cardKey(detailCard())===v.key&&detailCard().sessionId===v.sessionId;
+function setHandoffStatus(text='',retry=false){
+  notice('detail-handoff-note',text);el('detail-handoff-status').hidden=!text;
+  el('detail-handoff-retry').hidden=!retry;
+}
+function dropAsset(view,id,entry){
+  if(view.assets.get(id)===entry)view.assets.delete(id);
+  view.assetBytes-=entry.size;entry.size=0;
+  entry.controller.abort();
+  if(entry.url){URL.revokeObjectURL(entry.url);entry.url=null;}
+}
+function discardAssets(view,keep=new Set()){
+  for(const [id,entry] of view.assets)if(!keep.has(id))dropAsset(view,id,entry);
+}
+function assetLimit(){const error=new Error('图片预览资源已达到上限');error.name='HandoffAssetLimit';return error;}
+function acquireImageSlot(view,signal){
+  if(signal.aborted)return Promise.reject(new DOMException('Aborted','AbortError'));
+  if(view.reading<4){view.reading++;return Promise.resolve();}
+  return new Promise((resolve,reject)=>{
+    const ready=()=>{signal.removeEventListener('abort',abort);view.reading++;resolve();};
+    const abort=()=>{const index=view.waiters.indexOf(ready);if(index>=0)view.waiters.splice(index,1);reject(new DOMException('Aborted','AbortError'));};
+    view.waiters.push(ready);signal.addEventListener('abort',abort,{once:true});
+  });
+}
+function releaseImageSlot(view){view.reading--;if(view.waiters.length&&view.reading<4)view.waiters.shift()();}
+const resourceGap=value=>value===true||Number.isSafeInteger(value)&&value>0||Array.isArray(value)&&value.length>0;
+function closeHandoffView(){
+  const view=handoffView;handoffView=null;detailMessagesSignature='';
+  if(el('handoff-preview').open)el('handoff-preview').close();
+  clearImagePreview();
+  if(view){view.controller?.abort();clearTimeout(view.retry);discardAssets(view);}
+  setHandoffStatus();
+}
+function pauseHandoffs(){
+  const view=handoffView;
+  if(view?.controller){view.controller.abort();view.controller=null;view.requestKey=null;}
+  if(view){clearTimeout(view.retry);view.retry=null;}
+  // No in-flight image read is required while an iframe is hidden; leave
+  // already-decoded object URLs alive until the detail actually closes.
+  for(const [id,entry] of view?.assets||[])if(!entry.url){entry.paused=true;dropAsset(view,id,entry);}
+}
+function resumeHandoffs(){
+  if(!visiblePage()||!el('detail').open)return;
+  const c=detailCard();if(c){syncHandoffs(c);for(const image of el('detail-messages').querySelectorAll('.handoff-image-button[data-pending=true]'))image.dispatchEvent(new Event('handoff-retry-image'));}
+}
+function handoffRequestKey(c){
+  return JSON.stringify([c.version,c.sessionId,c.handoffs?.map(h=>[h.turn,h.attemptId,h.truncated]),c.execution?.phase,scopedProgress(c)?.lastTurn]);
+}
+function cleanResource(raw){
+  if(!raw||!resourceId(raw.id)||!['file','image'].includes(raw.kind))return null;
+  return {id:raw.id,kind:raw.kind,name:typeof raw.name==='string'?raw.name:'',description:typeof raw.description==='string'?raw.description:'',
+    preview:raw.preview===true,openable:raw.openable!==false,...(typeof raw.target==='string'?{target:raw.target}:{})};
+}
+function appendProjectionRow(blocks,raw){
+  if(!raw||raw.role!=='assistant'||!['text','image','file'].includes(raw.kind)||!handoffInt(raw.turn)||!handoffInt(raw.seq)||!handoffInt(raw.blockIndex))
+    throw new Error('无效的原会话交接记录');
+  const key=raw.seq+':'+raw.blockIndex,prior=blocks.get(key);
+  const next=prior||{kind:raw.kind,turn:raw.turn,seq:raw.seq,blockIndex:raw.blockIndex,at:raw.at,attemptId:raw.attemptId,
+    interrupted:raw.interrupted===true,resources:[],text:'',done:false};
+  next.resourcesUnavailable=next.resourcesUnavailable||resourceGap(raw.resourcesUnavailable);
+  if(next.kind!==raw.kind||next.turn!==raw.turn||next.done)throw new Error('交接记录分页重复或不一致');
+  if(raw.kind==='text'){
+    if(typeof raw.text!=='string'||!handoffInt(raw.offset)||raw.offset!==next.text.length||typeof raw.done!=='boolean')
+      throw new Error('交接记录文字分页不连续');
+    next.text+=raw.text;next.done=raw.done;
+    for(const item of Array.isArray(raw.resources)?raw.resources:[]){
+      const clean=cleanResource(item);
+      if(clean&&typeof clean.target==='string'&&!next.resources.some(x=>x.target===clean.target&&x.id===clean.id&&x.kind===clean.kind))next.resources.push(clean);
+    }
+  }else{
+    next.resource=cleanResource(raw);
+    next.name=typeof raw.name==='string'?raw.name:'';
+    next.description=typeof raw.description==='string'?raw.description:'';
+    next.done=true;
+  }
+  blocks.set(key,next);
+}
+async function readHandoffProjection(view,c,controller){
+  let cursor=0,snapshot=null,throughSeq=null,partial=false,blocks=new Map(),coveredTurns=new Set();
+  do{
+    const params=new URLSearchParams({cursor:String(cursor)});
+    if(snapshot!==null){params.set('snapshot',snapshot);params.set('throughSeq',String(throughSeq));}
+    const page=await api(cardPath(c)+'/handoffs?'+params,'GET',undefined,c.workspaceId,{handoff:true,signal:controller.signal});
+    if(!viewLive(view)||controller.signal.aborted)throw new Error('交接读取已取消');
+    if(!page||typeof page.snapshot!=='string'||!page.snapshot||page.snapshot.length>512||!Number.isSafeInteger(page.throughSeq)||
+      !Array.isArray(page.rows)||!Array.isArray(page.coveredTurns)||page.coveredTurns.some(n=>!handoffInt(n))||typeof page.partial!=='boolean'||
+      page.nextCursor!==null&&(!handoffInt(page.nextCursor)||page.nextCursor<=cursor)||
+      snapshot!==null&&(snapshot!==page.snapshot||throughSeq!==page.throughSeq))throw new Error('原会话交接分页已变更');
+    snapshot=page.snapshot;throughSeq=page.throughSeq;partial||=page.partial||resourceGap(page.resourcesUnavailable);
+    for(const row of page.rows)appendProjectionRow(blocks,row);
+    for(const turn of page.coveredTurns)coveredTurns.add(turn);
+    cursor=page.nextCursor;
+  }while(cursor!==null);
+  const rows=[...blocks.values()].sort((a,b)=>a.turn-b.turn||a.seq-b.seq||a.blockIndex-b.blockIndex);
+  if(rows.some(row=>!row.done||row.seq>throughSeq||!coveredTurns.has(row.turn)))throw new Error('原会话交接记录尚不完整');
+  return {snapshot,throughSeq,rows,coveredTurns,partial:partial||rows.some(row=>row.resourcesUnavailable)};
+}
+function syncHandoffs(c,force=false){
+  if(!el('detail').open||!handoffEligible(c)){
+    if(handoffView)closeHandoffView();
+    return;
+  }
+  if(!handoffHasEvidence(c))return;
+  const key=cardKey(c);
+  if(handoffView&&(handoffView.key!==key||handoffView.sessionId!==c.sessionId))closeHandoffView();
+  const view=(handoffView||={key,sessionId:c.sessionId,requestKey:null,controller:null,retry:null,projection:null,revision:0,assets:new Map(),assetBytes:0,reading:0,waiters:[]});
+  if(!visiblePage())return;
+  const requestKey=handoffRequestKey(c);
+  if(!force&&view.requestKey===requestKey)return;
+  clearTimeout(view.retry);view.controller?.abort();view.requestKey=requestKey;
+  const controller=view.controller=new AbortController();
+  const timeout=setTimeout(()=>controller.abort(),45000);
+  void readHandoffProjection(view,c,controller).then(projection=>{
+    if(!viewLive(view)||view.controller!==controller||controller.signal.aborted)return;
+    view.projection=projection;view.revision++;
+    const ids=new Set();
+    for(const row of projection.rows){
+      if(row.resource)ids.add(row.resource.id);
+      for(const resource of row.resources)ids.add(resource.id);
+    }
+    if(previewAsset?.view===view)ids.add(previewAsset.id);
+    discardAssets(view,ids);
+    const fresh=detailCard(),older=(fresh.handoffs||[]).some(h=>h.truncated&&(!projection.coveredTurns.has(h.turn)||h.sessionId!==view.sessionId));
+    setHandoffStatus(projection.partial||older?'部分原会话交接内容暂不可用，仍显示已核实记录；可打开关联会话核对。':'',projection.partial||older);
+    redrawHandoffMessages(fresh);
+  }).catch(()=>{
+    if(!viewLive(view)||view.controller!==controller)return;
+    setHandoffStatus('暂时无法读取完整原会话交接内容，已保留现有记录。可重新读取或打开关联会话。',true);
+    // A single retry on user request or a later semantic update, never poll
+    // all stored sessions or repeatedly fetch a failing historical journal.
+  }).finally(()=>{
+    clearTimeout(timeout);
+    if(view.controller===controller)view.controller=null;
+  });
+}
+function redrawHandoffMessages(c){
+  if(!el('detail').open||!c)return;
+  const scroller=detailScroller(),top=scroller.scrollTop;
+  try{renderMessages(c);}finally{scroller.scrollTop=top;}
+}
+el('detail-handoff-retry').addEventListener('click',()=>{const c=detailCard();if(c)syncHandoffs(c,true);});
+el('detail').addEventListener('close',()=>{if(!el('detail').open)closeHandoffView();});
+function originalHandoffButton(c){
+  if(!insideHarness||!handoffEligible(c))return node('span','','请在原会话查看');
+  return btn('打开原会话','plain',()=>{const fresh=detailCard();if(fresh&&cardKey(fresh)===cardKey(c)&&handoffEligible(fresh))void closeDetail(()=>sendOpen(fresh));});
+}
+function unavailableHandoff(c,label){
+  const span=node('span','handoff-resource-fallback');span.append(node('span','',label+'；'),originalHandoffButton(c));return span;
+}
+function clearImagePreview(){
+  el('handoff-preview-image').removeAttribute('src');
+  el('handoff-preview-image').alt='';
+  const previous=previewAsset;previewAsset=null;
+  if(previous&&handoffView===previous.view){
+    const used=previous.view.projection?.rows.some(row=>row.resource?.id===previous.id||row.resources.some(r=>r.id===previous.id));
+    if(!used){const entry=previous.view.assets.get(previous.id);if(entry)dropAsset(previous.view,previous.id,entry);}
+  }
+}
+function closeImagePreview(){if(el('handoff-preview').open)el('handoff-preview').close();}
+el('handoff-preview-close').addEventListener('click',closeImagePreview);
+el('handoff-preview').addEventListener('cancel',event=>{event.preventDefault();closeImagePreview();});
+el('handoff-preview').addEventListener('close',()=>{
+  clearImagePreview();const focus=previewFocus;previewFocus=null;
+  if(el('detail').open)(focus?.isConnected?focus:el('detail-close')).focus({preventScroll:true});
+});
+function showImagePreview(view,resource,url,trigger,label){
+  if(!viewLive(view)||!trigger.isConnected||!url||el('handoff-preview').open)return;
+  previewFocus=trigger;previewAsset={view,id:resource.id};
+  el('handoff-preview-title').textContent=label||resource.name||'图片预览';
+  const image=el('handoff-preview-image');image.alt=label||resource.name||'交接图片';image.src=url;
+  el('handoff-preview').showModal();el('handoff-preview-close').focus({preventScroll:true});
+}
+function rasterMatches(bytes,type){
+  const ascii=(at,n)=>String.fromCharCode(...bytes.subarray(at,at+n));
+  if(type==='image/png')return bytes.length>=8&&[137,80,78,71,13,10,26,10].every((n,i)=>bytes[i]===n);
+  if(type==='image/jpeg')return bytes.length>=3&&bytes[0]===255&&bytes[1]===216&&bytes[2]===255;
+  if(type==='image/gif')return ['GIF87a','GIF89a'].includes(ascii(0,6));
+  return type==='image/webp'&&ascii(0,4)==='RIFF'&&ascii(8,4)==='WEBP';
+}
+async function getHandoffImage(view,c,resource){
+  if(!viewLive(view)||!visiblePage()||!resourceId(resource.id)||resource.preview!==true)throw new Error('未授权预览');
+  const existing=view.assets.get(resource.id);
+  if(existing)return existing.promise;
+  if(view.assets.size>=32||view.assetBytes>=64*1024*1024)throw assetLimit();
+  const controller=new AbortController(),entry={controller,promise:null,url:null,size:0,paused:false};view.assets.set(resource.id,entry);
+  const cap=8*1024*1024,totalCap=64*1024*1024;let timeout,acquired=false;
+  entry.promise=(async()=>{
+    await acquireImageSlot(view,controller.signal);acquired=true;
+    if(controller.signal.aborted||!viewLive(view)||view.assets.get(resource.id)!==entry)throw new DOMException('Aborted','AbortError');
+    timeout=setTimeout(()=>controller.abort(),15000);
+    const url=new URL('/studio-taskboard-api/'+cardPath(c)+'/handoff-image',location.origin);
+    url.searchParams.set('workspace',c.workspaceId);url.searchParams.set('resource',resource.id);
+    const r=await fetch(url,{method:'GET',credentials:'same-origin',cache:'no-store',redirect:'error',signal:controller.signal,headers:{'X-Board-Handoff':'local'}});
+    const type=(r.headers.get('content-type')||'').split(';')[0].trim().toLowerCase(),declared=r.headers.get('content-length');
+    if(!r.ok||r.redirected||r.url!==url.href||!mediaTypes.has(type)||declared!==null&&(!/^\d+$/.test(declared)||Number(declared)>cap)||!r.body)
+      throw new Error('图片类型或大小不可用');
+    const reader=r.body.getReader(),chunks=[];let size=0,first=new Uint8Array(12),head=0;
+    try{
+      while(true){
+        const part=await reader.read();if(part.done)break;
+        if(controller.signal.aborted||!viewLive(view)||view.assets.get(resource.id)!==entry)throw new DOMException('Aborted','AbortError');
+        size+=part.value.byteLength;
+        if(size>cap||view.assetBytes+part.value.byteLength>totalCap){await reader.cancel();throw assetLimit();}
+        entry.size+=part.value.byteLength;view.assetBytes+=part.value.byteLength;
+        if(head<first.length){const count=Math.min(first.length-head,part.value.byteLength);first.set(part.value.subarray(0,count),head);head+=count;}
+        chunks.push(part.value);
+      }
+    }finally{reader.releaseLock();}
+    if(!viewLive(view)||controller.signal.aborted||view.assets.get(resource.id)!==entry||size===0||!rasterMatches(first.subarray(0,head),type))throw new Error('图片未通过校验');
+    entry.url=URL.createObjectURL(new Blob(chunks,{type}));return entry.url;
+  })().catch(error=>{
+    if(view.assets.get(resource.id)===entry)dropAsset(view,resource.id,entry);
+    if(entry.paused){const paused=new Error('图片读取已暂停');paused.name='HandoffAssetPaused';throw paused;}
+    throw error;
+  }).finally(()=>{clearTimeout(timeout);if(acquired)releaseImageSlot(view);});
+  return entry.promise;
+}
+function renderHandoffImage(view,c,resource,label){
+  if(!resource?.preview)return unavailableHandoff(c,'图片暂不可用');
+  const title=label||resource.name||'交接图片';
+  const wrap=node('span','handoff-image');
+  const trigger=btn('图片','handoff-image-button',()=>{const image=trigger.querySelector('img');if(image?.src)showImagePreview(view,resource,image.src,trigger,title);});
+  trigger.disabled=true;trigger.dataset.pending='true';trigger.setAttribute('aria-label','放大图片：'+title);
+  wrap.append(trigger);
+  let pending=false;
+  const load=()=>{
+    if(pending||!viewLive(view)||!visiblePage()||trigger.dataset.pending!=='true')return;
+    pending=true;
+    void getHandoffImage(view,c,resource).then(url=>{
+      if(!trigger.isConnected||!viewLive(view))return;
+      const image=node('img');image.alt=title;image.src=url;
+      image.addEventListener('error',()=>{if(trigger.isConnected)wrap.replaceChildren(unavailableHandoff(c,'图片无法显示'));});
+      trigger.replaceChildren(image);trigger.disabled=false;trigger.dataset.pending='false';
+    }).catch(error=>{
+      if(!trigger.isConnected||!viewLive(view)||error?.name==='HandoffAssetPaused'||!visiblePage())return;
+      wrap.replaceChildren(unavailableHandoff(c,error?.name==='HandoffAssetLimit'?'图片较多或过大，预览已达上限':'图片暂不可用'));
+    }).finally(()=>{
+      pending=false;
+      // If visibility resumed during the aborted request, re-arm this one
+      // still-mounted node rather than waiting for an unrelated board update.
+      if(trigger.isConnected&&viewLive(view)&&visiblePage()&&trigger.dataset.pending==='true'&&!view.assets.has(resource.id))queueMicrotask(load);
+    });
+  };
+  trigger.addEventListener('handoff-retry-image',load);
+  // Lazy-load only images that intersect the current detail's scroll viewport.
+  // This avoids allocating an arbitrary number of 8 MiB resources at once.
+  if(typeof IntersectionObserver==='function'){
+    const observer=new IntersectionObserver(entries=>{
+      if(!trigger.isConnected||!viewLive(view)){observer.disconnect();return;}
+      if(entries.some(entry=>entry.isIntersecting)){observer.disconnect();load();}
+    },{root:detailScroller(),rootMargin:'240px'});
+    observer.observe(trigger);
+  }else queueMicrotask(load);
+  return wrap;
+}
+async function openHandoffResource(view,c,resource,button){
+  if(!viewLive(view)||!resourceId(resource.id)||!resource.openable||button.disabled)return;
+  button.disabled=true;
+  try{
+    const result=await api(cardPath(c)+'/handoff-open','POST',{resourceId:resource.id},c.workspaceId);
+    if(!viewLive(view)||!button.isConnected)return;
+    if(result?.kind==='original'){void closeDetail(()=>sendOpen(detailCard()||c));return;}
+    if(result?.kind!=='presented'||result.sessionId!==view.sessionId||!handoffInt(result.seq)||!handoffInt(result.index))throw new Error('交接文件无法打开');
+    const url=new URL('/api/present.open',location.origin);
+    url.search=new URLSearchParams({sessionId:result.sessionId,seq:String(result.seq),index:String(result.index),action:'open'});
+    const res=await fetch(url,{method:'POST',credentials:'same-origin',redirect:'error',cache:'no-store'});
+    if(!res.ok||res.status!==204)throw new Error('文件打开失败');
+    if(viewLive(view))notify('已打开交付文件。');
+  }catch{
+    if(viewLive(view)&&button.isConnected){
+      // Do not fall back to guessing a local path or another file action.
+      const hint=unavailableHandoff(c,'文件暂时无法打开');
+      button.after(hint);
+    }
+  }finally{if(button.isConnected)button.disabled=false;}
+}
+function previewHandoffResource(view,c,resource,button){
+  if(button.disabled||!viewLive(view)||!resource.preview)return;
+  button.disabled=true;
+  void getHandoffImage(view,c,resource).then(url=>showImagePreview(view,resource,url,button,resource.name)).catch(error=>{
+    if(viewLive(view)&&button.isConnected)button.after(unavailableHandoff(c,error?.name==='HandoffAssetLimit'?'图片较多或过大，预览已达上限':'图片预览暂不可用'));
+  }).finally(()=>{if(button.isConnected)button.disabled=false;});
+}
+function renderHandoffFile(view,c,row){
+  const file=node('div','handoff-file'),info=node('div','handoff-file-info'),actions=node('div','handoff-file-actions');
+  info.append(node('strong','',row.name||row.resource?.name||'交付文件'));
+  if(row.description||row.resource?.description)info.append(node('span','',row.description||row.resource.description));
+  const resource=row.resource;
+  if(resource?.preview){const b=btn('预览','secondary',()=>previewHandoffResource(view,c,resource,b));actions.append(b);}
+  if(resource?.openable){const b=btn('打开','secondary',()=>void openHandoffResource(view,c,resource,b));actions.append(b);}
+  if(!actions.children.length)actions.append(unavailableHandoff(c,'文件暂不可用'));
+  file.append(info,actions);return file;
+}
+function markdownHandoffOptions(view,c,resources=[]){
+  const mapped=(target,kind)=>{
+    const matches=resources.filter(r=>r.target===target&&(!kind||r.kind===kind)&&resourceId(r.id));
+    return matches.length&&matches.every(r=>r.id===matches[0].id)?matches[0]:null;
+  };
+  return {
+    image(target,alt){const resource=mapped(target,'image');return resource?.preview&&viewLive(view)?renderHandoffImage(view,c,resource,alt):null;},
+    link(target){
+      const resource=mapped(target,'file')||mapped(target,'image');
+      if(!resource||!viewLive(view)||!resource.openable&&!resource.preview)return null;
+      const b=node('button','handoff-resource-link');b.type='button';
+      b.addEventListener('click',()=>resource.kind==='image'&&resource.preview?previewHandoffResource(view,c,resource,b):void openHandoffResource(view,c,resource,b));
+      return b;
+    },
+    missingImage(){return unavailableHandoff(c,'图片未能验证');}
+  };
+}
+function renderHandoffMarkdown(target,text,options){
+  target.classList.add('agent-markdown');
+  if(typeof window.renderAgentMarkdown==='function'){
+    try { window.renderAgentMarkdown(target,text,options);return; }catch{}
+  }
+  target.classList.add('markdown-plaintext');target.textContent=text;
+}
+// Actual exchange only; the old audit history remains separate and unchanged.
 function renderMessages(c) {
-  const list=el('detail-messages');
-  const rows=[],latestTurn=new Map(),handoffs=c.handoffs||[];
+  syncHandoffs(c);
+  const list=el('detail-messages'),view=handoffView,projection=viewLive(view)?view.projection:null;
+  const signature=JSON.stringify([cardKey(c),c.handoffs,c.comments,c.execution?.id,c.execution?.phase,awaitingNative(c),view?.revision||0]);
+  if(signature===detailMessagesSignature)return;
+  detailMessagesSignature=signature;
+  const legacy=[],official=[],latestTurn=new Map(),handoffs=c.handoffs||[];
   for(const h of handoffs)if(Number.isSafeInteger(h.turn))latestTurn.set(h.attemptId,Math.max(latestTurn.get(h.attemptId)??-1,h.turn));
-  for(const handoff of handoffs) if(typeof handoff.text==='string') {
+  for(const handoff of handoffs) if(typeof handoff.text==='string'&&!(projection?.coveredTurns.has(handoff.turn)&&handoff.sessionId===view.sessionId)) {
     const intermediate=handoff.attemptId===c.execution?.id&&(!!nativeWait(c)||scopedProgress(c)&&active(c))||handoff.turn<latestTurn.get(handoff.attemptId);
     const label=intermediate?'DSH 本轮回复':'DSH 最终回复';
-    rows.push({role:'assistant',at:handoff.at,text:handoff.text,label:label+(handoff.truncated?'（节选）':'')});
+    legacy.push({role:'assistant',at:handoff.at,text:handoff.text,label:label+(handoff.truncated?'（节选）':'')});
   }
-  for(const comment of c.comments||[]) if(typeof comment.text==='string') rows.push({
+  for(const comment of c.comments||[]) if(typeof comment.text==='string')legacy.push({
     role:'user',at:comment.at,text:comment.text,label:comment.kind==='rework'?'修改意见':comment.kind==='session-user'?'会话输入':'评论'
   });
-  rows.sort((a,b)=>(Date.parse(a.at)||0)-(Date.parse(b.at)||0));
+  if(projection){
+    const groups=new Map(),lastResponse=new Map();
+    for(const block of projection.rows){
+      const key=block.turn+':'+block.seq;
+      if(!groups.has(key))groups.set(key,{role:'assistant',at:block.at,turn:block.turn,seq:block.seq,blocks:[]});
+      groups.get(key).blocks.push(block);
+      if(block.kind==='text'||block.kind==='image')lastResponse.set(block.turn,block.seq);
+    }
+    for(const group of groups.values()){
+      group.label=group.blocks.every(b=>b.kind==='file')?'交付文件':group.blocks.some(b=>b.interrupted)?'DSH 回复（已中断）':lastResponse.get(group.turn)===group.seq?'DSH 最终回复':'DSH 本轮回复';
+      official.push(group);
+    }
+  }
+  // Never reorder the official journal's seq/block order, even if the
+  // clock moved. Merge historical human/audit mirrors by their timestamps.
+  const stamp=row=>Date.parse(row.at)||0;
+  legacy.sort((a,b)=>stamp(a)-stamp(b));
+  const rows=[];let i=0,j=0;
+  while(i<official.length||j<legacy.length){
+    if(i>=official.length||j<legacy.length&&stamp(legacy[j])<stamp(official[i]))rows.push(legacy[j++]);
+    else rows.push(official[i++]);
+  }
   list.replaceChildren(...rows.map(row=>{
     const li=node('li','chat-message');li.dataset.role=row.role;
     const meta=node('div','chat-meta',row.label+(row.at?' · '+stateDate(row.at,true):''));
     const bubble=node('div','chat-bubble');
-    if (row.role==='assistant') {
-      bubble.classList.add('agent-markdown');
-      if(typeof window.renderAgentMarkdown==='function') {
-        try { window.renderAgentMarkdown(bubble,row.text); }
-        catch { bubble.classList.add('markdown-plaintext');bubble.textContent=row.text; }
-      } else { bubble.classList.add('markdown-plaintext');bubble.textContent=row.text; }
-    } else bubble.textContent=row.text;
+    if(row.blocks){
+      for(const block of row.blocks){
+        if(block.kind==='text'){
+          const segment=node('div','handoff-text-block');
+          renderHandoffMarkdown(segment,block.text,markdownHandoffOptions(view,c,block.resources));
+          if(block.resourcesUnavailable&&!segment.querySelector('.handoff-resource-fallback'))segment.append(unavailableHandoff(c,'部分附件暂不可用'));
+          bubble.append(segment);
+        }else if(block.kind==='image')bubble.append(renderHandoffImage(view,c,block.resource,block.name));
+        else bubble.append(renderHandoffFile(view,c,block));
+      }
+    } else if(row.role==='assistant')renderHandoffMarkdown(bubble,row.text,markdownHandoffOptions(view,c));
+    else bubble.textContent=row.text;
     li.append(meta,bubble);return li;
   }));
   if(!rows.length)list.append(node('li','chat-empty','暂无评论或已记录的回复。可打开关联会话查看实际内容。'));

@@ -7,12 +7,13 @@ import { BoardStore } from './store.mjs';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { BoardExecution } from './execution.mjs';
 import { UsageMonitor, unavailableUsage } from './usage-monitor.mjs';
+import { HandoffResources } from './handoff-resources.mjs';
 export const name='dsh-taskboard';
 const SUPPORTED_DSH = new Set(['0.4.0-rc.1','0.4.0-rc.2']);
 const LEGACY_PACKAGE='dsh-taskboard-studio';
 const RENAME_BLOCKED='检测到旧版 dsh-taskboard-studio 仍安装或在本次启动中加载。请在同一 DSH profile 卸载旧插件，保留 taskboard-studio-data，不删除任务或会话，然后完全退出并重新启动 DSH。';
 const PROFILE_UNCONFIRMED='无法确认 DSH profile 的旧插件状态。为保护任务数据，本插件暂未启动。请检查插件管理、卸载旧版 dsh-taskboard-studio 并重启。';
-export const inject=['profileContext','webServer','connection','connection:authentication','workspaceRegistry','tools','sessions','sessionProjections','sessionController','sessionQuery','agents','llm'];
+export const inject=['profileContext','webServer','connection','connection:authentication','workspaceRegistry','tools','sessions','sessionProjections','sessionController','sessionQuery','agents','llm','attachments','workspaceFiles','fs'];
 const here=path.dirname(fileURLToPath(import.meta.url));
 const files=new Map([['/studio-taskboard','index.html'],['/studio-taskboard/','index.html'],['/studio-taskboard/index.html','index.html'],['/studio-taskboard/board.css','board.css'],['/studio-taskboard/board.js','board.js'],['/studio-taskboard/markdown.js','markdown.js'],['/studio-taskboard/vendor/markdown-it.min.js','vendor/markdown-it.min.js']]);
 const mime={html:'text/html; charset=utf-8',js:'text/javascript; charset=utf-8',css:'text/css; charset=utf-8'};
@@ -151,7 +152,7 @@ export function createBoardWatch(store){
     close(){if(closed)return;closed=true;unsubscribe();for(const item of [...peers])item.close();},
   };
 }
-export function boardHandler(ctx,store,execution=new BoardExecution(ctx,store),watch=null,usage=null){
+export function boardHandler(ctx,store,execution=new BoardExecution(ctx,store),watch=null,usage=null,handoffs=new HandoffResources(ctx,execution)){
   return async(req,res,peer)=>{
     try {
       const origin=localOrigin(ctx,req);
@@ -218,6 +219,38 @@ export function boardHandler(ctx,store,execution=new BoardExecution(ctx,store),w
         return {...card,workspaceId,workspaceTitle:w?.title??('已移除的工作区 · '+String(workspaceId).slice(0,12)),workspaceAvailable:Boolean(w),
           sessionShared:!!card.sessionId&&!store.sessionLinkUnique(workspaceId,card.id,card.sessionId)};
       };
+      const handoff=/^\/studio-taskboard-api\/cards\/([\w-]+)\/(handoffs|handoff-image|handoff-open)$/.exec(p);
+      if(handoff){
+        if(!wid)throw error(400,'请明确选择工作区。');
+        const w=workspaceOf(ctx,wid),[,id,op]=handoff;
+        // Owner-only task content/media retrieval also requires explicit
+        // local same-origin intent. Browser image src is never an entry;
+        // the frontend fetches authenticated bounded raster bytes.
+        try{
+          if(op==='handoff-open'){
+            if(req.method!=='POST')throw error(405,'仅支持明确打开原会话呈现文件。');
+            if(!mutationSourceAllowed(ctx,req,origin,peer))throw error(403,'打开文件仅允许来自本实例的页面。');
+            const b=await bodyOf(req);
+            if(Object.keys(b).length!==1||typeof b.resourceId!=='string')throw error(400,'资源请求无效。');
+            return json(res,200,await handoffs.open(w.id,id,b.resourceId,peer.signal));
+          }
+          if(req.method!=='GET')throw error(405,'仅支持读取原会话交接。');
+          if(req.headers['x-board-handoff']!=='local'||
+            (req.headers.origin!==undefined&&req.headers.origin!==origin)||
+            (req.headers['sec-fetch-site']!==undefined&&req.headers['sec-fetch-site']!=='same-origin'))
+            throw error(403,'原会话交接仅允许来自本实例页面。');
+          if(op==='handoffs')return json(res,200,await handoffs.page(w.id,id,u.searchParams,peer.signal));
+          const result=await handoffs.image(w.id,id,u.searchParams.get('resource'),peer.signal);
+          res.writeHead(200,{'Content-Type':result.mediaType,'Content-Length':String(result.bytes.length),
+            'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff',
+            'Cross-Origin-Resource-Policy':'same-origin','Content-Security-Policy':"sandbox; default-src 'none'"});
+          return res.end(result.bytes);
+        }catch(e){
+          // Never disclose provider path/errors or raw session log details.
+          if(Number.isSafeInteger(e?.status)&&e.status>=400&&e.status<500)throw e;
+          throw error(503,'原会话内容或图片暂不可用，请打开原会话查看。');
+        }
+      }
       const detail=/^\/studio-taskboard-api\/cards\/([\w-]+)\/detail$/.exec(p);
       if(detail&&req.method==='GET'){
         if(!wid)throw error(400,'请明确选择工作区。');
@@ -316,9 +349,9 @@ export async function apply(ctx){
   if((await lstat(dir)).isSymbolicLink()||await realpath(dir)!==dir)throw Error('看板数据路径不能是符号链接。');
   // A package reinstall must retain the existing database.
   const store=new BoardStore(dir);
-  const execution=new BoardExecution(ctx,store),watch=createBoardWatch(store),usage=new UsageMonitor(ctx,dir);
-  ctx.effect(()=>()=>{usage.close();watch.close();execution.close();store.close();},'studio: execution and database');
-  ctx.effect(()=>ctx.webServer.register({kind:'prefix',path:'/studio-taskboard-api',auth:'required',handler:boardHandler(ctx,store,execution,watch,usage)}),'studio: owner API');
+  const execution=new BoardExecution(ctx,store),watch=createBoardWatch(store),usage=new UsageMonitor(ctx,dir),handoffs=new HandoffResources(ctx,execution);
+  ctx.effect(()=>()=>{handoffs.close();usage.close();watch.close();execution.close();store.close();},'studio: execution and database');
+  ctx.effect(()=>ctx.webServer.register({kind:'prefix',path:'/studio-taskboard-api',auth:'required',handler:boardHandler(ctx,store,execution,watch,usage,handoffs)}),'studio: owner API');
   ctx.effect(()=>ctx.webServer.register({kind:'prefix',path:'/studio-taskboard',auth:'required',handler:async(req,res,peer)=>{
     if(!owned(peer)||!localOrigin(ctx,req))return json(res,403,{error:'任务看板只允许通过本机回环地址访问'});
     if(!['GET','HEAD'].includes(req.method))return json(res,405,{error:'仅支持读取'});
@@ -326,7 +359,7 @@ export async function apply(ctx){
     if(p==='/studio-taskboard'){res.writeHead(302,{Location:'/studio-taskboard/index.html'});return res.end();}
     const file=files.get(p);if(!file)return json(res,404,{error:'资源不存在'});
     const raw=await readFile(path.join(here,'public',file));
-    res.writeHead(200,{'Content-Type':mime[file.split('.').pop()],'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; frame-ancestors 'self'; object-src 'none'; base-uri 'none'; form-action 'none'"});
+    res.writeHead(200,{'Content-Type':mime[file.split('.').pop()],'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; frame-ancestors 'self'; object-src 'none'; base-uri 'none'; form-action 'none'"});
     res.end(req.method==='HEAD'?null:raw);
   }}),'studio: board page');
   ctx.on('session/event',(session,event)=>{

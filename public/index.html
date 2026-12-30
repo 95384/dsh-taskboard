@@ -119,6 +119,7 @@
             <p id="detail-native-wait-hint" role="status"></p>
             <ul id="detail-native-questions" aria-label="DSH 原生待回复问题" hidden></ul>
           </aside>
+          <div id="detail-handoff-status" class="handoff-status" hidden><span id="detail-handoff-note" role="status"></span><button type="button" id="detail-handoff-retry" class="plain">重新读取</button></div>
           <ol id="detail-messages" class="chat-stream" aria-label="评论和交接时间线"></ol>
           <section id="detail-check-wrap" class="detail-check-wrap" aria-labelledby="detail-check-heading" hidden>
             <div class="detail-check-head"><h4 id="detail-check-heading">验收清单</h4><span id="detail-check-count"></span></div>
@@ -138,6 +139,10 @@
         </section>
       </div>
     </div>
+  </dialog>
+  <dialog id="handoff-preview" aria-labelledby="handoff-preview-title">
+    <header class="handoff-preview-head"><h3 id="handoff-preview-title">图片预览</h3><button type="button" id="handoff-preview-close" class="icon-btn" aria-label="关闭图片预览"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></header>
+    <div class="handoff-preview-body"><img id="handoff-preview-image" alt=""></div>
   </dialog>
   <dialog id="editor" aria-labelledby="editor-heading">
     <form id="card-form">

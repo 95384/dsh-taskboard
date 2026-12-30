@@ -68,7 +68,7 @@
     return text;
   }
 
-  function appendTokens(doc, container, tokens) {
+  function appendTokens(doc, container, tokens, options) {
     const stack = [{ node: container, close: null }];
     const current = () => stack[stack.length - 1].node;
     const appendText = value => current().append(doc.createTextNode(value));
@@ -77,24 +77,33 @@
       stack.push({ node: token.hidden ? current() : element, close: token.type.replace(/_open$/, '_close') });
     };
 
-    for (const token of tokens) {
-      const type = token.type;
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i], type = token.type;
       if (type === 'inline') {
-        appendTokens(doc, current(), token.children || []);
+        appendTokens(doc, current(), token.children || [], options);
       } else if (type.endsWith('_open')) {
         const base = type.slice(0, -5);
         let element;
         if (base === 'heading' && /^h[1-6]$/.test(token.tag)) {
           element = doc.createElement(token.tag);
         } else if (base === 'link') {
-          const href = safeHref(token.attrGet('href'));
-          element = doc.createElement(href ? 'a' : 'span');
-          if (href) {
-            element.href = href;
-            element.target = '_blank';
-            element.rel = 'noopener noreferrer';
-            element.referrerPolicy = 'no-referrer';
-          } else element.className = 'markdown-link-inert';
+          const raw = token.attrGet('href');
+          // A linked image can itself expose one verified preview button. Do
+          // not put that interactive control inside another interactive link.
+          let wrapsImage = false;
+          if (options) for (let j=i+1; j<tokens.length && tokens[j].type!=='link_close'; j++)
+            if (tokens[j].type==='image') { wrapsImage=true; break; }
+          element = !wrapsImage && options?.link?.(raw) || null;
+          if (!element) {
+            const href = wrapsImage ? null : safeHref(raw);
+            element = doc.createElement(href ? 'a' : 'span');
+            if (href) {
+              element.href = href;
+              element.target = '_blank';
+              element.rel = 'noopener noreferrer';
+              element.referrerPolicy = 'no-referrer';
+            } else element.className = 'markdown-link-inert';
+          }
         } else if (own(tags, base)) {
           element = doc.createElement(tags[base]);
           if (base === 'ordered_list') {
@@ -125,10 +134,18 @@
         current().append(code);
       } else if (type === 'image') {
         const alt = token.children?.length ? textOf(token.children) : token.content;
-        const span = doc.createElement('span');
-        span.className = 'markdown-image-placeholder';
-        span.textContent = '[图片：' + (alt || '未提供说明') + ']';
-        current().append(span); // no image element, src, background URL or request
+        // Only the caller's verified, task-scoped resource mapping may
+        // supply a DOM node. No Markdown destination becomes img.src.
+        const media = options?.image?.(token.attrGet('src'),alt);
+        if (media) current().append(media);
+        else {
+          const span = doc.createElement('span');
+          span.className = 'markdown-image-placeholder';
+          span.textContent = '[图片：' + (alt || '未提供说明') + ']';
+          current().append(span);
+          const hint=options?.missingImage?.(alt);
+          if(hint)current().append(hint);
+        }
       } else if (type === 'hardbreak') {
         current().append(doc.createElement('br'));
       } else if (type === 'softbreak') {
@@ -147,14 +164,14 @@
   // Rendering is deliberately a display-only operation. Original user/agent
   // data are never rewritten. If the parser fails or an unusually large value
   // appears, preserve the entire original value as plaintext instead.
-  window.renderAgentMarkdown = (target, text) => {
+  window.renderAgentMarkdown = (target, text, options) => {
     const raw = typeof text === 'string' ? text : '';
     try {
       const md = getParser();
       if (!md || raw.length > 100_000) throw new Error('Markdown unavailable');
       const doc = target.ownerDocument;
       const fragment = doc.createDocumentFragment();
-      appendTokens(doc, fragment, md.parse(raw, {}));
+      appendTokens(doc, fragment, md.parse(raw, {}), options);
       target.replaceChildren(fragment);
       target.classList.remove('markdown-plaintext');
     } catch {

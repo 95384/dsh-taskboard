@@ -7,6 +7,8 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from os import environ
 from pathlib import Path
 from threading import Thread
+import struct
+import zlib
 from urllib.parse import parse_qs, urlparse
 import json
 import time
@@ -21,7 +23,7 @@ class Static(SimpleHTTPRequestHandler):
 
     def end_headers(self):
         self.send_header("Content-Security-Policy",
-                         "default-src 'self'; script-src 'self'; style-src 'self'; "
+                         "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; "
                          "frame-ancestors 'self'; object-src 'none'; base-uri 'none'; form-action 'none'")
         super().end_headers()
 
@@ -37,6 +39,14 @@ def run(top,url):
     usage={"scope":"retained-profile-sessions","status":"ready","today":usage_day.copy(),"total":usage_total.copy(),
            "day":"2026-12-31","timezone":"Asia/Shanghai","sessions":{"total":3,"scanned":3,"unavailable":0}}
     usage_reads=[];usage_down=[False];analytics_reads=[];analytics_down=[False];analytics_hold=[False];analytics_held=[]
+    handoff_pages={};handoff_hold=set();handoff_held=[];handoff_reads=[];handoff_images=[];handoff_opens=[];present_opens=[];asset_held=[]
+    RASTER="a"*32;MARKDOWN_RASTER="b"*32;FILE_ID="c"*32;BAD_RASTER="d"*32;UNKNOWN_FILE="e"*32
+    def png():
+        def chunk(name,data):return struct.pack(">I",len(data))+name+data+struct.pack(">I",zlib.crc32(name+data)&0xffffffff)
+        w,h=240,120
+        scan=b"".join(b"\x00"+bytes((43,95,167))*w for _ in range(h))
+        return b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">IIBBBBB",w,h,8,2,0,0,0))+chunk(b"IDAT",zlib.compress(scan))+chunk(b"IEND",b"")
+    image_fixture=png()
     keys=("systemPrompt","toolDefinitions","userMessage","injectedContent","skillInjection","toolCall","modelReasoning","modelReply","unattributed")
     def analytics_period(total,day=False):
         sample=[11,12,13,14,15,16,17,18]
@@ -81,6 +91,35 @@ def run(top,url):
 
     def api(route):
         req=route.request;u=urlparse(req.url);m=req.method
+        if u.path.endswith("/handoffs") and m=="GET":
+            query=parse_qs(u.query);cid=u.path.split("/")[-2];cursor=int(query["cursor"][0])
+            expected=next((c["workspaceId"] for items in state.values() for c in items if c["id"]==cid),None)
+            assert req.headers.get("x-board-handoff")=="local"
+            if expected is None:route.fulfill(status=404,json={"error":"card unavailable"});return
+            assert query["workspace"]==[expected]
+            handoff_reads.append((cid,cursor))
+            rows=handoff_pages.get(cid)
+            if rows is None:result={"snapshot":"0"*64,"throughSeq":0,"rows":[],"coveredTurns":[],"nextCursor":None,"partial":False}
+            else:
+                result=rows[cursor]
+                if cursor:assert query["snapshot"]==[result["snapshot"]] and query["throughSeq"]==[str(result["throughSeq"])]
+            if (cid,cursor) in handoff_hold:handoff_held.append((route,result));return
+            route.fulfill(json=result);return
+        if u.path.endswith("/handoff-image") and m=="GET":
+            query=parse_qs(u.query);cid=u.path.split("/")[-2];rid=query["resource"][0]
+            assert query["workspace"]==["A"] and req.headers.get("x-board-handoff")=="local" and re.fullmatch("[a-f0-9]{32}",rid)
+            handoff_images.append((cid,rid))
+            if cid=="rich-limits":asset_held.append(route);return
+            if rid in (RASTER,MARKDOWN_RASTER):route.fulfill(status=200,body=image_fixture,content_type="image/png")
+            else:route.fulfill(status=200,body=b'<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"/>',content_type="image/svg+xml")
+            return
+        if u.path.endswith("/handoff-open") and m=="POST":
+            cid=u.path.split("/")[-2];query=parse_qs(u.query);body=req.post_data_json
+            assert req.headers.get("x-board-request")=="local" and query["workspace"]==["A"] and set(body)=={"resourceId"}
+            handoff_opens.append((cid,body["resourceId"]))
+            if body["resourceId"]==FILE_ID:route.fulfill(json={"kind":"presented","sessionId":"a-session","seq":22,"index":0})
+            else:route.fulfill(json={"kind":"original"})
+            return
         if m=="GET":
             if u.path.endswith("/analytics"):
                 assert not u.query and req.headers.get("x-board-analytics")=="local"
@@ -216,6 +255,11 @@ def run(top,url):
     </script>"""
     top.route("**/fixture-shell",lambda r:r.fulfill(status=200,content_type="text/html",body=shell))
     top.route("**/studio-taskboard-api/**",api)
+    def open_present(route):
+        req=route.request;query=parse_qs(urlparse(req.url).query)
+        assert req.method=="POST" and query=={"sessionId":["a-session"],"seq":["22"],"index":["0"],"action":["open"]}
+        present_opens.append(query);route.fulfill(status=204)
+    top.route("**/api/present.open**",open_present)
     top.goto(url+"/fixture-shell")
     expect(top.frame_locator("iframe").locator("#new")).to_be_enabled()
     page=next(f for f in top.frames if "/index.html" in f.url)
@@ -262,6 +306,148 @@ def run(top,url):
     assert not q("#refresh,#sync-indicator,.foot").count()
     assert q(".filters #new").count()==1
     assert_full_height()
+    # The detail-only official source is paged and authorization scoped. A
+    # cached 12k suffix is not replaced until all pages of its snapshot arrive.
+    def test_handoff_content():
+        cid="rich-handoff";attempt="rich-attempt";stamp="2026-12-30T00:00:01Z"
+        task=card("A",cid,title="官方原文与图片",status="review",sessionId="a-session",executionPrompt="读取交付",
+            execution={"id":attempt,"sessionId":"a-session","turn":1,"phase":"finished"},
+            handoffs=[{"attemptId":attempt,"sessionId":"a-session","turn":1,"at":stamp,"text":"旧版缓存仅此截取","truncated":True}],
+            comments=[{"kind":"rework","at":"2026-12-29T23:59:59Z","text":"人工原始意见"}])
+        state["A"].append(task)
+        text1="## 首段原文\n\n"+"完整连续正文"*2400+"\n\n首段末尾不能丢"
+        cut=12000
+        text2="## 后续回复\n\n**加粗可见**\n\n![授权本机图](C:/project/safe.png)\n\n![不明外网图](https://example.invalid/unsafe.png)\n\n![未验证路径](file:///C:/secret.png)\n\n[授权交付文件](C:/project/a.txt)\n\n[打开同图的交付项](C:/project/safe.png)\n\n完整最终结尾"
+        def row(seq,kind="text",blockIndex=0,**props):
+            return dict(kind=kind,role="assistant",turn=1,seq=seq,blockIndex=blockIndex,at=stamp,attemptId=attempt,**props)
+        def page_of(rows,nxt,snapshot="1"*64,through=25,cover=[1],partial=False):
+            return dict(snapshot=snapshot,throughSeq=through,rows=rows,coveredTurns=cover,nextCursor=nxt,partial=partial)
+        # Native image, Markdown image, unauthorized Markdown sources and a
+        # deliberately bad MIME response all exercise different safe paths.
+        page_a=page_of([row(10,text=text1[:cut],offset=0,done=False)],1)
+        page_b=page_of([row(10,text=text1[cut:],offset=cut,done=True),
+            row(10,"image",blockIndex=1,id=RASTER,name="原生会话图片",preview=True),
+            row(11,text=text2,offset=0,done=True,resources=[
+                dict(kind="image",target="C:/project/safe.png",id=MARKDOWN_RASTER,name="安全图",preview=True),
+                dict(kind="file",target="C:/project/a.txt",id=FILE_ID,name="a.txt",preview=False),
+                dict(kind="file",target="C:/project/safe.png",id=FILE_ID,name="safe.png",preview=True)]),
+            row(12,"image",id=BAD_RASTER,name="无效格式图片",preview=True),
+            row(22,"file",id=FILE_ID,name="真实交付文件.txt",description="来自原会话交付事件",preview=False,openable=True),
+            row(23,"file",id=UNKNOWN_FILE,name="原会话附件",description="只能回原会话",preview=False,openable=True)],None)
+        handoff_pages[cid]=[page_a,page_b];handoff_hold.add((cid,1))
+        tile=q('.card[data-id="'+cid+'"]');expect(tile).to_be_visible(timeout=12000);view_card(tile)
+        deadline=time.monotonic()+8
+        while not handoff_held and time.monotonic()<deadline:top.wait_for_timeout(50)
+        assert handoff_held and (cid,0) in handoff_reads and (cid,1) in handoff_reads,handoff_reads
+        expect(q("#detail-messages")).to_contain_text("旧版缓存仅此截取")
+        expect(q("#detail-messages")).not_to_contain_text("首段末尾不能丢")
+        handoff_hold.clear()
+        route,result=handoff_held.pop();route.fulfill(json=result)
+        expect(q("#detail-messages")).to_contain_text("完整最终结尾",timeout=8000)
+        expect(q("#detail-messages")).not_to_contain_text("旧版缓存仅此截取")
+        expect(q("#detail-messages .chat-message[data-role=user]")).to_have_text(re.compile("人工原始意见"))
+        blocks=q("#detail-messages .handoff-text-block")
+        expect(blocks).to_have_count(2)
+        assert blocks.first.locator("p").first.text_content()=="完整连续正文"*2400
+        assert blocks.first.locator("h2").inner_text()=="首段原文"
+        assert blocks.first.locator("p").last.text_content()=="首段末尾不能丢"
+        assert blocks.last.locator("h2").inner_text()=="后续回复"
+        assert blocks.last.locator("strong").inner_text()=="加粗可见"
+        assert q("#detail-messages .chat-message[data-role=assistant]").count()==5
+        first=q('#detail-messages .handoff-image-button').first
+        first.scroll_into_view_if_needed();expect(first.locator("img")).to_be_visible(timeout=8000)
+        assert first.locator("img").evaluate("e=>e.complete&&e.naturalWidth===240&&e.naturalHeight===120&&e.src.startsWith('blob:')")
+        first.click();expect(q("#handoff-preview")).to_be_visible();expect(q("#detail")).to_be_visible()
+        assert q("#handoff-preview-image").get_attribute("src").startswith("blob:")
+        top.keyboard.press("Escape");expect(q("#handoff-preview")).to_be_hidden();expect(q("#detail")).to_be_visible()
+        expect(first).to_be_focused();assert q("#handoff-preview-image").get_attribute("src") is None
+        markdown_img=q("#detail-messages .handoff-text-block .handoff-image-button")
+        for w,h in [(1920,1032),(1282,820),(360,640)]:
+            top.set_viewport_size({"width":w,"height":h});markdown_img.scroll_into_view_if_needed()
+            expect(markdown_img.locator("img")).to_be_visible(timeout=8000)
+            assert q("#detail").evaluate("""d=>{const body=d.querySelector('.detail-body');const all=[...d.querySelectorAll('*')].filter(e=>e.getClientRects().length&&e.scrollHeight>e.clientHeight+2&&/auto|scroll/.test(getComputedStyle(e).overflowY));return all.every(e=>e===body)}""")
+            assert markdown_img.locator("img").evaluate("e=>e.getBoundingClientRect().width<=e.closest('.chat-bubble').clientWidth")
+            markdown_img.click();expect(q("#handoff-preview")).to_be_visible()
+            assert q("#handoff-preview-image").evaluate("e=>e.getBoundingClientRect().width<=innerWidth&&e.getBoundingClientRect().height<=innerHeight")
+            q("#handoff-preview-close").click();expect(q("#handoff-preview")).to_be_hidden()
+        assert not q("#detail-messages img[src^='http'], #detail-messages img[src^='file:'],#detail-messages img[src^='data:'],#detail-messages svg").count()
+        assert q("#detail-messages .markdown-image-placeholder").count()==2
+        bad=q("#detail-messages .handoff-image").last;bad.scroll_into_view_if_needed()
+        # Its surrounding bubble continues to show a recoverable original-session hint.
+        expect(q("#detail-messages")).to_contain_text("图片暂不可用",timeout=8000)
+        assert {rid for _,rid in handoff_images}=={RASTER,MARKDOWN_RASTER,BAD_RASTER},handoff_images
+        expect(q("#detail-messages .handoff-resource-link")).to_have_count(2)
+        q("#detail-messages").get_by_role("button",name="打开同图的交付项").click()
+        deadline=time.monotonic()+5
+        while not present_opens and time.monotonic()<deadline:top.wait_for_timeout(50)
+        assert len(handoff_opens)==1 and len(present_opens)==1,(handoff_opens,present_opens)
+        file=q("#detail-messages .handoff-file").filter(has_text="真实交付文件.txt")
+        expect(file).to_contain_text("来自原会话交付事件");file.get_by_role("button",name="打开",exact=True).click()
+        deadline=time.monotonic()+5
+        while len(present_opens)<2 and time.monotonic()<deadline:top.wait_for_timeout(50)
+        assert len(present_opens)==2
+        draft="草稿保持，不能自动发送";q("#detail-feedback").fill(draft);q("#detail-feedback").focus()
+        outer=q("#detail .detail-body");outer.evaluate("e=>e.scrollTop=500");saved=outer.evaluate("e=>e.scrollTop")
+        # Subsequent completed-turn data is automatically read for the open
+        # task. While the new pages load, do not discard visible old data.
+        row_new=row(25,text="新官方完整回复",offset=0,done=True)
+        handoff_pages[cid]=[page_of(page_a["rows"],1,snapshot="2"*64),page_of(page_b["rows"]+[row_new],None,snapshot="2"*64)]
+        task["version"]+=1
+        expect(q("#detail-messages")).to_contain_text("新官方完整回复",timeout=12000)
+        expect(q("#detail-feedback")).to_have_value(draft);expect(q("#detail-feedback")).to_be_focused()
+        assert abs(outer.evaluate("e=>e.scrollTop")-saved)<=2
+        q("#detail-feedback").fill("")
+        # Error or partial source keeps the saved excerpt with a visible state.
+        handoff_pages[cid]=[page_of([],None,snapshot="3"*64,cover=[],partial=True)];task["version"]+=1
+        expect(q("#detail-handoff-status")).to_be_visible(timeout=12000)
+        expect(q("#detail-messages")).to_contain_text("旧版缓存仅此截取")
+        # Reopening a different card cannot receive delayed data from this one.
+        handoff_pages[cid]=[page_a,page_b];handoff_hold.add((cid,1));q("#detail-handoff-retry").click()
+        deadline=time.monotonic()+8
+        while not handoff_held and time.monotonic()<deadline:top.wait_for_timeout(50)
+        assert handoff_held
+        close_detail();other=q(".card[data-id=old-b]");view_card(other)
+        held,late=handoff_held.pop();handoff_hold.clear()
+        try:held.fulfill(json=late)
+        except Exception:pass # already aborted by the actual browser
+        top.wait_for_timeout(250)
+        expect(q("#detail-messages")).not_to_contain_text("首段末尾不能丢")
+        close_detail();state["A"].remove(task)
+        expect(tile).to_have_count(0,timeout=12000)
+        top.set_viewport_size({"width":1200,"height":740})
+        # User-visible bound, not merely an implementation variable: 36
+        # distinct, valid, small images all initially within the lazy viewport.
+        # Hold every request so a fifth actual simultaneous read would fail.
+        limit=card("A","rich-limits",title="大量交接图片",status="review",sessionId="a-session",
+            execution={"id":attempt,"sessionId":"a-session","turn":1,"phase":"finished"},
+            handoffs=[{"attemptId":attempt,"sessionId":"a-session","turn":1,"at":stamp,"text":"旧截图镜像"}])
+        state["A"].append(limit)
+        handoff_pages[limit["id"]]=[page_of([
+          row(10,"image",blockIndex=i,id="%032x"%(i+1),name="图 %d"%(i+1),preview=True)
+          for i in range(36)],None)]
+        top.set_viewport_size({"width":1282,"height":2600})
+        tile=q('.card[data-id=rich-limits]');expect(tile).to_be_visible(timeout=12000);view_card(tile)
+        deadline=time.monotonic()+12
+        while len(asset_held)<4 and time.monotonic()<deadline:top.wait_for_timeout(50)
+        assert len(asset_held)==4, len(asset_held)
+        top.wait_for_timeout(180);assert len(asset_held)==4,"More than four concurrent reads"
+        deadline=time.monotonic()+18
+        while len([v for v in handoff_images if v[0]=="rich-limits"])<32 and time.monotonic()<deadline:
+            assert len(asset_held)<=4,len(asset_held)
+            group=asset_held[:];asset_held.clear()
+            for item in group:item.fulfill(status=200,body=image_fixture,content_type="image/png")
+            top.wait_for_timeout(70)
+        for item in asset_held:item.fulfill(status=200,body=image_fixture,content_type="image/png")
+        asset_held.clear()
+        expect(q("#detail-messages")).to_contain_text("图片较多或过大，预览已达上限",timeout=8000)
+        assert len([v for v in handoff_images if v[0]=="rich-limits"])==32,handoff_images
+        close_detail();state["A"].remove(limit)
+        expect(tile).to_have_count(0,timeout=12000)
+        top.set_viewport_size({"width":1200,"height":740})
+        assert not writes and not executions and not reworks and not errors,errors
+        print("PASS: full official multi-page ordered handoff (14k+ text), native and verified Markdown images, safe MIME/URI fallback, zoom and close, official file open including dual image/file destination; snapshot only swaps after all pages, partial fallback, resize/scroll/draft and cross-card abort; 4 concurrent and 32 resource caps actually enforced; no model/write.",flush=True)
+    if environ.get("DSH_TEST_HANDOFF_ONLY")=="1":
+        test_handoff_content();return
     # Single detail scroll: the actual iframe receives a long authoritative
     # snapshot, not injected CSS. Prompt, Markdown, native questions and audit
     # all stay inside one vertical viewport at the same three DSH window sizes.

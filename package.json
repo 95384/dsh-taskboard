@@ -1,6 +1,6 @@
 {
   "name": "dsh-taskboard",
-  "version": "1.0.29",
+  "version": "1.0.30",
   "description": "DSH 全项目任务派发、独立会话模型与人工验收",
   "type": "module",
   "main": "./host.mjs",
@@ -25,7 +25,9 @@
     "trusted-context.mjs",
     "session-flow.mjs",
     "analytics-fold.mjs",
-    "analytics-view.mjs"
+    "analytics-view.mjs",
+    "handoff-content.mjs",
+    "handoff-resources.mjs"
   ],
   "engines": {
     "node": "^24.22.3 || >=26.13.1",
