@@ -6,9 +6,11 @@ import { DatabaseSync } from 'node:sqlite';
 import { closeSync, lstatSync, openSync } from 'node:fs';
 import { join } from 'node:path';
 import { usageDefinition, emptyBucket, mergeBuckets, isUsageBucket, localDay } from './usage-fold.mjs';
+import { analyticsDefinition, analyticsSummary, isAnalyticsSummary } from './analytics-fold.mjs';
+import { analyticsView, dailyActivity } from './analytics-view.mjs';
 
 const SCOPE='retained-profile-sessions';
-const REFRESH_MS=20000, RETRY_MS=4000, CONCURRENCY=2;
+const REFRESH_MS=20000, RETRY_MS=4000, CONCURRENCY=2, DETAIL_IDLE_MS=30000;
 const CACHE_FORMAT='usage-v1';
 const hash=(...values)=>createHash('sha256').update(JSON.stringify(values)).digest('hex');
 const zone=()=>Intl.DateTimeFormat().resolvedOptions().timeZone || 'local';
@@ -67,11 +69,15 @@ class UsageCache {
         catch(e){if(e.code!=='ENOENT')throw e;}
       }
       const db=this.db=new DatabaseSync(filename);
-      db.exec('PRAGMA busy_timeout=1000; CREATE TABLE IF NOT EXISTS usage_cache_v1 (store_key TEXT NOT NULL, session_id TEXT NOT NULL, signature TEXT NOT NULL, summary TEXT NOT NULL, PRIMARY KEY(store_key,session_id))');
+      db.exec('PRAGMA busy_timeout=1000; CREATE TABLE IF NOT EXISTS usage_cache_v1 (store_key TEXT NOT NULL, session_id TEXT NOT NULL, signature TEXT NOT NULL, summary TEXT NOT NULL, PRIMARY KEY(store_key,session_id)); CREATE TABLE IF NOT EXISTS analytics_cache_v1 (store_key TEXT NOT NULL, session_id TEXT NOT NULL, signature TEXT NOT NULL, summary TEXT NOT NULL, PRIMARY KEY(store_key,session_id))');
       this.select=db.prepare('SELECT signature,summary FROM usage_cache_v1 WHERE store_key=? AND session_id=?');
       this.upsert=db.prepare('INSERT INTO usage_cache_v1(store_key,session_id,signature,summary) VALUES(?,?,?,?) ON CONFLICT(store_key,session_id) DO UPDATE SET signature=excluded.signature,summary=excluded.summary');
       this.ids=db.prepare('SELECT session_id FROM usage_cache_v1 WHERE store_key=?');
       this.drop=db.prepare('DELETE FROM usage_cache_v1 WHERE store_key=? AND session_id=?');
+      this.detailSelect=db.prepare('SELECT signature,summary FROM analytics_cache_v1 WHERE store_key=? AND session_id=?');
+      this.detailUpsert=db.prepare('INSERT INTO analytics_cache_v1(store_key,session_id,signature,summary) VALUES(?,?,?,?) ON CONFLICT(store_key,session_id) DO UPDATE SET signature=excluded.signature,summary=excluded.summary');
+      this.detailIds=db.prepare('SELECT session_id FROM analytics_cache_v1 WHERE store_key=?');
+      this.detailDrop=db.prepare('DELETE FROM analytics_cache_v1 WHERE store_key=? AND session_id=?');
     }catch{this.close();}
   }
   get(store,id,sig){
@@ -90,13 +96,30 @@ class UsageCache {
       if(encoded.length<=8*1024*1024)this.upsert.run(store,id,sig,encoded);
     }catch{/* cache is disposable */}
   }
+  getDetail(store,id,sig){
+    if(!this.db||!store)return null;
+    try {
+      const row=this.detailSelect.get(store,id);
+      if(!row||row.signature!==sig||typeof row.summary!=='string'||row.summary.length>8*1024*1024)return null;
+      const value=JSON.parse(row.summary);
+      return isAnalyticsSummary(value)?value:null;
+    }catch{return null;}
+  }
+  putDetail(store,id,sig,value){
+    if(!this.db||!store||!isAnalyticsSummary(value))return;
+    try{
+      const encoded=JSON.stringify(value);
+      if(encoded.length<=8*1024*1024)this.detailUpsert.run(store,id,sig,encoded);
+    }catch{/* cache is disposable */}
+  }
   prune(store,retained){
     if(!this.db||!store)return;
     try{
       const obsolete=this.ids.all(store).filter(row=>!retained.has(row.session_id));
-      if(!obsolete.length)return;
+      const obsoleteDetails=this.detailIds.all(store).filter(row=>!retained.has(row.session_id));
+      if(!obsolete.length&&!obsoleteDetails.length)return;
       this.db.exec('BEGIN');
-      try{for(const row of obsolete)this.drop.run(store,row.session_id);this.db.exec('COMMIT');}
+      try{for(const row of obsolete)this.drop.run(store,row.session_id);for(const row of obsoleteDetails)this.detailDrop.run(store,row.session_id);this.db.exec('COMMIT');}
       catch{this.db.exec('ROLLBACK');}
     }catch{/* cache is disposable */}
   }
@@ -119,6 +142,11 @@ export class UsageMonitor {
     this.lastScan=-Infinity;this.lastError=false;this.inventory=false;this.scanning=false;
     this.persistentIdentity=null;this.storeKey=null;this.listingMissing=false;this.closed=false;
     this.dirtyInventory=false;this.liveUnavailable=false;
+    // Extra projections are registered lazily, only after the owner opens
+    // the detailed panel. A compact meter read never loads analytic text
+    // lengths, names or timing. Both projections share one cold read worker.
+    this.detailEntries=new Map();this.sessionMeta=new Map();this.detailHandle=null;
+    this.detailWantedAt=-Infinity;this.detailDirty=false;this.detailInit=null;this.detailFailedAt=-Infinity;
   }
   // The view's polling is independent from board state/CAS. It cannot start a
   // model. No work is performed until an authenticated owner opens the board.
@@ -135,7 +163,65 @@ export class UsageMonitor {
     }
     return this.snapshot(now);
   }
+  wantsDetail(now=this.clock()){return !!this.detailHandle&&now-this.detailWantedAt<=DETAIL_IDLE_MS;}
   noteLifecycle(){this.dirtyInventory=true;}
+  rememberHeader(id,h){
+    if(!h||typeof id!=='string')return;
+    // Only the official parent identity used for project ancestry is retained;
+    // do not keep header titles, cwd, content, or other unrelated metadata.
+    const previous=this.sessionMeta.get(id);
+    this.sessionMeta.set(id,{origin:typeof h.origin==='string'?h.origin:previous?.origin??null,
+      parentSession:typeof h.parentSession==='string'?h.parentSession:previous?.parentSession??null});
+  }
+  ensureDetail(now){
+    if(this.closed||this.detailHandle||this.detailInit||now-this.detailFailedAt<this.refreshMs)return;
+    this.detailInit=Promise.resolve(this.initPromise).then(async()=>{
+      if(this.closed)return;
+      if(!this.handle||!this.data)throw new Error('base usage service unavailable');
+      this.detailHandle=await this.data.register(analyticsDefinition);
+      if(this.closed){await this.detailHandle.dispose?.();this.detailHandle=null;return;}
+      this.detailDirty=true;
+      this.collectLive();
+      if(!this.scanning)this.refresh();
+    }).catch(()=>{this.detailFailedAt=this.clock();}).finally(()=>{this.detailInit=null;});
+    this.detailInit.catch(()=>{});
+  }
+  baseCoverageMissing(){
+    if(!this.inventory||this.listingMissing||this.liveUnavailable)return true;
+    try{
+      return [...this.entries.values()].some(row=>{
+        if(!row.summary||row.source==='recent')return true;
+        const dated=Object.values(row.summary.days).reduce((n,b)=>n+b.reportedCalls+b.missingCalls,0);
+        return dated<row.summary.totals.reportedCalls+row.summary.totals.missingCalls;
+      });
+    }catch{return true;}
+  }
+  readAnalytics(){
+    const now=this.clock();
+    if(this.closed||zone()!==this.timezone)return {...unavailableUsage(now,this.timezone),
+      analytics:{status:'unavailable',periods:{today:null,total:null},days:[]}};
+    if(this.detailHandle&&!this.wantsDetail(now))this.detailDirty=true;
+    this.detailWantedAt=now;
+    const base=this.read();
+    this.ensureDetail(now);
+    if(this.detailHandle&&this.detailDirty&&!this.scanning)this.refresh();
+    const incompleteBase=this.baseCoverageMissing();
+    let status;
+    if(!this.detailHandle)status=this.detailFailedAt!==-Infinity&&!this.detailInit?'unavailable':'loading';
+    else if(this.detailDirty||this.scanning||[...this.entries.keys()].some(id=>this.detailEntries.get(id)?.pending))
+      status='loading';
+    else status=incompleteBase||base.status==='partial'||[...this.entries].some(([id,row])=>{
+      const d=this.detailEntries.get(id);
+      return !d?.summary||d.source==='recent'||row.source==='cold'&&d.signature!==row.signature;
+    })?'partial':'ready';
+    try{
+      return {...base,analytics:analyticsView(this.ctx,this.entries,this.detailEntries,this.sessionMeta,base,now,
+        {status,baseUnknown:incompleteBase})};
+    }catch{
+      let days=[];try{days=dailyActivity(this.entries,now,incompleteBase);}catch{}
+      return {...base,analytics:{status:'unavailable',periods:{today:null,total:null},days}};
+    }
+  }
   ensureInitialized(now){
     if(this.handle||this.initPromise||now-this.initFailedAt<this.refreshMs)return;
     this.initPromise=Promise.resolve().then(async()=>{
@@ -162,12 +248,22 @@ export class UsageMonitor {
     for(const session of live){
       const id=session.id;present.add(id);
       const previous=this.entries.get(id);
+      this.rememberHeader(id,session.header);
       try {
         const raw=this.handle.stateOf(session);
-        if(previous?.source==='live'&&previous.raw===raw)continue;
-        const summary=summaryOf(raw);
-        this.entries.set(id,{source:'live',raw,summary});
+        if(!(previous?.source==='live'&&previous.raw===raw)){
+          const summary=summaryOf(raw);
+          this.entries.set(id,{source:'live',raw,summary});
+        }
       }catch{this.entries.set(id,{source:'live',error:true});}
+      if(this.wantsDetail()){
+        const old=this.detailEntries.get(id);
+        try{
+          const raw=this.detailHandle.stateOf(session);
+          if(!(old?.source==='live'&&old.raw===raw))
+            this.detailEntries.set(id,{source:'live',raw,summary:analyticsSummary(raw)});
+        }catch{this.detailEntries.set(id,{source:'live',error:true});}
+      }
     }
     // Until official persistence inventory reconciles a disposed session,
     // keep its last confirmed data, avoiding transient drops between flush
@@ -178,10 +274,17 @@ export class UsageMonitor {
         this.dirtyInventory=true;
       }
     }
+    if(this.wantsDetail())for(const [id,row] of this.detailEntries){
+      if(row.source==='live'&&!present.has(id)){
+        this.detailEntries.set(id,{source:'recent',summary:row.summary,error:row.error});
+        this.detailDirty=true;this.dirtyInventory=true;
+      }
+    }
   }
   refresh(){
     if(this.closed||!this.handle||this.scanning)return;
     this.scanning=true;this.lastScan=this.clock();this.dirtyInventory=false;
+    const wantDetail=this.wantsDetail();if(wantDetail)this.detailDirty=false;
     const signal=this.abort.signal;
     (async()=>{
       const persist=this.ctx.get?.('sessionPersistence')??this.ctx.sessionPersistence;
@@ -194,7 +297,8 @@ export class UsageMonitor {
       const identity=persist.identity??persist;
       const key=typeof persist.persistenceId==='string'?hash(persist.persistenceId):null;
       if(this.persistentIdentity!==identity){
-        for(const [id,row] of this.entries)if(row.source!=='live')this.entries.delete(id);
+        for(const [id,row] of this.entries)if(row.source!=='live'){this.entries.delete(id);this.sessionMeta.delete(id);}
+        for(const [id,row] of this.detailEntries)if(row.source!=='live')this.detailEntries.delete(id);
         this.persistentIdentity=identity;this.storeKey=key;
       }
       const records=await persist.list({signal});
@@ -203,23 +307,31 @@ export class UsageMonitor {
       const listed=new Map();
       for(const record of records){
         if(typeof record?.header?.id!=='string'||typeof record.revision!=='string')continue;
-        listed.set(record.header.id,record);
+        listed.set(record.header.id,record);this.rememberHeader(record.header.id,record.header);
       }
       // If a list changes while being read, the exact current live source
       // takes precedence; non-live rows disappear only after a fresh list.
       for(const [id,row] of this.entries){
-        if(row.source!=='live'&&!listed.has(id))this.entries.delete(id);
+        if(row.source!=='live'&&!listed.has(id)){this.entries.delete(id);this.sessionMeta.delete(id);this.detailEntries.delete(id);}
       }
       const queue=[];
       for(const [id,record] of listed){
         if(this.entries.get(id)?.source==='live')continue;
         const sig=signature(record,this.timezone);
-        const old=this.entries.get(id);
-        if(old?.source==='cold'&&old.signature===sig&&old.summary)continue;
-        const cached=this.cache.get(key,id,sig);
-        if(cached){this.entries.set(id,{source:'cold',signature:sig,summary:cached});continue;}
-        this.entries.set(id,{source:'cold',signature:sig,pending:true});
-        queue.push({id,record,sig});
+        const old=this.entries.get(id),oldDetail=this.detailEntries.get(id);
+        let needBase=!(old?.source==='cold'&&old.signature===sig&&old.summary),
+          needDetail=wantDetail&&!(oldDetail?.source==='cold'&&oldDetail.signature===sig&&oldDetail.summary);
+        if(needBase){
+          const cached=this.cache.get(key,id,sig);
+          if(cached){this.entries.set(id,{source:'cold',signature:sig,summary:cached});needBase=false;}
+          else this.entries.set(id,{source:'cold',signature:sig,pending:true});
+        }
+        if(needDetail){
+          const cached=this.cache.getDetail(key,id,sig);
+          if(cached){this.detailEntries.set(id,{source:'cold',signature:sig,summary:cached});needDetail=false;}
+          else this.detailEntries.set(id,{source:'cold',signature:sig,pending:true});
+        }
+        if(needBase||needDetail)queue.push({id,record,sig,needBase,needDetail});
       }
       this.inventory=true;this.listingMissing=false;this.lastError=false;
       this.cache.prune(key,new Set(listed.keys()));
@@ -235,7 +347,7 @@ export class UsageMonitor {
       if(!signal.aborted){this.lastError=true;this.listingMissing=true;}
     }).finally(()=>{this.scanning=false;this.lastScan=this.clock();});
   }
-  async readCold(persist,key,{id,record,sig},signal){
+  async readCold(persist,key,{id,record,sig,needBase=true,needDetail=false},signal){
     try{
       if(this.ctx.sessions.get(id)){this.collectLive();return;}
       // The official read-open does not make the session live and does not
@@ -245,19 +357,28 @@ export class UsageMonitor {
       signal.throwIfAborted();
       if(this.ctx.sessions.get(id)){this.collectLive();return;}
       if(!sameHeader(data.header,record.header))throw new Error('usage source changed');
-      const summary=summaryOf(this.handle.stateOf(data));
+      let summary=null,detail=null;
+      if(needBase)try{summary=summaryOf(this.handle.stateOf(data));}catch{}
+      if(needDetail)try{detail=analyticsSummary(this.detailHandle.stateOf(data));}catch{}
       // Persistence revision is opaque. Equal revisions certify that the
       // source hasn't changed throughout this cold read, unlike file dates.
       const current=await persist.stat(id,{signal});
       signal.throwIfAborted();
       if(this.ctx.sessions.get(id)){this.collectLive();return;}
       if(!current||signature(current,this.timezone)!==sig)throw new Error('usage source changed');
-      this.entries.set(id,{source:'cold',signature:sig,summary});
-      this.cache.put(key,id,sig,summary);
+      if(needBase){
+        this.entries.set(id,summary?{source:'cold',signature:sig,summary}:{source:'cold',signature:sig,error:true});
+        if(summary)this.cache.put(key,id,sig,summary);
+      }
+      if(needDetail){
+        this.detailEntries.set(id,detail?{source:'cold',signature:sig,summary:detail}:{source:'cold',signature:sig,error:true});
+        if(detail)this.cache.putDetail(key,id,sig,detail);
+      }
     }catch{
       if(signal.aborted)return;
       if(this.ctx.sessions.get(id)){this.collectLive();return;}
-      this.entries.set(id,{source:'cold',signature:sig,error:true});
+      if(needBase)this.entries.set(id,{source:'cold',signature:sig,error:true});
+      if(needDetail)this.detailEntries.set(id,{source:'cold',signature:sig,error:true});
     }
   }
   snapshot(now=this.clock()){
@@ -296,8 +417,9 @@ export class UsageMonitor {
   close(){
     if(this.closed)return;
     this.closed=true;this.abort.abort();this.cache.close();
-    const handle=this.handle;this.handle=null;
+    const handle=this.handle,detailHandle=this.detailHandle;this.handle=null;this.detailHandle=null;
     Promise.resolve().then(()=>handle?.dispose?.()).catch(()=>{});
-    this.entries.clear();
+    Promise.resolve().then(()=>detailHandle?.dispose?.()).catch(()=>{});
+    this.entries.clear();this.detailEntries.clear();this.sessionMeta.clear();
   }
 }

@@ -33,6 +33,7 @@ const stages = {
 const insideHarness = window.parent !== window;
 let data = {cards:[],sessions:[],workspaces:[]};
 let loading = true, loaded = false, changing = false, current = null, initial = '', conflict = false;
+let newProjectToken=null, editorGeneration=0, pendingProjectSelection=null;
 let drag = null, refreshTicket = 0, readFlight = null, revision = '', snapshotSignature = '';
 let syncError = '', syncFailures = 0, syncTimer = null, syncDue = Infinity;
 let watchController = null, watchTimer = null, watchFailures = 0, pointerHeld = false, pageSuspended = false;
@@ -180,10 +181,12 @@ function notice(where, message = '') {
   n.hidden = !message;
 }
 function controlState() {
-  el('new').disabled = !loaded || !data.workspaces.length || loading || changing;
-  el('workspace').disabled = !!current || loading || changing || data.workspaces.length === 1;
+  el('new').disabled = !loaded || (!data.workspaces.length && !insideHarness) || loading || changing;
+  el('new-project').hidden = !!current || !insideHarness;
+  el('new-project').disabled = !loaded || loading || changing || !!current || !insideHarness;
+  el('workspace').disabled = !!current || loading || changing || data.workspaces.length <= 1;
   const blocked = changing || loading || conflict || !loaded || (current && !editable(current));
-  el('save').disabled = blocked || deleting(current) || !editorWorkspace();
+  el('save').disabled = blocked || deleting(current) || !editorWorkspace() || !!pendingProjectSelection;
   el('delete').disabled = blocked || !canDelete(current);
   el('open-session').disabled = blocked || deleting(current);
   for (const b of document.querySelectorAll('.quick')) b.disabled = loading || changing || !loaded;
@@ -198,6 +201,7 @@ async function api(path, method = 'GET', body, workspaceId, readOptions) {
   }
   const opts = {method, credentials:'same-origin', cache:'no-store'};
   if(readOptions?.signal)opts.signal=readOptions.signal;
+  if(readOptions?.analytics===true&&path==='analytics'&&method==='GET')opts.headers={'X-Board-Analytics':'local'};
   if(readOptions?.known)url.searchParams.set('known',readOptions.known);
   if (body !== undefined) {
     opts.headers = {'Content-Type':'application/json','X-Board-Request':'local'};
@@ -216,14 +220,28 @@ async function api(path, method = 'GET', body, workspaceId, readOptions) {
 }
 // Passive owner-only usage. Maintain a separate, single-flight read so that a
 // failed meter cannot disable a task, invalidate a draft or redraw a column.
+// Token counts always use decimal English/SI-style abbreviations, independent
+// of the Chinese locale. Round across unit boundaries rather than "1000k".
+const tokenInteger=n=>Number.isSafeInteger(n)&&n>=0;
+const tokenExact=new Intl.NumberFormat('en-US');
+const tokenMantissa=new Intl.NumberFormat('en-US',{useGrouping:false,maximumFractionDigits:1});
+function tokenCompact(n){
+  if(!tokenInteger(n))return '—';
+  if(n<1000)return String(n);
+  const units=['k','M','B'],scales=[1e3,1e6,1e9];let i=0;
+  while(i<units.length-1&&Math.round(n/scales[i]*10)>=10000)i++;
+  return tokenMantissa.format(n/scales[i])+units[i];
+}
+const tokenWithExact=n=>tokenInteger(n)?tokenCompact(n)+' Token'+(n>=1000?'（'+tokenExact.format(n)+'）':''):'—';
+let usageSnapshot=null;
 const usageMeter = (() => {
-  const exact = new Intl.NumberFormat('zh-CN'), compact = new Intl.NumberFormat('zh-CN',{notation:'compact',maximumFractionDigits:1});
-  const integer = n => Number.isSafeInteger(n) && n >= 0;
-  const format = (n,short=false) => integer(n) ? (short && n>=10000 ? compact : exact).format(n) : '—';
+  const exact = tokenExact, integer = tokenInteger;
+  const format = (n,short=false) => integer(n) ? (short?tokenCompact(n):exact.format(n)) : '—';
   const line = (id,text) => { const e=el(id); if(e.textContent!==text)e.textContent=text; };
   let timer=null, controller=null, signature='', failures=0, lastRead=-Infinity;
   function display(value) {
     const u=value?.scope==='retained-profile-sessions' && ['loading','ready','partial','unavailable'].includes(value.status) ? value : null;
+    usageSnapshot=u;
     const next=JSON.stringify(u);
     if(next===signature)return;
     signature=next;
@@ -234,6 +252,10 @@ const usageMeter = (() => {
     const badge=!usable?'暂不可用':status==='loading'?'统计中':limited?'部分':!total?'未报告':'';
     line('usage-today',format(today?.totalTokens,true));line('usage-total',format(total?.totalTokens,true));
     line('usage-input',format(total?.inputTokens,true));line('usage-output',format(total?.outputTokens,true));
+    for(const [id,n] of [['usage-today',today?.totalTokens],['usage-total',total?.totalTokens],
+      ['usage-input',total?.inputTokens],['usage-output',total?.outputTokens]]){
+      el(id).title=integer(n)?format(n)+' Token':'用量未报告';
+    }
     el('usage-extra').hidden=!total;el('usage-health').hidden=!badge;line('usage-health',badge);
     const summary='Token 用量：今日 '+format(today?.totalTokens)+'，累计 '+format(total?.totalTokens)+(badge?'（'+badge+'）':'');
     el('token-usage').setAttribute('aria-label',summary+'，查看明细');
@@ -293,6 +315,274 @@ const usageMeter = (() => {
   return { resume(){schedule(Math.max(0,250-(performance.now()-lastRead)));},
     pause(){clearTimeout(timer);timer=null;const c=controller;controller=null;c?.abort();lastRead=-Infinity;} };
 })();
+
+// This independent, passive analysis panel never participates in board/card
+// synchronization or model dispatch. Its expensive journal view is fetched
+// only while the native modal is open and the page visible.
+const analyticsPanel=(()=>{
+  const dialog=el('token-usage-info'), body=dialog.querySelector('.analytics-body');
+  const exact=tokenExact;
+  const dec=new Intl.NumberFormat('zh-CN',{maximumFractionDigits:1});
+  const count=n=>Number.isSafeInteger(n)&&n>=0, measure=n=>typeof n==='number'&&Number.isFinite(n)&&n>=0;
+  const fmt=(n,small=false)=>count(n)?(small?tokenCompact(n):exact.format(n)):'—';
+  const duration=ms=>{
+    if(!measure(ms))return '—';
+    if(ms===0)return '0 秒';
+    if(ms<1000)return '<1 秒';
+    const sec=Math.floor(ms/1000),min=Math.floor(sec/60),hour=Math.floor(min/60);
+    return [hour?hour+' 小时':'',min%60?min%60+' 分':'',sec%60||!hour&&!min?sec%60+' 秒':''].filter(Boolean).join(' ');
+  };
+  const shortDuration=ms=>{
+    if(!measure(ms))return '—';
+    if(ms===0)return '0s';
+    if(ms<1000)return '<1s';
+    const sec=Math.floor(ms/1000),min=Math.floor(sec/60),h=Math.floor(min/60);
+    return h?h+'h'+(min%60?' '+min%60+'m':''):min?min+'m'+(sec%60?' '+sec%60+'s':''):sec+'s';
+  };
+  const comp=[
+    ['systemPrompt','系统提示词',1],['toolDefinitions','工具定义',2],['userMessage','用户消息',3],
+    ['injectedContent','注入内容',4],['skillInjection','技能注入',5],['toolCall','工具调用',6],
+    ['modelReasoning','模型思考',7],['modelReply','模型回复',8],['unattributed','未归类',9]
+  ];
+  const times=[
+    ['modelWait','模型等待',7,'timedModelCalls'],['modelReasoning','模型思考',1,'reasoningBlocks'],
+    ['modelReply','模型回复',8,'replyBlocks'],['toolArguments','工具参数',2,'argumentBlocks'],
+    ['toolExecution','工具执行',6,'timedToolCalls'],['other','其他开销',9,null]
+  ];
+  let period='total',timer=null,controller=null,failures=0,last=null,signature='',heatSignature='',heatDay='';
+  let phase='loading';
+  const range=()=>period==='today'?'今日':'累计';
+  const open=()=>dialog.open&&visiblePage();
+  const text=(id,v)=>{if(el(id).textContent!==v)el(id).textContent=v;};
+  const svg=(tag,attrs)=>{const n=document.createElementNS('http://www.w3.org/2000/svg',tag);for(const [k,v] of Object.entries(attrs))n.setAttribute(k,String(v));return n;};
+  function donut(id,entries,values,center,centerLabel,{timing=false,counts=null,estimated=false}={}){
+    const card=el(id), read=key=>timing?(measure(values?.[key])?values[key]:null):(count(values?.[key])?values[key]:null);
+    const denom=entries.reduce((sum,[key])=>sum+(read(key)??0),0);
+    const wrap=node('div','chart-donut'), chart=svg('svg',{viewBox:'0 0 108 108','aria-hidden':'true'});
+    chart.append(svg('circle',{class:'donut-track',cx:54,cy:54,r:44}));
+    let offset=0;
+    if(denom>0 && Number.isFinite(denom))for(const [key,,series] of entries){
+      const v=read(key);
+      if(!v)continue;
+      const pct=v/denom*100;
+      chart.append(svg('circle',{class:'donut-segment series-'+series,cx:54,cy:54,r:44,pathLength:100,
+        'stroke-dasharray':pct+' '+Math.max(0,100-pct),'stroke-dashoffset':-offset}));
+      offset+=pct;
+    }
+    const mid=node('div','chart-center'),strong=node('strong','',center);mid.append(strong,node('span','',centerLabel));
+    wrap.append(chart,mid);const legend=node('ul','chart-legend');
+    for(const [key,label,series,qty] of entries){
+      const v=read(key),li=node('li',''),line=node('div','chart-label'),name=node('span','chart-name');
+      const color=node('i','chart-swatch series-'+series);color.setAttribute('aria-hidden','true');name.append(color,document.createTextNode(label));
+      const share=v!==null&&denom>0&&Number.isFinite(denom)?dec.format(v/denom*100)+'%':v===0&&denom===0?'0%':'—';
+      line.append(name,node('span','chart-share',share));
+      const value=timing?duration(v):(v===null?'—':(estimated?'≈':'')+fmt(v,true));
+      const number=timing&&qty&&count(counts?.[qty])?' · '+fmt(counts[qty])+' 次':'';
+      const amount=node('span','chart-amount',value+number+(timing&&qty&&!count(counts?.[qty])?' · 次数 —':''));
+      amount.title=timing?duration(v)+number:v===null?'未获得数据':(estimated?'估算 ':'')+fmt(v)+' Token';
+      li.append(line,amount);legend.append(li);
+    }
+    card.replaceChildren(wrap,legend);
+  }
+  function ranking(id,rows,kind,available,coveragePartial){
+    const target=el(id),project=kind==='projects';
+    const raw=Array.isArray(rows)?rows:[];
+    // UI does not infer a count, token amount, or status from missing data.
+    let items=raw.filter(r=>r&&typeof (r.name??r.title)==='string').map(r=>({
+      name:!project&&(r.name??r.title)==='other'?(kind==='commands'?'其他 / 复合命令':'其他（汇总）'):(r.name??r.title),
+      grouped:!project&&(r.name??r.title)==='other',sessions:count(r.sessions)?r.sessions:null,
+      value:count(project?r.tokens:r.count)?(project?r.tokens:r.count):null,
+      partial:r.status==='partial'||r.status==='unknown',status:r.status
+    }));
+    items.sort((a,b)=>(b.value??-1)-(a.value??-1)||a.name.localeCompare(b.name,'zh-CN'));
+    const maximum=items.reduce((m,r)=>Math.max(m,r.value??0),0);
+    const denominator=project?items.reduce((sum,r)=>sum+(r.value??0),0):maximum;
+    const total=items.reduce((sum,r)=>sum+(r.value??0),0);
+    const nouns={projects:'个项目',skills:'种技能',tools:'种工具',commands:'种程序'};
+    const acts={skills:'次加载',tools:'次调用',commands:'次执行'};
+    const incomplete=coveragePartial||items.some(r=>r.value===null||r.partial);
+    const grouped=items.filter(r=>r.grouped).length;
+    const names=grouped?'已列 '+fmt(items.length-grouped)+' '+nouns[kind]+' · 其他汇总':fmt(items.length)+' '+nouns[kind];
+    text(id+'-summary',available?names+(project?' · 按已记录 Token 排序':' · '+(items.some(r=>r.value!==null)||!items.length&&!incomplete?fmt(total):'—')+' '+acts[kind])+(incomplete?'（部分）':''):'暂无可用统计');
+    if(!items.length){target.replaceChildren(node('li','analytics-rank-empty',available&&!incomplete?'暂无记录':available?'部分记录未获得或暂未发现相关事件。':'统计尚未提供数据。'));return;}
+    const lis=items.map((r,i)=>{
+      const li=node('li','analytics-rank-row'),row=node('div','analytics-rank-line'),name=node('span','analytics-rank-name',r.name);
+      name.title=r.name;
+      const value=node('span','analytics-rank-value',r.value!==null?(project?fmt(r.value,true):'×'+fmt(r.value)):'—');
+      value.title=r.value!==null?fmt(r.value)+(project?' Token':' 次'):'未获得数据';
+      row.append(name,value);li.append(row);
+      if(project)li.append(node('span','analytics-rank-sub',(r.sessions!==null?fmt(r.sessions)+' 个会话':'会话数 —')+(r.partial||r.value===null?' · 用量不完整':'')));
+      if(r.value!==null && denominator>0&&Number.isFinite(denominator)){
+        const progress=node('progress','analytics-rank-progress series-'+(i%9+1));progress.max=denominator;progress.value=r.value;
+        progress.setAttribute('aria-label',project?r.name+' 占已知项目 Token 的比例':r.name+' 相对最大已记录次数');
+        li.append(progress);
+      }
+      return li;
+    });
+    target.replaceChildren(...lis);
+  }
+  const dayMs=86400000;
+  const validDay=key=>{
+    if(typeof key!=='string'||!/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(key))return null;
+    const d=new Date(key+'T00:00:00Z');
+    return Number.isFinite(d.getTime())&&d.toISOString().slice(0,10)===key?d:null;
+  };
+  const keyOf=t=>new Date(t).toISOString().slice(0,10);
+  function heatmap(value){
+    const calendar=el('analytics-heatmap'), scroller=calendar.parentElement;
+    const date=validDay(value?.day)||validDay(usageSnapshot?.day), raw=value?.analytics?.days;
+    const next=JSON.stringify([date?.toISOString()||null,Array.isArray(raw)?raw:null]);
+    if(next===heatSignature)return;
+    heatSignature=next;
+    const focused=document.activeElement?.matches('#analytics-heatmap .heat-day')?document.activeElement.dataset.day:null;
+    const x=scroller.scrollLeft;
+    calendar.replaceChildren();
+    if(!date){
+      calendar.hidden=true;calendar.style.removeProperty('--heat-cols');
+      text('analytics-heat-range','近 12 个月');text('analytics-heat-detail','尚未取得统计日期。');return;
+    }
+    calendar.hidden=false;
+    const end=date.getTime(),yearBefore=new Date(end);yearBefore.setUTCFullYear(yearBefore.getUTCFullYear()-1);
+    const start=yearBefore.getTime()+dayMs,lead=(new Date(start).getUTCDay()+6)%7;
+    const weeks=Math.ceil(((end-start)/dayMs+1+lead)/7);
+    const index=new Map();
+    for(const r of Array.isArray(raw)?raw:[]){
+      if(!validDay(r?.day)||!['ready','partial','unknown'].includes(r?.status)||index.has(r.day))continue;
+      index.set(r.day,{status:r.status,tokens:count(r.tokens)?r.tokens:null});
+    }
+    const all=[];
+    for(let t=start;t<=end;t+=dayMs){
+      const day=keyOf(t),r=index.get(day);
+      const status=r?.status==='partial'?'partial':r?.status==='ready'&&r.tokens!==null?'ready':'unknown';
+      all.push({day,t,status,tokens:status==='unknown'?null:r?.tokens??null});
+    }
+    const distribution=all.filter(r=>r.status==='ready'&&r.tokens>0).map(r=>r.tokens).sort((a,b)=>a-b);
+    const quantiles=[.25,.5,.75].map(p=>distribution[Math.max(0,Math.ceil(p*distribution.length)-1)]);
+    const totalReady=all.filter(r=>r.status==='ready').length;
+    const totalPartial=all.filter(r=>r.status==='partial').length;
+    text('analytics-heat-range',keyOf(start)+' 至 '+keyOf(end));
+    text('analytics-heat-help',totalReady+' 天已知 · '+totalPartial+' 天部分 · '+(all.length-totalReady-totalPartial)+' 天未知。非零完整日期按四分位着色；方向键可浏览。');
+    calendar.style.setProperty('--heat-cols',String(weeks));
+    const place=(n,col,row)=>{n.style.gridColumn=String(col);n.style.gridRow=String(row);return n;};
+    for(const [day,label] of [[0,'周一'],[2,'周三'],[4,'周五']])calendar.append(place(node('span','heat-weekday',label),1,day+2));
+    const previousMonth=new Set();let labelCol=-10;
+    for(let i=0;i<all.length;i++){
+      const r=all[i],week=Math.floor((i+lead)/7),month=r.day.slice(0,7);
+      if(!previousMonth.has(month)){
+        previousMonth.add(month);
+        // Prefer the next complete month over a one-or-two-week fragment
+        // at the beginning of a rolling year (all date cells remain).
+        if(i===0&&new Date(r.t).getUTCDate()>15)continue;
+        // The first/last partial week can touch two months. Keep labels
+        // legible instead of laying two month names over the same column.
+        if(week-labelCol>=3){
+          const label=node('span','heat-month',String(new Date(r.t).getUTCMonth()+1)+'月');label.title=month;
+          calendar.append(place(label,week+2,1));labelCol=week;
+        }
+      }
+    }
+    if(!all.some(r=>r.day===heatDay))heatDay=keyOf(end);
+    const labels=new Map(),buttons=[];
+    const choose=(day,{focus=false}={})=>{
+      if(!labels.has(day))return;
+      heatDay=day;
+      for(const btn of buttons)btn.tabIndex=btn.dataset.day===day?0:-1;
+      text('analytics-heat-detail',labels.get(day));
+      if(focus){const target=buttons.find(b=>b.dataset.day===day);target?.focus({preventScroll:true});target?.scrollIntoView({block:'nearest',inline:'nearest'});}
+    };
+    for(const [i,r] of all.entries()){
+      const col=Math.floor((i+lead)/7)+2,row=(i+lead)%7+2;
+      const level=r.status==='unknown'?'unknown':r.status==='partial'?'partial':r.tokens===0?'0':String(1+quantiles.filter(q=>r.tokens>q).length);
+      const label=r.day+'：'+(r.status==='unknown'?'未知（无完整统计）':r.status==='partial'?(r.tokens===null?'用量未报告':tokenWithExact(r.tokens))+'，部分记录':tokenWithExact(r.tokens));
+      labels.set(r.day,label);
+      const b=node('button','heat-day heat-'+level);b.type='button';b.dataset.day=r.day;b.dataset.status=r.status;b.dataset.level=level;
+      b.title=label;b.setAttribute('aria-label',label);b.tabIndex=r.day===heatDay?0:-1;
+      b.addEventListener('focus',()=>choose(r.day));
+      b.addEventListener('pointerenter',()=>text('analytics-heat-detail',label));
+      b.addEventListener('click',()=>choose(r.day));
+      b.addEventListener('keydown',e=>{
+        const steps={ArrowLeft:-7,ArrowRight:7,ArrowUp:-1,ArrowDown:1,Home:-i,End:all.length-1-i};
+        if(!Object.hasOwn(steps,e.key))return;
+        e.preventDefault();const j=Math.max(0,Math.min(all.length-1,i+steps[e.key]));choose(all[j].day,{focus:true});
+      });
+      buttons.push(b);calendar.append(place(b,col,row));
+    }
+    choose(heatDay);scroller.scrollLeft=x;
+    if(focused&&labels.has(focused)){
+      choose(focused);buttons.find(b=>b.dataset.day===focused)?.focus({preventScroll:true});scroller.scrollLeft=x;
+    }
+  }
+  function paint(force=false){
+    if(!dialog.open)return;
+    const value=last,analysis=value?.analytics;
+    const next=JSON.stringify([period,phase,value]);
+    if(!force&&next===signature)return;
+    signature=next;
+    const top=body.scrollTop,p=analysis?.periods?.[period],reported=value?.[period];
+    const partial=analysis?.status==='partial'||value?.status==='partial'||value?.status==='loading';
+    const titles={ready:'分析已更新。',loading:'正在统计保留的会话…',partial:'仅显示已获得的分析记录，可能不完整。',unavailable:'暂时无法读取分析，正在自动重试。'};
+    const coverage=analysis?.coverage??p?.coverage;
+    const cover=coverage&&count(coverage.covered)&&count(coverage.expected)?'（'+fmt(coverage.covered)+' / '+fmt(coverage.expected)+' 个会话）':'';
+    text('analytics-status',(titles[phase]||titles.unavailable)+cover);
+    el('analytics-today').setAttribute('aria-pressed',String(period==='today'));
+    el('analytics-total').setAttribute('aria-pressed',String(period==='total'));
+    const total=count(reported?.totalTokens)?reported.totalTokens:null;
+    donut('analytics-composition',comp,p?.composition,fmt(total,true),range()+'实际 Token',{estimated:true});
+    el('analytics-composition').querySelector('.chart-center strong').title=total!==null?fmt(total)+' Token':'用量未报告';
+    text('analytics-composition-note',p?.composition?'构成为日志估算的分配，比例以已归集类别合计计算；中间总量取模型实际报告。'+(p.compositionPartial||partial?' 部分分类可能不完整。':''):'暂无可用的分类估算；破折号表示未知，而不是零。');
+    const timing=p?.timing;
+    donut('analytics-timing',times,timing,shortDuration(timing?.activeMs),range()+'活跃耗时',{timing:true,counts:timing?.counts});
+    el('analytics-timing').querySelector('.chart-center strong').title=duration(timing?.activeMs);
+    const speed=count(timing?.outputTokens)&&measure(timing?.outputMs)&&timing.outputMs>0?timing.outputTokens/(timing.outputMs/1000):null;
+    text('analytics-speed','输出速度 '+(measure(speed)?dec.format(speed)+' tok/s':'—')+(measure(speed)&&timing?.partial?'（部分）':''));
+    const c=timing?.counts;
+    const observed=count(c?.timedModelCalls)&&count(c?.modelCalls)?'模型计时 '+fmt(c.timedModelCalls)+'/'+fmt(c.modelCalls)+' 次。':'';
+    text('analytics-timing-note',timing?'按可核实的日志区间累计，未将未知耗时计为 0。'+(timing.partial?' 计时可能不完整。':'')+(p?.countsPartial?' 次数可能不完整。':'')+observed:'暂无可用的耗时证据；不以请求数推测耗时。');
+    for(const kind of ['projects','skills','tools','commands'])ranking('analytics-'+kind,p?.[kind],kind,Array.isArray(p?.[kind]),partial||p?.countsPartial===true);
+    heatmap(value);
+    // Preserve the *outer* modal reading position across streamed data
+    // changes. Heatmap focus/its horizontal position are restored separately.
+    body.scrollTop=top;
+  }
+  function schedule(ms){
+    clearTimeout(timer);timer=null;
+    if(!open()||controller)return;
+    timer=setTimeout(read,ms);
+  }
+  async function read(){
+    timer=null;if(!open()||controller)return;
+    const own=controller=new AbortController(),timeout=setTimeout(()=>own.abort(),15000);
+    try{
+      const u=await api('analytics','GET',undefined,undefined,{analytics:true,signal:own.signal});
+      if(controller!==own||!open())return;
+      if(u?.scope!=='retained-profile-sessions'||!u.analytics||typeof u.analytics!=='object')throw Error('统计格式不可用');
+      const status=u.analytics.status;
+      phase=['ready','partial','loading','unavailable'].includes(status)?status:'unavailable';
+      // Exact daily usage can remain available even if the optional detail fold fails.
+      last=u;failures=phase==='unavailable'?Math.min(failures+1,4):0;paint();
+    }catch{
+      if(controller!==own||!open())return;
+      last=null;phase='unavailable';failures=Math.min(failures+1,4);paint();
+    }finally{
+      clearTimeout(timeout);
+      if(controller===own){controller=null;schedule(Math.min(30000,2500*2**failures));}
+    }
+  }
+  function pause(){
+    clearTimeout(timer);timer=null;const c=controller;controller=null;c?.abort();
+  }
+  function show(){
+    if(dialog.open||document.querySelector('dialog[open]'))return;
+    last=null;phase='loading';signature='';heatSignature='';failures=0;
+    dialog.showModal();el('token-usage').setAttribute('aria-expanded','true');
+    paint(true);body.scrollTop=0;el('analytics-close').focus({preventScroll:true});schedule(0);
+  }
+  el('token-usage').addEventListener('click',show);
+  el('analytics-close').addEventListener('click',()=>dialog.close());
+  dialog.addEventListener('close',()=>{pause();el('token-usage').setAttribute('aria-expanded','false');el('token-usage').focus({preventScroll:true});});
+  for(const id of ['today','total'])el('analytics-'+id).addEventListener('click',()=>{if(period!==id){period=id;paint(true);}});
+  return {resume(){if(open())schedule(0);},pause};
+})();
 function renderProject() {
   const picker = el('workspace');
   if (current) {
@@ -306,6 +596,21 @@ function renderProject() {
     picker.value = data.workspaces.length === 1 ? data.workspaces[0].id :
       projectExists(previous) ? previous : '';
   }
+}
+function dismissProjectPicker() {
+  if (insideHarness && newProjectToken) window.parent.postMessage({type:'board-project-picker-dismiss',requestId:newProjectToken},location.origin);
+  newProjectToken=null;pendingProjectSelection=null;
+}
+function applyPendingProject() {
+  const choice=pendingProjectSelection;
+  if (!choice || !el('editor').open || current || choice.requestId!==newProjectToken || !projectExists(choice.workspaceId)) return false;
+  const previous=editorWorkspace(), oldSession=el('session').value;
+  renderProject();el('workspace').value=choice.workspaceId;
+  renderSessions(previous===choice.workspaceId?oldSession:null);
+  pendingProjectSelection=null;
+  if(el('form-error').textContent==='正在同步刚选择的 DSH 项目，请稍候。')notice('form-error');
+  notify('已选择 DSH 项目。');
+  return true;
 }
 function unavailableBinding(s) {
   if(!s || current?.workspaceId===s.workspaceId&&current.sessionId===s.id)return false;
@@ -379,7 +684,7 @@ function repairOpenEditor(previous,next) {
             JSON.stringify(previous.sessions)!==JSON.stringify(next.sessions)) {
     const selected=el('session').value,project=editorWorkspace();
     if(JSON.stringify(previous.workspaces)!==JSON.stringify(next.workspaces))renderProject();
-    renderSessions(project===editorWorkspace()?selected:null);
+    if(!applyPendingProject())renderSessions(project===editorWorkspace()?selected:null);
   }
 }
 async function refresh({background=false}={}) {
@@ -410,6 +715,7 @@ async function refresh({background=false}={}) {
       revision=candidate;snapshotSignature=signature;
     }
     loaded=true;syncFailures=0;clearSyncError();
+    applyPendingProject();
     if(!wasLoaded)redraw=true;
     if(bridgeError&&el('page-error').hidden)notice('page-error',bridgeError);
   } catch(err) {
@@ -471,11 +777,11 @@ function ensureWatch(delay=0) {
 }
 function resumeLive() {
   if(!visiblePage())return;
-  scheduleSync(0);ensureWatch();usageMeter.resume();
+  scheduleSync(0);ensureWatch();usageMeter.resume();analyticsPanel.resume();
 }
 function pauseLive() {
   if(syncTimer!==null)clearTimeout(syncTimer);
-  syncTimer=null;syncDue=Infinity;stopWatch();abandonBackgroundRead();usageMeter.pause();
+  syncTimer=null;syncDue=Infinity;stopWatch();abandonBackgroundRead();usageMeter.pause();analyticsPanel.pause();
 }
 function stateDate(value, full = false) {
   if (!value) return '';
@@ -645,7 +951,7 @@ function render() {
     entry.count.textContent=String(cards.length);
     entry.stack.hidden=!cards.length;entry.empty.hidden=!!cards.length;
     entry.emptyText.textContent=!loaded?'暂未加载':filtered?'没有匹配的任务':stage.empty;
-    entry.create.hidden=filtered||id!=='todo'||!loaded||!data.workspaces.length;
+    entry.create.hidden=filtered||id!=='todo'||!loaded||(!data.workspaces.length&&!insideHarness);
     const nextCards=new Map(),nextNodes=[];
     for(const c of cards) {
       const key=cardKey(c),signature=cardRenderSignature(c),old=entry.cards.get(key);
@@ -711,8 +1017,10 @@ function sessionAction() {
   }
 }
 function openEditor(c) {
-  if (changing || loading || !loaded || deleting(c) || nativeWait(c) || (!c && !data.workspaces.length)) return;
+  if (changing || loading || !loaded || deleting(c) || nativeWait(c) || (!c && !data.workspaces.length && !insideHarness)) return;
+  dismissProjectPicker();
   current = c; conflict = false;
+  if(!c&&insideHarness)newProjectToken='draft-'+Date.now()+'-'+(++editorGeneration)+'-'+Math.random().toString(36).slice(2);
   const unavailable = !!c && !editable(c), done = c?.status === 'done';
   el('project-unavailable').hidden = !unavailable;
   el('workspace').replaceChildren();
@@ -740,7 +1048,7 @@ function openEditor(c) {
   el('cancel').textContent = unavailable ? '关闭' : '取消';
   initial = draft(); controlState(); el('editor').showModal();
   requestModels();
-  if (!c) (data.workspaces.length > 1 ? el('workspace') : el('title')).focus(); else el('close-editor').focus();
+  if (!c) (data.workspaces.length === 0 && insideHarness ? el('new-project') : data.workspaces.length > 1 ? el('workspace') : el('title')).focus(); else el('close-editor').focus();
 }
 let confirmResolve;
 function ask(title, msg, yes, danger = false) {
@@ -760,6 +1068,11 @@ async function closeEditor() {
   el('editor').close();
 }
 el('editor').addEventListener('cancel',e => { e.preventDefault(); void closeEditor(); });
+el('editor').addEventListener('close',()=>{if(!el('editor').open)dismissProjectPicker();});
+el('new-project').addEventListener('click',()=>{
+  if(!insideHarness||!newProjectToken||current||!el('editor').open||!loaded||loading||changing)return;
+  window.parent.postMessage({type:'board-project-picker',requestId:newProjectToken,selectedId:editorWorkspace()||undefined},location.origin);
+});
 for (const id of ['cancel','close-editor']) el(id).addEventListener('click',closeEditor);
 el('add-check').addEventListener('click',() => addCheck('' ,false,true));
 el('session').addEventListener('change',sessionAction);
@@ -851,7 +1164,7 @@ async function move(c, status) {
 }
 el('card-form').addEventListener('submit',async e => {
   e.preventDefault();
-  if (changing || loading || conflict || deleting(current)) return;
+  if (changing || loading || conflict || deleting(current) || pendingProjectSelection) return;
   const value = fields(), c = current, workspaceId = editorWorkspace();
   if (!projectExists(workspaceId) || (c && !editable(c))) { notice('form-error','请选择仍然可用的所属项目。'); return; }
   if(unavailableBinding(scopedSessions(workspaceId).find(s=>s.id===value.sessionId))) {
@@ -1266,12 +1579,24 @@ el('search').addEventListener('input',render);
 el('reset').addEventListener('click',() => { el('search').value = ''; render(); el('search').focus(); });
 el('workspace').addEventListener('change',() => {
   if (!current) {
+    pendingProjectSelection=null;
+    if(el('form-error').textContent==='正在同步刚选择的 DSH 项目，请稍候。')notice('form-error');
     renderSessions(); // A new destination never retains a session from another project.
     controlState();
   }
 });
 window.addEventListener('message', e => {
   if (!insideHarness || e.source !== window.parent || e.origin !== location.origin) return;
+  if (e.data?.type==='board-project-picked'||e.data?.type==='board-project-picker-error') {
+    if(!newProjectToken||e.data.requestId!==newProjectToken||current||!el('editor').open)return;
+    if(e.data.type==='board-project-picker-error'){
+      notice('form-error',typeof e.data.error==='string'?e.data.error.slice(0,500):'DSH 项目选择器暂不可用。');return;
+    }
+    if(typeof e.data.workspaceId!=='string'||!e.data.workspaceId||e.data.workspaceId.length>512)return;
+    pendingProjectSelection={requestId:newProjectToken,workspaceId:e.data.workspaceId};
+    if(!applyPendingProject())notice('form-error','正在同步刚选择的 DSH 项目，请稍候。');
+    controlState();void refresh();return;
+  }
   if (e.data?.type === 'board-models') {
     const chosen = el('editor').open ? selectedModel() : null;
     catalogReady = true;

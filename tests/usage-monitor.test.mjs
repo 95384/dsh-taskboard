@@ -6,19 +6,20 @@ import { tmpdir } from 'node:os';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { UsageMonitor } from '../usage-monitor.mjs';
 import { usageDefinition,localDay } from '../usage-fold.mjs';
+import { analyticsDefinition } from '../analytics-fold.mjs';
 
 const sample={inputTokens:7,cacheReadTokens:5,cacheWriteTokens:3,outputTokens:2,totalTokens:17};
 const header=(id,isSeeded=false)=>({id,createdAt:100,version:4,isSeeded});
 const message=(seq,time,usage=sample)=>({type:'assistant/message',seq,time,data:{turn:seq+1,step:0,usage}});
 const absent=(seq,time)=>({type:'assistant/message',seq,time,data:{turn:seq+1,step:0}});
-function stateFor(header,events,cut=0){
-  let s=usageDefinition.init(header,cut);
-  for(const e of events)s=usageDefinition.apply(s,e);
+function stateFor(header,events,cut=0,definition=usageDefinition){
+  let s=definition.init(header,cut);
+  for(const e of events)s=definition.apply(s,e);
   return s;
 }
 function fixture(t,dir=mkdtempSync(join(tmpdir(),'dsh-usage-monitor-'))){
   t.after(()=>rmSync(dir,{recursive:true,force:true}));
-  let now=new Date(2026,11,29,12).getTime(),listCalls=0,openCalls=0,active=0,maxActive=0,modelCalls=0,brokenList=false;
+  let now=new Date(2026,11,29,12).getTime(),listCalls=0,openCalls=0,active=0,maxActive=0,modelCalls=0,brokenList=false,detailRegisters=0;
   const rows=new Map(),states=new Map(),live=new Map();
   const ctx={sessions:{list:()=>[...live.values()],get:id=>live.get(id)}};
   const identity=Symbol('store');
@@ -26,7 +27,7 @@ function fixture(t,dir=mkdtempSync(join(tmpdir(),'dsh-usage-monitor-'))){
     listCalls++;if(brokenList)throw Error('listing failure');return [...rows.values()].map(row=>({...row}));
   },stat:async id=>rows.get(id)};
   const data={
-    register(def){assert.equal(def,usageDefinition);return Promise.resolve({stateOf:source=>source.state,dispose(){}});},
+    register(def){assert.ok(def===usageDefinition||def===analyticsDefinition);if(def===analyticsDefinition)detailRegisters++;return Promise.resolve({stateOf:source=>def===usageDefinition?source.state:source.analytics,dispose(){}});},
     async open(id,{mode,signal}){assert.equal(mode,'read');signal.throwIfAborted();openCalls++;active++;maxActive=Math.max(maxActive,active);
       try{await sleep(12);signal.throwIfAborted();const row=states.get(id);if(!row)throw Error('unreadable');return row;}
       finally{active--;}
@@ -34,11 +35,11 @@ function fixture(t,dir=mkdtempSync(join(tmpdir(),'dsh-usage-monitor-'))){
   };
   ctx.get=name=>name==='sessionData'?data:name==='sessionPersistence'?persist:undefined;
   ctx.sessionController={prompt(){modelCalls++;throw Error('must never prompt');}};
-  function add(id,events,{seeded=false,cut=0,revision='r1',broken=false,liveSource=false}={}){
-    const h=header(id,seeded);
+  function add(id,events,{seeded=false,cut=0,revision='r1',broken=false,liveSource=false,parentSession,origin}={}){
+    const h={...header(id,seeded),...(parentSession?{parentSession}:{}),...(origin?{origin}:{})};
     if(!liveSource)rows.set(id,{header:h,revision,eventCount:events.length});
-    if(!broken)states.set(id,{header:h,state:stateFor(h,events,cut)});
-    if(liveSource)live.set(id,{id,header:h,state:stateFor(h,events,cut)});
+    if(!broken)states.set(id,{header:h,state:stateFor(h,events,cut),analytics:stateFor(h,events,cut,analyticsDefinition)});
+    if(liveSource)live.set(id,{id,header:h,state:stateFor(h,events,cut),analytics:stateFor(h,events,cut,analyticsDefinition)});
   }
   const monitors=[];
   function make(){const m=new UsageMonitor(ctx,dir,{clock:()=>now,refreshMs:100,retryMs:50});monitors.push(m);return m;}
@@ -52,7 +53,7 @@ function fixture(t,dir=mkdtempSync(join(tmpdir(),'dsh-usage-monitor-'))){
     assert.fail('usage inventory did not finish');
   }
   return {ctx,dir,add,make,ready,rows,states,live,get now(){return now;},advance:ms=>{now+=ms;},
-    counts:()=>({listCalls,openCalls,maxActive,modelCalls}),failList:()=>{brokenList=true;}};
+    counts:()=>({listCalls,openCalls,maxActive,modelCalls,detailRegisters}),failList:()=>{brokenList=true;}};
 }
 
 test('cold aggregate uses official revisions, distinct live id precedence, fork cut, date, missing and bounded reads',async t=>{
@@ -112,4 +113,55 @@ test('timezone day changes recompute without a corpus read; unknown date never b
   // One malformed old timestamp remains in lifetime, not a fabricated day.
   f.add('unknown-day',[message(0,NaN)]);f.advance(120);
   const undated=await f.ready(m);assert.equal(undated.status,'partial');assert.equal(undated.today,null);assert.equal(undated.total.totalTokens,34);
+});
+
+test('owner details lazily share revision-aware corpus, preserve exact totals, heatmap and project membership',async t=>{
+  const f=fixture(t),old=f.now-24*3600000,today=f.now;
+  const project={id:'a',title:'Project A',sessionIds:['parent','fork'],getSessionHeaders(){return [];}};
+  f.ctx.workspaceRegistry={list:()=>[project],get:id=>id===project.id?project:null};
+  f.add('parent',[message(0,old)]);
+  f.add('fork',[message(0,old),message(1,today)],{seeded:true,cut:1});
+  f.add('child',[message(0,today)],{origin:'subagent',parentSession:'parent'});
+  f.add('missing',[absent(0,old)]);
+  const m=f.make(),initial=await f.ready(m);
+  assert.equal(initial.total.totalTokens,51);
+  assert.equal(initial.today.totalTokens,34);
+  assert.equal(f.counts().detailRegisters,0,'compact meter must not register expensive details');
+  const baseOpen=f.counts().openCalls;
+  const first=m.readAnalytics();
+  assert.equal(first.analytics.status,'loading');
+  async function ready(instance){
+    for(let i=0;i<150;i++){
+      const snap=instance.readAnalytics();
+      if(snap.analytics.status!=='loading')return snap;
+      await sleep(10);
+    }
+    assert.fail('detail inventory did not finish');
+  }
+  const x=await ready(m);
+  assert.equal(f.counts().detailRegisters,1);
+  assert.equal(f.counts().openCalls,baseOpen+4);
+  assert.equal(x.total.totalTokens,51);assert.equal(x.today.totalTokens,34);
+  const p=x.analytics.periods.total;
+  assert.equal(Object.values(p.composition).reduce((a,b)=>a+b,0),51);
+  assert.equal(p.compositionEstimated,true);
+  const a=p.projects.find(x=>x.name==='Project A');
+  assert.equal(a.sessions,3);assert.equal(a.tokens,51);
+  assert.equal(p.projects.find(x=>x.name==='未归属项目').tokens,null);
+  const days=x.analytics.days, todayCell=days.find(d=>d.day===localDay(today)), oldCell=days.find(d=>d.day===localDay(old));
+  assert.ok(days.length>=365&&days.length<=366);assert.equal(todayCell.tokens,34);assert.equal(todayCell.status,'ready');
+  assert.equal(oldCell.tokens,17);assert.equal(oldCell.status,'partial');
+  assert.ok(days.some(d=>d.tokens===0&&d.status==='ready'));
+  const before=f.counts();for(let i=0;i<8;i++)m.readAnalytics();assert.deepEqual(f.counts(),before);
+  // Separate detail cache survives restart. Reopen only changed revision, not
+  // all sessions; no provider calls.
+  m.close();const reboot=f.make();await f.ready(reboot);const afterBase=f.counts().openCalls;
+  const again=await ready(reboot);assert.equal(again.total.totalTokens,51);assert.equal(f.counts().openCalls,afterBase);
+  f.advance(31000);
+  f.add('parent',[message(0,old),message(1,today)],{revision:'r2'});
+  await f.ready(reboot);const compactOpen=f.counts().openCalls;
+  assert.equal(reboot.read().today.totalTokens,51);
+  const updated=await ready(reboot);assert.equal(updated.today.totalTokens,51);
+  assert.equal(f.counts().openCalls,compactOpen+1,'after inactivity only changed detail revision should reopen');
+  assert.equal(f.counts().modelCalls,0);assert.equal(f.counts().maxActive,2);
 });

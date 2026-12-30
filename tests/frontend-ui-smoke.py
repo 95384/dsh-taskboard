@@ -35,7 +35,27 @@ def run(top,url):
     usage_total={**usage_fields,"totalTokens":34567,"inputTokens":30567,"outputTokens":4000,"uncachedInputTokens":30000,"cacheReadTokens":560,"cacheWriteTokens":7}
     usage={"scope":"retained-profile-sessions","status":"ready","today":usage_day.copy(),"total":usage_total.copy(),
            "day":"2026-12-31","timezone":"Asia/Shanghai","sessions":{"total":3,"scanned":3,"unavailable":0}}
-    usage_reads=[];usage_down=[False]
+    usage_reads=[];usage_down=[False];analytics_reads=[];analytics_down=[False]
+    keys=("systemPrompt","toolDefinitions","userMessage","injectedContent","skillInjection","toolCall","modelReasoning","modelReply","unattributed")
+    def analytics_period(total,day=False):
+        sample=[11,12,13,14,15,16,17,18]
+        if not day: sample=[n*100 for n in sample]
+        composition=dict(zip(keys,sample+[total-sum(sample)]))
+        return {"composition":composition,"compositionEstimated":True,"compositionPartial":False,
+            "coverage":{"covered":3,"expected":3},"countsPartial":False,
+            "timing":{"modelWait":1000,"modelReasoning":2000,"modelReply":1500,"toolArguments":500,
+                "toolExecution":3000,"other":2000,"activeMs":10000,"outputTokens":300,"outputMs":2000,"partial":False,
+                "counts":{"modelCalls":9,"timedModelCalls":8,"reasoningBlocks":3,"replyBlocks":4,"argumentBlocks":2,"timedToolCalls":5}},
+            "projects":[{"id":"a","name":"甲项目","sessions":2,"tokens":total-3,"status":"ready"},
+                        {"id":"b","name":"<img onerror=BAD> 乙项目","sessions":1,"tokens":3,"status":"ready"}],
+            "skills":[{"name":"code-review","count":2}],"tools":[{"name":"read","count":4},{"name":"shell","count":2}],
+            "commands":[{"name":"git","count":2},{"name":"python3","count":1},{"name":"other","count":8}]}
+    analytics={"status":"ready","periods":{"today":analytics_period(163,True),"total":analytics_period(34567)},
+        "days":[{"day":"2026-03-01","tokens":0,"status":"ready"}]+
+        [{"day":"2026-03-%02d"%day,"tokens":10*(day-1),"status":"ready"} for day in range(2,10)]+
+        [{"day":"2026-03-10","tokens":123,"status":"partial"},{"day":"2026-03-11","tokens":None,"status":"unknown"},
+         {"day":"2026-12-31","tokens":163,"status":"ready"},{"day":"2026-10-11","tokens":1000000000,"status":"ready"}]}
+
     top.on("pageerror",lambda exc: errors.append(str(exc)))
     def card(wid,cid,**values):
         return {"id":cid,"workspaceId":wid,"workspaceTitle":projects.get(wid,"已移除项目"),
@@ -57,6 +77,11 @@ def run(top,url):
     def api(route):
         req=route.request;u=urlparse(req.url);m=req.method
         if m=="GET":
+            if u.path.endswith("/analytics"):
+                assert not u.query and req.headers.get("x-board-analytics")=="local"
+                analytics_reads.append(time.monotonic())
+                if analytics_down[0]: route.fulfill(status=503,json={"error":"analysis temporarily unavailable"});return
+                route.fulfill(json={**usage,"analytics":analytics});return
             if u.path.endswith("/usage"):
                 assert not u.query and req.method=="GET"
                 usage_reads.append(time.monotonic())
@@ -164,6 +189,14 @@ def run(top,url):
             return {"type":"board-execution","workspaceId":wid,"cardId":c["id"],"phase":"done"}
         if kind=="board-open-session":
             assert msg["id"]==sessions[msg["workspaceId"]]; opens.append(msg);return None
+        # The real v124 Native Workspace picker bridge also consumes a
+        # dismissal when any new-editor lifetime closes. Here this test
+        # deliberately never opens the native picker; accept only its
+        # harmless request-scoped cleanup, and leave real picking/creation
+        # to native-project-create-smoke.py.
+        if kind=="board-project-picker-dismiss":
+            assert isinstance(msg.get("requestId"),str) and 0<len(msg["requestId"])<=128
+            return None
         raise AssertionError("Unexpected native bridge message: "+kind)
 
     top.expose_function("fixtureBridge",bridge)
@@ -340,7 +373,7 @@ def run(top,url):
         expect(tile).to_have_count(0,timeout=12000)
         assert (len(writes),len(executions),len(reworks))==baseline and not errors,errors
         print("PASS: exactly one detail vertical scrollbar, fixed header, long Prompt/chat/native questions/open audit and growing draft; horizontal code/table retained; genuine wheel and passive-update scroll/focus preservation at 1920x1032,1282x820,360x740,760x440; all controls reachable, zero writes/dispatches.",flush=True)
-    test_detail_scroll()
+    if environ.get("DSH_TEST_ANALYTICS_ONLY")!="1":test_detail_scroll()
     if environ.get("DSH_TEST_DETAIL_SCROLL_ONLY")=="1":
         return
     assert not q("#priority-filter,#priority,[data-priority]").count()
@@ -351,11 +384,52 @@ def run(top,url):
     expect(q("#app select#workspace")).to_have_count(0)
     # Header meter: local retained sessions, not a context-window estimate.
     # Polling it must not dirty cards, move focus or add a single write.
+    assert not analytics_reads,"Expensive analytics must not read while the dialog is closed"
     q("#token-usage").focus();top.keyboard.press("Enter")
     expect(q("#token-usage-info")).to_be_visible()
+    expect(q("#analytics-status")).to_contain_text("分析已更新",timeout=12000)
+    expect(q("#analytics-composition .chart-legend li")).to_have_count(9)
+    expect(q("#analytics-timing .chart-legend li")).to_have_count(6)
+    expect(q("#analytics-composition .chart-center strong")).to_have_text("34.6k")
+    expect(q("#analytics-speed")).to_contain_text("150 tok/s")
+    expect(q("#analytics-projects")).to_contain_text("甲项目")
+    expect(q("#analytics-projects")).to_contain_text("<img onerror=BAD> 乙项目")
+    assert not q("#analytics-projects img,#analytics-projects [onerror]").count()
+    expect(q("#analytics-skills")).to_contain_text("code-review")
+    expect(q("#analytics-tools")).to_contain_text("shell")
+    expect(q("#analytics-commands")).to_contain_text("git")
+    expect(q("#analytics-commands")).to_contain_text("其他 / 复合命令")
+    expect(q("#analytics-commands-summary")).to_contain_text("已列 2 种程序 · 其他汇总 · 11 次执行")
+    expect(q("#analytics-history,#analytics-detail-history")).to_have_count(0)
+    expect(q("#analytics-total")).to_have_attribute("aria-pressed","true")
+    q("#analytics-today").click()
+    expect(q("#analytics-today")).to_have_attribute("aria-pressed","true")
+    expect(q("#analytics-composition .chart-center strong")).to_have_text("163")
+    q("#analytics-total").click();expect(q("#analytics-composition .chart-center strong")).to_have_text("34.6k")
+    expect(q("#analytics-heatmap .heat-day")).to_have_count(365)
+    assert set(q("#analytics-heatmap .heat-day").evaluate_all("(els)=>els.map(e=>e.dataset.level)"))=={"0","1","2","3","4","partial","unknown"}
+    expect(q('#analytics-heatmap [data-day="2026-03-01"]')).to_have_attribute("data-level","0")
+    expect(q('#analytics-heatmap [data-day="2026-03-10"]')).to_have_attribute("data-status","partial")
+    expect(q('#analytics-heatmap [data-day="2026-03-11"]')).to_have_attribute("data-status","unknown")
+    expect(q('#analytics-heatmap [data-day="2026-03-12"]')).to_have_attribute("data-status","unknown")
+    expect(q('#analytics-heatmap [data-day="2026-10-11"]')).to_have_attribute("title","2026-10-11：1B Token（1,000,000,000）")
+    expect(q("#analytics-composition .chart-center strong")).to_have_attribute("title","34,567 Token")
+    expect(q("#usage-total")).to_have_attribute("title","34,567 Token")
+    expect(q('#analytics-heatmap [data-day="2026-12-31"]')).to_have_attribute("tabindex","0")
+    cell=q('#analytics-heatmap [data-day="2026-03-10"]')
+    cell.hover();expect(q("#analytics-heat-detail")).to_contain_text("123 Token")
+    cell.focus();cell.press("ArrowDown")
+    expect(q('#analytics-heatmap [data-day="2026-03-11"]')).to_be_focused()
+    expect(q("#analytics-heat-detail")).to_contain_text("未知")
+
     expect(q("#usage-scope")).to_contain_text("Asia/Shanghai")
-    expect(q("#usage-today")).to_have_text("163");expect(q("#usage-total")).to_have_text("3.5万")
-    expect(q("#usage-input")).to_have_text("3.1万");expect(q("#usage-output")).to_have_text("4,000")
+    expect(q("#usage-today")).to_have_text("163");expect(q("#usage-total")).to_have_text("34.6k")
+    expect(q("#usage-input")).to_have_text("30.6k");expect(q("#usage-output")).to_have_text("4k")
+    if environ.get("DSH_TEST_ANALYTICS_SCREENSHOT"):
+        top.set_viewport_size({"width":1440,"height":1032})
+        q("#token-usage-info .analytics-body").evaluate("e=>e.scrollTop=0")
+        q("#token-usage-info").screenshot(path=environ["DSH_TEST_ANALYTICS_SCREENSHOT"])
+
     def metric(label):
         return q("#usage-metrics tr").filter(has=page.get_by_role("rowheader",name=label,exact=True)).locator("td")
     assert metric("总 Token").all_text_contents()==["163","34,567"]
@@ -369,7 +443,68 @@ def run(top,url):
         assert max(b["y"]+b["height"]/2 for b in boxes)-min(b["y"]+b["height"]/2 for b in boxes)<2,boxes
         assert q("#token-usage-info").evaluate("e=>e.scrollWidth<=e.clientWidth+1")
         assert q("#token-usage").evaluate("e=>e.scrollWidth<=e.clientWidth+1")
+        geo=q("#token-usage-info").evaluate("""d=>{
+          const body=d.querySelector('.analytics-body'), cards=[...d.querySelectorAll('.analytics-main-grid>.analytics-card,.analytics-rank-grid>.analytics-card')];
+          const grid=d.querySelector('.analytics-heat-scroll');
+          return {v:[...d.querySelectorAll('*')].filter(e=>e.getClientRects().length&&e.scrollHeight>e.clientHeight+2&&/auto|scroll/.test(getComputedStyle(e).overflowY)).map(e=>e.className||e.id),
+            outer:body.scrollWidth-body.clientWidth,heat:grid.scrollWidth-grid.clientWidth,close:d.querySelector('#analytics-close').getBoundingClientRect().bottom,
+            bottom:d.getBoundingClientRect().bottom,cards:cards.length,main:getComputedStyle(d.querySelector('.analytics-main-grid')).gridTemplateColumns,
+            rank:getComputedStyle(d.querySelector('.analytics-rank-grid')).gridTemplateColumns};
+        }""")
+        assert geo["v"]==["analytics-body"] and geo["outer"]<=2 and geo["close"]<geo["bottom"] and geo["cards"]==6,geo
+        if w==1282:assert len(geo["main"].split())==2 and len(geo["rank"].split())==4,geo
+        if w==360:assert geo["heat"]>20 and len(geo["main"].split())==1 and len(geo["rank"].split())==1,geo
+    top.set_viewport_size({"width":1282,"height":820})
+    q('#analytics-heatmap [data-day="2026-03-11"]').focus()
+    scroll=q("#token-usage-info .analytics-body");scroll.evaluate("e=>e.scrollTop=Math.min(220,e.scrollHeight-e.clientHeight)")
+    before_pos=scroll.evaluate("e=>e.scrollTop")
+    analytics["days"][9].update(tokens=321,status="partial")
+    expect(q('#analytics-heatmap [data-day="2026-03-10"]')).to_have_attribute("title","2026-03-10：321 Token，部分记录",timeout=8000)
+    expect(q('#analytics-heatmap [data-day="2026-03-11"]')).to_be_focused()
+    assert abs(scroll.evaluate("e=>e.scrollTop")-before_pos)<=2
+    # Optional detail-fold failure is not the same as loss of transport:
+    # an authoritative 200 can contain exact reported usage/daily activity
+    # while composition, timing and rankings are explicitly unavailable.
+    saved_periods=analytics["periods"]
+    analytics.update(status="unavailable",periods={"today":None,"total":None})
+    expect(q("#analytics-status")).to_contain_text("暂时无法读取分析",timeout=8000)
+    expect(q("#analytics-composition .chart-center strong")).to_have_text("34.6k")
+    assert q("#analytics-composition .chart-amount").all_text_contents()==["—"]*9
+    expect(q("#analytics-timing .chart-center strong")).to_have_text("—")
+    expect(q('#analytics-heatmap [data-day="2026-03-10"]')).to_have_attribute("title","2026-03-10：321 Token，部分记录")
+    expect(q('#analytics-heatmap [data-day="2026-10-11"]')).to_have_attribute("title","2026-10-11：1B Token（1,000,000,000）")
+    q('#analytics-heatmap [data-day="2026-10-11"]').hover()
+    expect(q("#analytics-heat-detail")).to_contain_text("1B Token")
+    expect(q("#usage-total")).to_have_text("34.6k")
+    # A network error, on the other hand, cannot claim old days are known.
+    analytics_down[0]=True
+    expect(q('#analytics-heatmap [data-day="2026-10-11"]')).to_have_attribute("data-status","unknown",timeout=12000)
+    expect(q("#analytics-composition .chart-center strong")).to_have_text("—")
+    assert set(q("#analytics-heatmap .heat-day").evaluate_all("(els)=>els.map(e=>e.dataset.status)"))=={"unknown"}
+    expect(q("#usage-total")).to_have_text("34.6k")
+    top.keyboard.press("Escape");expect(q("#token-usage-info")).to_be_hidden();expect(q("#token-usage")).to_be_focused()
+    # Reopen immediately rather than waiting out network-failure backoff.
+    # This also verifies closed polling at the normal healthy 2.5s interval.
+    analytics_down[0]=False;analytics.update(status="ready",periods=saved_periods)
+    q("#token-usage").click();expect(q("#analytics-status")).to_contain_text("分析已更新",timeout=8000)
+    expect(q('#analytics-heatmap [data-day="2026-10-11"]')).to_have_attribute("data-status","ready")
+    # A short initial calendar fragment should keep its dates but not crowd
+    # out the label for January, the first complete month of this window.
+    usage["day"]="2026-12-29"
+    expect(q("#analytics-heat-range")).to_have_text("2025-12-30 至 2026-12-29",timeout=8000)
+    expect(q('#analytics-heatmap [data-day="2025-12-30"]')).to_have_count(1)
+    expect(q('#analytics-heatmap [data-day="2025-12-31"]')).to_have_count(1)
+    expect(q("#analytics-heatmap .heat-day")).to_have_count(365)
+    expect(q('#analytics-heatmap .heat-month[title="2025-12"]')).to_have_count(0)
+    expect(q('#analytics-heatmap .heat-month[title="2026-01"]')).to_have_text("1月")
+    expect(q("#analytics-heatmap .heat-month")).to_have_count(12)
+    labels=q("#analytics-heatmap .heat-month").evaluate_all("(nodes)=>nodes.map(n=>{const r=n.getBoundingClientRect();return [r.left,r.right]})")
+    assert all(a[1]<=b[0]+1 for a,b in zip(labels,labels[1:])),labels
+    usage["day"]="2026-12-31"
     top.keyboard.press("Escape");expect(q("#token-usage-info")).to_be_hidden()
+    closed_reads=len(analytics_reads);top.wait_for_timeout(3400);assert len(analytics_reads)==closed_reads,"Closed modal must stop analytics polling"
+    print("PASS: analytics 200 detail-unavailable retains exact known/partial daily cells; transport failure resets activity to unknown while independent usage still works.",flush=True)
+    print("PASS: independent local analytics modal, exact usage unchanged, Token and timing JIT charts, actual ranking counts, safe literal names, 365-day calendar four quantiles/zero/partial/unknown, keyboard and hover, 1282/760/360 responsive single scroll, retained focus/position, independent failure, no expensive closed polling or writes.",flush=True)
     top.set_viewport_size({"width":1200,"height":740})
     q("#search").focus();page.evaluate("window.__originalMeterCard=document.querySelector('.card')")
     usage.update(status="partial");usage["total"].update(missingCalls=1,cacheReadIncomplete=1,cacheReadTokens=0,unclassifiedCacheTokens=560)
@@ -385,7 +520,24 @@ def run(top,url):
     usage_down[0]=False;usage.update(status="ready",today=usage_day.copy(),total=usage_total.copy())
     expect(q("#usage-today")).to_have_text("163",timeout=7800);expect(q("#usage-health")).to_be_hidden()
     top.keyboard.press("Escape");expect(q("#token-usage-info")).to_be_hidden();assert not writes and not executions
-    print("PASS: passive Token header, exact today/all-time/cache popover, incomplete/unknown/404 and recovery; 1282x820/760x420/360x440 geometry; no card redraw, lost focus or sends.",flush=True)
+    # Exact decimal engineering suffixes, independent of UI locale, including
+    # rounding from 999,999 to 1M instead of displaying 1000k.
+    usage["today"].update(totalTokens=999)
+    usage["total"].update(totalTokens=1000000,inputTokens=999999,outputTokens=1)
+    expect(q("#usage-today")).to_have_text("999",timeout=6800)
+    expect(q("#usage-total")).to_have_text("1M")
+    expect(q("#usage-input")).to_have_text("1M")
+    expect(q("#usage-input")).to_have_attribute("title","999,999 Token")
+    usage["total"].update(totalTokens=1000000000,inputTokens=999999000,outputTokens=1000)
+    expect(q("#usage-total")).to_have_text("1B",timeout=6800)
+    expect(q("#usage-output")).to_have_text("1k")
+    expect(q("#usage-total")).to_have_attribute("title","1,000,000,000 Token")
+    expect(q("#token-usage")).to_have_attribute("aria-label","Token 用量：今日 999，累计 1,000,000,000，查看明细")
+    usage.update(today=usage_day.copy(),total=usage_total.copy())
+    expect(q("#usage-total")).to_have_text("34.6k",timeout=6800)
+    print("PASS: k/M/B decade thresholds, rounding and exact hover/accessible totals; no 万/亿 units.",flush=True)
+    print("PASS: passive Token header, exact today/all-time/cache dialog, incomplete/unknown/404 and recovery; 1282x820/760x420/360x440 geometry; no card redraw, lost focus or sends.",flush=True)
+    if environ.get("DSH_TEST_ANALYTICS_ONLY")=="1":return
     # Four lanes: every dashed placeholder is exactly the same height as a
     # collapsed short or long card, including the inline create action.
     long_title="非常长的任务标题"+"超长文本"*30
@@ -502,7 +654,7 @@ def run(top,url):
     page.evaluate("()=>{delete document.visibilityState;document.dispatchEvent(new Event('visibilitychange'));}")
     assert page.evaluate("document.visibilityState")=="visible"
     wait_poll(hidden_reads,timeout=1.2)
-    expect(q("#usage-total")).to_have_text("3.5万");assert len(usage_reads)>hidden_usage
+    expect(q("#usage-total")).to_have_text("34.6k");assert len(usage_reads)>hidden_usage
     expect(q('.card[data-id=hidden-external]')).to_have_count(1,timeout=2000)
     assert len(writes)==before_layout_writes and not executions
     state["A"].clear();top.set_viewport_size({"width":1200,"height":740})

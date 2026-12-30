@@ -271,3 +271,20 @@ test('official private Desktop forwarding can read owner usage, rejects guest, f
   assert.equal(allowed.status,200);assert.deepEqual(allowed.data,value);assert.equal(reads,1);
   assert.deepEqual(store.listAll(),[]);
 });
+
+test('official private Desktop forwarding preserves analytics marker and owner-local scope',async t=>{
+ let reads=0;
+ const value={scope:'retained-profile-sessions',status:'ready',analytics:{status:'ready',days:[]}};
+ const {origin,store,privateCredential}=await setup(t,'desktop',(ctx,boardStore)=>
+  boardHandler(ctx,boardStore,undefined,null,{readAnalytics(){reads++;return value;}}));
+ const target=API+'/analytics', marker={'x-board-analytics':'local'};
+ assert.ok([401,403].includes((await http(origin,target,'GET',undefined,marker)).status));
+ assert.ok([401,403].includes((await http(origin,target,'GET',undefined,{...marker,cookie:'dsh-desktop-session='+randomBytes(32).toString('base64url')})).status));
+ assert.equal((await http(origin,target,'GET',undefined,{cookie:privateCredential})).status,403);
+ assert.equal((await http(origin,target,'GET',undefined,{...marker,cookie:privateCredential,origin:'https://foreign.invalid'})).status,403);
+ assert.equal((await http(origin,target,'GET',undefined,{...marker,cookie:privateCredential,'sec-fetch-site':'cross-site'})).status,403);
+ assert.equal(reads,0);
+ const allowed=await forward(origin,privateCredential,target,'GET',undefined,{...marker,origin:'dsh-app://app','sec-fetch-site':'same-origin'});
+ assert.equal(allowed.status,200);assert.deepEqual(allowed.data,value);assert.equal(reads,1);
+ assert.deepEqual(store.listAll(),[]);
+});

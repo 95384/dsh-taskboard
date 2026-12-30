@@ -128,3 +128,10 @@ dsh-session-query 被动事件读取用于真实核验，PTC 事件 tool/ptc-dis
 ## v1.0.22 以唯一原生会话为任务归属
 
 核对[官方 rc.2 源码标签](https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.4.0-rc.2)与 rc.1/rc.2 已安装 npm 包的 @deepseek-ai/dsh-api-session-controller 原生 state / queue / pendingInput / cursor、agent-loop/Session durable events、user-question projection。早期误报经真实宿主复现：@deepseek-ai/dsh-repeat-tool-reminder 与 PTC 图片附带上下文经 next-step 入队领取，旧插件误判非看板请求。按用户后续明确要求，一张卡只绑定一个真实主会话，卡片状态跟踪该会话的真实整体执行，不以同一请求的排他性为条件。请求 UUID 仍用于派发幂等；原会话独立只读同步不因此发送任何模型请求。共享历史保守基线、不串卡；仅证据充分的旧误报恢复。原生实际等待、真实结束和可见交接基于官方日志，不按自然语言猜测。
+
+
+## v1.0.24 全局详细统计与热力图
+
+- 参考用户指定的 [dsh-context](https://github.com/bowenliang123/dsh-context/tree/491eb0f8fcfedf1e504bfd32c27aa66450f17677)（参考 HEAD v0.101.3，Apache-2.0）。借鉴其统计分类、图表布局、按真实用量锚定的估算思想和可辨别的事件类别；附 licenses/dsh-context-APACHE-2.0.txt。本插件独立实现只读、按需数字投影，未加载或依赖该第三方插件，未复制其代码/UI资产，未引入提示词注入、工具包装、余额/价格查询或其它网络能力。
+- 官方 DSH 0.4.0-rc.1/rc.2 sessionData/持久化 revision 与逐会话统计提供可信事件记录；不直接把官方 sessionStats.toolMs 的并行总和当独占份额，不把启发式当前上下文占用当累计 Token 计费。参考 [官方 rc.2 session-stats](https://github.com/deepseek-ai/deepseek-harness/tree/29eacede0b60be1d4943f53ab40854d55a207ffd/packages/session/session-stats) 和 [LLM streaming / TokenUsage](https://github.com/deepseek-ai/deepseek-harness/blob/29eacede0b60be1d4943f53ab40854d55a207ffd/docs/subsystems/llm-streaming.md)。
+- 新增 analytics-fold.mjs / analytics-view.mjs 及详细只读 API；真实总量和每日热力图继续源自已有 usage-fold.mjs，避免 fork 继承重复。详细投影只在统计面板打开后请求，不修改既有原生任务或实际 Prompt。

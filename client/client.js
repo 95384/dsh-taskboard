@@ -140,7 +140,7 @@ window.__ModuleLoader__.load({
             error ? h('span', { role: 'status', 'aria-live': 'polite', className: 'dsh-studio-board-error' }, error) : null),
           content);
       }
-      function BoardPanel() {
+      function BoardPanel({renderFactorySlot} = {}) {
         const [status, setStatus] = useState(null);
         useEffect(() => {
           const controller = new AbortController();
@@ -151,13 +151,45 @@ window.__ModuleLoader__.load({
           }).finally(() => clearTimeout(deadline));
           return () => { active = false; clearTimeout(deadline); controller.abort(); };
         }, []);
-        if (status?.ready === true) return h(ReadyBoardPanel);
+        if (status?.ready === true) return h(ReadyBoardPanel, {renderFactorySlot});
         return panelShell(h('p', { role: 'status', 'aria-live': 'polite', className: 'dsh-studio-board-gate' },
           status?.reason || '正在确认任务看板插件状态…'));
       }
-      function ReadyBoardPanel() {
-        const frame = useRef(null);
+      // The official workspace.picker Component Factory owns path selection,
+      // validation, directory browsing/OS chooser, and workspaces.create.
+      // Its onClose also fires when switching from the menu into the directory
+      // flow. Keep the occurrence mounted for the same task draft until the
+      // editor explicitly closes; onPick is the only successful result.
+      function PickerUnavailable({ report }) {
+        useEffect(() => { report(); }, [report]);
+        return null;
+      }
+      function projectAnchor(frame) {
+        try {
+          const outer = frame.getBoundingClientRect();
+          const button = frame.contentDocument?.getElementById('new-project');
+          const inner = button?.getBoundingClientRect();
+          if (inner?.width > 0 && inner.height > 0 && inner.left >= 0 && inner.top >= 0
+              && inner.right <= outer.width + 1 && inner.bottom <= outer.height + 1) {
+            return { left: outer.left + frame.clientLeft + inner.left, top: outer.top + frame.clientTop + inner.top,
+              width: inner.width, height: inner.height };
+          }
+          return { left: outer.left + outer.width / 2, top: outer.top + Math.min(100, outer.height / 2), width: 1, height: 1 };
+        } catch { return { left: 20, top: 60, width: 1, height: 1 }; }
+      }
+      function ReadyBoardPanel({renderFactorySlot} = {}) {
+        const frame = useRef(null), projectAnchorRef = useRef(null);
+        const projectIntent = useRef(null), postRef = useRef(null);
         const [error, setError] = useState('');
+        const [projectPicker, setProjectPicker] = useState(null);
+        const finishProjectPick = (requestId, workspaceId, errorMessage) => {
+          if (projectIntent.current !== requestId) return;
+          if (errorMessage) postRef.current?.({type:'board-project-picker-error',requestId,error:errorMessage});
+          else if (validId(workspaceId)) postRef.current?.({type:'board-project-picked',requestId,workspaceId});
+          else return;
+          projectIntent.current = null;
+          setProjectPicker(null);
+        };
         useEffect(() => {
           const lifetime = new AbortController();
           let navigationBusy = false, catalogBusy = false;
@@ -170,6 +202,7 @@ window.__ModuleLoader__.load({
             if (!lifetime.signal.aborted && frame.current?.contentWindow === child)
               child?.postMessage(message, window.location.origin);
           };
+          postRef.current = post;
           const catalog = async () => {
             if (catalogBusy) return;
             catalogBusy = true;
@@ -191,6 +224,16 @@ window.__ModuleLoader__.load({
             const data = ev.data;
             if (data.type === 'board-models-request') {
               await catalog();
+            } else if (data.type === 'board-project-picker' && exactIdentifier(data.requestId, 128)) {
+              if (typeof renderFactorySlot !== 'function') {
+                post({type:'board-project-picker-error',requestId:data.requestId,error:'DSH 原生项目选择器暂不可用，请从 DSH 工作区创建项目后重试。'});
+                return;
+              }
+              projectIntent.current = data.requestId;
+              setProjectPicker({requestId:data.requestId,open:true,
+                selectedId:validId(data.selectedId)?data.selectedId:undefined,anchor:projectAnchor(frame.current)});
+            } else if (data.type === 'board-project-picker-dismiss' && exactIdentifier(data.requestId,128)) {
+              if (projectIntent.current === data.requestId) { projectIntent.current = null; setProjectPicker(null); }
             } else if (data.type === 'board-open-session' && !navigationBusy
               && validId(data.id) && validId(data.workspaceId)) {
               navigationBusy = true;
@@ -223,6 +266,8 @@ window.__ModuleLoader__.load({
           };
           window.addEventListener('message', onMessage);
           const announcePending = () => {
+            // A replaced/reloaded iframe cannot receive an earlier draft's selection.
+            projectIntent.current = null; setProjectPicker(null);
             for (const identity of pending.values())
               post({ type: 'board-execution', ...identity, phase: 'busy' });
             post({ type: 'board-visible' });
@@ -237,13 +282,25 @@ window.__ModuleLoader__.load({
           });
           return () => {
             lifetime.abort();
+            projectIntent.current = null; postRef.current = null;
             observers.delete(observe);
             withdraw();
             cleanupFrame?.removeEventListener('load', announcePending);
             window.removeEventListener('message', onMessage);
           };
         }, []);
-        return panelShell(h('iframe', { title: '任务看板内容', src: '/studio-taskboard/index.html', ref: frame }), error);
+        const picker = projectPicker && typeof renderFactorySlot === 'function'
+          ? h(React.Fragment, {key:projectPicker.requestId},
+            h('span', {ref:projectAnchorRef, 'aria-hidden':true,
+              style:{position:'fixed',pointerEvents:'none',display:'block',...projectPicker.anchor}}),
+            renderFactorySlot('workspace.picker',{
+              open:projectPicker.open,anchorRef:projectAnchorRef,selectedId:projectPicker.selectedId,
+              onPick:workspaceId=>finishProjectPick(projectPicker.requestId,workspaceId),
+              onClose:()=>setProjectPicker(old=>old?.requestId===projectPicker.requestId?{...old,open:false}:old),
+            },{fallback:h(PickerUnavailable,{report:()=>finishProjectPick(projectPicker.requestId,null,
+              'DSH 原生项目选择器暂不可用，请从 DSH 工作区创建项目后重试。')})})) : null;
+        return panelShell(h(React.Fragment,null,
+          h('iframe', { title: '任务看板内容', src: '/studio-taskboard/index.html', ref: frame }),picker), error);
       }
       ctx.slots.inject('main', () => ctx.slots.register({
         name: 'main', key: PANEL_ID, priority: PANEL_PRIORITY,

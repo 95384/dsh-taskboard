@@ -489,3 +489,29 @@ test('Token usage is independent owner-local GET only; workspace and card/execut
  assert.equal(reads,2);
  assert.deepEqual(store.listAll(),[]);
 });
+
+test('detailed analytics is independently gated by owner, local request marker and exact same origin',async t=>{
+ const store=setup(t),origin='http://127.0.0.1:4317',owner={principal:{kind:'owner'},signal:new AbortController().signal};
+ let reads=0;
+ const ctx={logger:{warn(){}},webServer:{getOrigin:()=>origin},get workspaceRegistry(){assert.fail('route must not access cards/workspaces');}};
+ const execution={synchronize(){assert.fail('analysis route must not synchronize execution');}};
+ const value={scope:'retained-profile-sessions',status:'loading',analytics:{status:'loading',periods:{today:null,total:null},days:[]}};
+ const run=boardHandler(ctx,store,execution,null,{read(){assert.fail('base meter route not used');},readAnalytics(){reads++;return value;}});
+ const headers={host:'127.0.0.1:4317','x-board-analytics':'local'};
+ async function invoke(peer=owner,h=headers,method='GET'){
+  let result;
+  await run({url:'/studio-taskboard-api/analytics?workspace=ignored',headers:h,method},
+   {writeHead(status){result={status};},end(body){result.data=JSON.parse(body);}},peer);
+  return result;
+ }
+ assert.equal((await invoke(null)).status,403);
+ assert.equal((await invoke(owner,{host:headers.host})).status,403);
+ assert.equal((await invoke(owner,{...headers,origin:'https://foreign.invalid'})).status,403);
+ assert.equal((await invoke(owner,{...headers,'sec-fetch-site':'cross-site'})).status,403);
+ assert.equal((await invoke(owner,{...headers,host:'external.invalid:4317'})).status,403);
+ assert.equal((await invoke(owner,headers,'POST')).status,405);
+ assert.equal(reads,0);
+ assert.deepEqual(await invoke(),{status:200,data:value});
+ assert.deepEqual(await invoke(owner,{...headers,'sec-fetch-site':'same-origin',origin}),{status:200,data:value});
+ assert.equal(reads,2);assert.deepEqual(store.listAll(),[]);
+});

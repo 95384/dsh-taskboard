@@ -169,6 +169,17 @@ export function boardHandler(ctx,store,execution=new BoardExecution(ctx,store),w
         if(!watch)throw error(503,'实时通知暂不可用。');
         return watch.open(req,res,peer);
       }
+      if(p==='/studio-taskboard-api/analytics'){
+        if(req.method!=='GET')throw error(405,'仅支持读取详细统计。');
+        if(req.headers['x-board-analytics']!=='local'||
+          (req.headers.origin!==undefined&&req.headers.origin!==origin)||
+          (req.headers['sec-fetch-site']!==undefined&&req.headers['sec-fetch-site']!=='same-origin'))
+          throw error(403,'详细统计仅允许来自本实例页面。');
+        // Lazily fold only for the authenticated local statistics panel.
+        // A failed optional detail projection cannot affect board operations.
+        try{return json(res,200,usage?usage.readAnalytics():{...unavailableUsage(),analytics:{status:'unavailable',periods:{today:null,total:null},days:[]}});}
+        catch{return json(res,200,{...unavailableUsage(),analytics:{status:'unavailable',periods:{today:null,total:null},days:[]}});}
+      }
       if(p==='/studio-taskboard-api/usage'){
         if(req.method!=='GET')throw error(405,'仅支持读取 Token 用量。');
         if((req.headers.origin!==undefined&&req.headers.origin!==origin)||
