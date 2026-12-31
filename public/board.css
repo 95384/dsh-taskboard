@@ -33,7 +33,6 @@ button:disabled,select:disabled{cursor:default;opacity:.55}select{background:var
 .app{display:flex;flex-direction:column;width:100%;height:100%;min-height:0;max-width:1740px;margin:auto;padding:0 clamp(14px,2.4vw,42px) 12px}
 .topbar{flex:none;display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:52px;border-bottom:1px solid var(--line)}
 .identity,.project{display:flex;align-items:center;gap:9px}.identity{font-size:13px;font-weight:640;white-space:nowrap}
-.brandmark{background:var(--accent-soft);color:var(--accent);border-radius:6px;display:grid;place-items:center;width:25px;height:25px}.brandmark .icon{fill:currentColor;stroke:none;width:17px;height:17px}
 .crumb{font-weight:400;color:var(--quiet);margin:0 2px}.location{color:var(--muted);font-weight:500}
 .project{min-width:0;color:var(--muted);gap:5px}.project select{max-width:min(38vw,310px);text-overflow:ellipsis;border:0;color:var(--body);font-size:13px;background:var(--bg);padding:5px 2px}
 .eyebrow{font-size:10px;font-weight:720;letter-spacing:.14em;color:var(--muted);display:flex;align-items:center;gap:7px;line-height:1.5}.eyebrow span{width:14px;height:2px;border-radius:1px;background:var(--accent)}
@@ -249,15 +248,18 @@ dialog::backdrop{background:var(--mask)}#editor{width:min(600px,calc(100vw - 28p
 /* Header usage is one passive summary, not a second toolbar. The precise
    values/coverage stay available via the same keyboard-operable popover. */
 .topbar{display:grid;grid-template-columns:minmax(0,1fr) max-content minmax(0,max-content);column-gap:clamp(6px,1vw,12px)}
-.topbar .identity{min-width:0}.topbar .identity .brandmark{flex:none}
+.topbar .identity{min-width:0}
 .topbar .identity>span:last-child,.topbar .project>span{min-width:0;overflow:hidden;text-overflow:ellipsis}
-.topbar .project{justify-self:end;max-width:100%}
-.token-usage{justify-self:end;display:inline-flex;align-items:center;justify-content:center;gap:7px;min-width:116px;height:32px;padding:0 9px;border:1px solid var(--line);border-radius:6px;background:var(--paper);font-size:12px;line-height:1.3;white-space:nowrap;color:var(--body)}
+/* The adjacent badges share their neutral native surface and geometry.
+   Only Token is an actual button; project count is read-only text. */
+.topbar .project,.token-usage{height:32px;padding:0 9px;border:1px solid var(--line);border-radius:6px;background:var(--paper);line-height:1.3}
+.topbar .project{justify-self:end;max-width:100%;justify-content:center;cursor:default}
+.token-usage{justify-self:end;display:inline-flex;align-items:center;justify-content:center;gap:7px;min-width:116px;font-size:12px;white-space:nowrap;color:var(--body)}
 .token-usage:hover,.token-usage:focus-visible{background:var(--accent-soft);border-color:var(--accent)}
 .usage-key{color:var(--muted);font-size:11px;font-weight:500}
 .token-usage strong{color:var(--ink);font-variant-numeric:tabular-nums;font-weight:650}
-@media(max-width:540px){.token-usage{min-width:0;gap:5px;padding:0 6px}.topbar .project{font-size:11px}.topbar .identity{gap:6px}}
-@media(max-width:420px){.usage-unit{display:none}.token-usage{gap:4px}.topbar .brandmark{width:21px;height:21px}.topbar .project .icon{display:none}}
+@media(max-width:540px){.token-usage{min-width:0;gap:5px}.token-usage,.topbar .project{padding:0 6px}.topbar .project{font-size:11px}}
+@media(max-width:420px){.usage-unit{display:none}.token-usage{gap:4px}.topbar .project .icon{display:none}}
 
 
 /* Native usage-insights modal: one vertical viewport, no nested card scrollers.
