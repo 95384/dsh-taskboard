@@ -1,4 +1,4 @@
-# DSH 任务看板插件 · v1.0.32
+# DSH 任务看板插件 · v1.0.33
 
 `dsh-taskboard` 是一个标准 DeepSeek Harness bundle。保留 DSH 自带聊天、模型、工作区和设置；在已有界面的左侧栏新增中文任务看板，点击后使用 DSH 原生中间主工作区，不再弹出独立窗口、弹层或浏览器标签页。默认汇总显示全部工作区的任务。不需要再安装另一套 Harness。
 
@@ -15,8 +15,8 @@ v1.0.31 修正初次打开任务看板的空状态闪烁：实际任务快照返
 ## Windows 安装（也可使用本地 TGZ）
 
 1. 检查 DSH「关于」或 CLI `dsh --version`。本版插件明确支持 **DSH 0.4.0-rc.1 和 0.4.0-rc.2**（CLI 要求 Node.js 24.22.3+ 的 24.x 或 >=26.13.1；桌面版自带运行时），其他版本请先适配，不要强行豁免版本检查。
-2. 如需本地包，先克隆源码，在源码目录执行 `npm pack --ignore-scripts`，得到 `dsh-taskboard-1.0.32.tgz`。**不必再解压 TGZ**，将安装包保留在固定位置。
-3. 打开 DSH 中「设置 → 插件管理」→ 添加插件，在输入框粘贴 **TGZ 文件的完整本机路径**（例如 `D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.32.tgz`），执行安装并启用。若没有立即显示，完全退出并重新开启 DSH。安装操作需你主动发起。
+2. 如需本地包，先克隆源码，在源码目录执行 `npm pack --ignore-scripts`，得到 `dsh-taskboard-1.0.33.tgz`。**不必再解压 TGZ**，将安装包保留在固定位置。
+3. 打开 DSH 中「设置 → 插件管理」→ 添加插件，在输入框粘贴 **TGZ 文件的完整本机路径**（例如 `D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.33.tgz`），执行安装并启用。若没有立即显示，完全退出并重新开启 DSH。安装操作需你主动发起。
 4. 展开 DSH 左侧栏，在原生全局导航列表中找「任务看板」（图标与其它 DSH 面板一样，可由 DSH 自己管理显示）。若 DSH 还没有工作区，先用 DSH 本身的功能添加/选择一个文件夹。
 
 本插件提供预构建 JavaScript，不要求 npm/pnpm 安装脚本授权，不包含 install/prepare、自动下载私有执行文件或联网业务。**DSH 插件代码在宿主权限下运行，不受 Agent 沙箱约束**，应只安装你信任的源码。这里不使用版本豁免或额外授权。
@@ -27,7 +27,7 @@ v1.0.31 修正初次打开任务看板的空状态闪烁：实际任务快照返
 
 ```powershell
 dsh --version
-dsh plugin --profile web add "D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.32.tgz"
+dsh plugin --profile web add "D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.33.tgz"
 dsh --profile web --dump-config
 dsh web
 ```
@@ -42,20 +42,20 @@ v1.0.16 **实际包名从 `dsh-taskboard-studio` 变为 `dsh-taskboard`**，仍�
 
 1. 尽可能等待当前执行结束，完全退出所有使用同一 profile 的 DSH 宿主；备份同一 profile 下整个 `taskboard-studio-data`（连同可能存在的 WAL/SHM），不改写或移动该文件夹。
 2. 在插件管理中核实旧包名 `dsh-taskboard-studio` 并卸载；**不要选择清除数据，也不要重置 profile**。若 DSH 提示需停止或重启，按提示操作。
-3. 在同一个 profile 添加本仓库的当前发布版本完整 SHA 安装源（格式如前面的 v1.0.22 示例），或本项目新版 `dsh-taskboard-1.0.32.tgz`，安装并启用，再完全退出并重启 DSH。
+3. 在同一个 profile 添加本仓库的当前发布版本完整 SHA 安装源（格式如前面的 v1.0.22 示例），或本项目新版 `dsh-taskboard-1.0.33.tgz`，安装并启用，再完全退出并重启 DSH。
 4. 打开「任务看板」，原任务和关联会话会直接出现；待核验的原执行只允许原编号核对，不会因改名自动再次运行。
 
 CLI 用户（以普通 web profile 为例，先停止该 profile 的全部宿主进程）：
 
 ```powershell
 dsh plugin --profile web remove dsh-taskboard-studio
-dsh plugin --profile web add "D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.32.tgz"
+dsh plugin --profile web add "D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.33.tgz"
 dsh web
 ```
 
 **同名第三方插件：** [cloader/dsh-taskboard](https://github.com/cloader/dsh-taskboard) 的 npm 包也叫 `dsh-taskboard`；DSH 的单一 profile 不能以同一包名同时管理两个不同来源。若插件管理已有 `dsh-taskboard`，先核对其来源，**不要把本项目误覆盖到第三方插件上**。只有在你明确选择本项目、备份第三方数据并自行卸载对应第三方包或改用另一 profile 后，才安装本项目。新包不会读取、迁移或删除第三方插件的账本/目录。
 
-**v1.0.32 同名升级**：已安装本项目 v1.0.16 至 v1.0.31 时，直接更新同名包并完整重启，无需重新改名或迁移会话。保留 schema v2 及旧版历史删除记录；v1.0.16 及更早版本不会打开 schema v2。不要手动降低数据库版本号或删历史审计表；不要让旧版本与新版同时使用同一 profile。
+**v1.0.33 同名升级**：已安装本项目 v1.0.16 至 v1.0.32 时，直接更新同名包并完整重启，无需重新改名或迁移会话。保留 schema v2 及旧版历史删除记录；v1.0.16 及更早版本不会打开 schema v2。不要手动降低数据库版本号或删历史审计表；不要让旧版本与新版同时使用同一 profile。
 
 自 v1.0.20 起支持官方 DSH 0.4.0-rc.2 兼容，并保留 rc.1；原任务、会话、原生问答等待与数据格式不变。无需重置或重新建立项目。
 
@@ -84,6 +84,7 @@ dsh web
 - **耗时**：已结束的会话步骤从原生持久化时间证据分拆等待、推理、输出、工具参数、工具执行、其他开销，裁剪步骤内时间并避免同一步并行工具重复相加；扣除能够核实的人工等待。缺证据不编造，显示未报告或部分。总计是各会话活动时间累计，并非多个 Agent 同时工作的实际经过时间。输出速度只用有可信时序和对应输出量的样本；时间分类用步骤结束日期统计。
 - **项目和调用次数**：当前保留的工作区会话，包括能确认父会话归属的子会话和归档，按实际工作区归集；无法映射的保留在未归属项目。会话数含子会话。今日、所选日和累计范围使用同一计量口径。技能、工具和命令只统计日志中可确认的调用/加载；命令按可安全识别的程序首名/复合命令分组，不表示操作系统进程总数或所有程序均成功。复杂或未知名称及超出名称上限（每个排行榜最多128个具体名称）的计数归为其他汇总；不保存命令参数、路径、原始对话、工具结果、隐藏推理、凭据。
 - **选择日期（v1.0.32）**：点击热力图的日期方块，或键盘方向键浏览后用 Enter/Space 选定该日，下方六项详细统计按该实际宿主本地日期同步显示；选中样式和明确日期保留，单纯悬停或移动键盘焦点不会切换统计。点击「今日」或「累计」返回相应范围；关闭重开仍默认今日，顶部今日 Token 不变。单日统计复用原真实用量日桶及详细分析日桶，按原始记录时间、原有结算/步骤结束日期口径聚合，不按会话创建日期归属。已知零、缺报未知、已有数值的部分记录各自保持；尚未取得或失效的所选日期不能借用另一日的数据。快速切换只处理当前选中日的查询结果，近一年热力图始终完整显示。
+- **热力图选中样式（v1.0.33）**：取消今日与历史日期选中时的外侧粗框和叠加阴影，使用方块原有的 1px 边框、适应浅/深色和当前热力色级的对比度；键盘焦点以同一细边的点状样式区分，原热力填充色、未知虚边、零值与统计选择不变。
 - **活动热力图**：当前宿主本地时区，最近12个月至今天；使用同一原有真实用量日桶，分叉前缀不重复；已知零活动灰色，无数值的未知或缺报仍用独立空心/虚边样式；已有数值的部分记录与普通完整日使用同样的实心色阶，按已记录 Token 同一四分位分布着色（包含部分日已记录正数），不会当作零或用斜线覆盖。部分记录的准确值及不完整标记保留于悬停与键盘可查看的日期详情；v1.0.27 热力图图例只显示少至多的用量色阶，不再单列未知与0标记，未知及零的真实日期格和可访问文本不变，未改变实际计量口径。仅统计现存会话库，不是账号账单。删除源会话后可能减少；此规则与顶部一致。
 - **按需**：详细分析只有本机 owner 打开面板后才注册只读分析投影并开始后续后台扫描，仍由独立 usage-cache.sqlite 保存逐会话、官方 revision 校验的派生统计缓存；普通顶部用量读取不需要额外详细投影。两个投影共享冷读取库存和并发限制；无模型调用、无额外外部网络请求、无余额查询。只保留数字统计和安全标签，历史会话原样不动。首次分析大日志可能需要时间，从 v1.0.27 起分析过程静默、不显示加载条；尚未取得或缺失的数值仍在相应图表内如实标记。
 
@@ -200,7 +201,7 @@ $env:PNPM_HOME = "$lab\pnpm-home"
 Remove-Item Env:\DEEPSEEK_API_KEY,Env:\OPENAI_API_KEY,Env:\ANTHROPIC_API_KEY -ErrorAction SilentlyContinue
 Set-Location "$lab\work"
 dsh --profile board-acceptance --from-default-profile web --help
-dsh plugin --profile board-acceptance add "D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.32.tgz"
+dsh plugin --profile board-acceptance add "D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.33.tgz"
 dsh --profile board-acceptance --host 127.0.0.1 --port 4317 --no-open
 ```
 
