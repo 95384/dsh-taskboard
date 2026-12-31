@@ -7,7 +7,7 @@ import { closeSync, lstatSync, openSync } from 'node:fs';
 import { join } from 'node:path';
 import { usageDefinition, emptyBucket, mergeBuckets, isUsageBucket, localDay } from './usage-fold.mjs';
 import { analyticsDefinition, analyticsSummary, isAnalyticsSummary } from './analytics-fold.mjs';
-import { analyticsView, dailyActivity } from './analytics-view.mjs';
+import { analyticsView, dailyActivity, daySelection, validAnalyticsDay } from './analytics-view.mjs';
 
 const SCOPE='retained-profile-sessions';
 const REFRESH_MS=20000, RETRY_MS=4000, CONCURRENCY=2, DETAIL_IDLE_MS=30000;
@@ -196,10 +196,12 @@ export class UsageMonitor {
       });
     }catch{return true;}
   }
-  readAnalytics(){
+  readAnalytics(day){
     const now=this.clock();
-    if(this.closed||zone()!==this.timezone)return {...unavailableUsage(now,this.timezone),
-      analytics:{status:'unavailable',periods:{today:null,total:null},days:[]}};
+    if(day!==undefined&&!validAnalyticsDay(day,now))throw new RangeError('unsupported analytics day');
+    const unavailable={status:'unavailable',periods:{today:null,total:null},days:[],
+      ...(day===undefined?{}:{selectedDay:{day,usage:null,details:null,status:'unknown'}})};
+    if(this.closed||zone()!==this.timezone)return {...unavailableUsage(now,this.timezone),analytics:unavailable};
     if(this.detailHandle&&!this.wantsDetail(now))this.detailDirty=true;
     this.detailWantedAt=now;
     const base=this.read();
@@ -216,10 +218,13 @@ export class UsageMonitor {
     })?'partial':'ready';
     try{
       return {...base,analytics:analyticsView(this.ctx,this.entries,this.detailEntries,this.sessionMeta,base,now,
-        {status,baseUnknown:incompleteBase})};
+        {status,baseUnknown:incompleteBase,day})};
     }catch{
-      let days=[];try{days=dailyActivity(this.entries,now,incompleteBase);}catch{}
-      return {...base,analytics:{status:'unavailable',periods:{today:null,total:null},days}};
+      try{
+        unavailable.days=dailyActivity(this.entries,now,incompleteBase);
+        if(day!==undefined)unavailable.selectedDay=daySelection(this.entries,day,incompleteBase);
+      }catch{/* retain the explicit unknown selection if basic aggregation fails */}
+      return {...base,analytics:unavailable};
     }
   }
   ensureInitialized(now){

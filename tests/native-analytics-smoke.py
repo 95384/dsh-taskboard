@@ -217,7 +217,8 @@ def heat_palette(board,snapshot):
         palette[row['status']]={'tokens':row['tokens'],'level':level,'color':style['cell']}
         if row['status']=='partial':
             assert '部分' in (cell.get_attribute('title') or ''),cell.get_attribute('title')
-            cell.click()
+            # v132: hovering inspects the tooltip without changing statistics selection.
+            cell.hover()
             expect(board.locator('#analytics-heat-detail')).to_contain_text(row['day'])
             expect(board.locator('#analytics-heat-detail')).to_contain_text('部分')
     assert set(palette)>={'ready','partial'},palette

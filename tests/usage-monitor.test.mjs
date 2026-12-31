@@ -165,3 +165,63 @@ test('owner details lazily share revision-aware corpus, preserve exact totals, h
   assert.equal(f.counts().openCalls,compactOpen+1,'after inactivity only changed detail revision should reopen');
   assert.equal(f.counts().modelCalls,0);assert.equal(f.counts().maxActive,2);
 });
+
+
+test('rapid selected day reads use the same cached numeric summaries, fork cut and local settlement boundaries',async t=>{
+ const f=fixture(t),today=f.now,midnight=new Date(today);midnight.setHours(0,0,0,0);
+ const before=midnight.getTime()-1,after=midnight.getTime()+1;
+ const prev=localDay(before),day=localDay(after);
+ const project={id:'main',title:'Main project',sessionIds:['original','fork']};
+ f.ctx.workspaceRegistry={list:()=>[project]};
+ f.add('original',[message(0,before),message(1,after)]);
+ f.add('fork',[message(0,before),message(1,after)],{seeded:true,cut:1});
+ f.add('no-report',[absent(0,before)]);
+ const m=f.make(),loading=m.readAnalytics(prev);
+ assert.equal(loading.analytics.selectedDay.day,prev);assert.equal(loading.analytics.selectedDay.status,'unknown');
+ assert.equal(loading.analytics.selectedDay.usage,null);
+ let settled;
+ for(let i=0;i<150;i++){
+   settled=m.readAnalytics(prev);
+   if(settled.analytics.status!=='loading')break;
+   await sleep(10);
+ }
+ assert.ok(settled&&settled.analytics.status!=='loading');
+ const last=settled.analytics.selectedDay;
+ assert.equal(last.usage.totalTokens,17);assert.equal(last.usage.missingCalls,1);assert.equal(last.status,'partial');
+ assert.equal(last.details.projects.find(x=>x.id==='main').tokens,17);
+ assert.ok(last.details.projects.find(x=>x.id==='__unassigned__').tokens===null);
+ assert.equal(last.details.composition.unattributed,17);
+ assert.equal(last.details.compositionPartial,true);
+ assert.equal(settled.total.totalTokens,51);assert.equal(settled.today.totalTokens,34);
+ const counts=f.counts();
+ for(let i=0;i<18;i++){
+   const x=m.readAnalytics(i%2===0?day:prev),d=x.analytics.selectedDay;
+   assert.equal(d.day,i%2===0?day:prev);assert.equal(d.usage.totalTokens,i%2===0?34:17);
+   assert.equal(x.analytics.days.find(c=>c.day===d.day).tokens,d.usage.totalTokens);
+   assert.equal(x.analytics.days.find(c=>c.day===d.day).status,d.status);
+ }
+ assert.deepEqual(f.counts(),counts);assert.equal(counts.modelCalls,0);
+ assert.throws(()=>m.readAnalytics('2026-02-30'),/unsupported analytics day/);
+ assert.throws(()=>m.readAnalytics('2027-01-01'),/unsupported analytics day/);
+ m.close();
+ assert.deepEqual(m.readAnalytics(prev).analytics.selectedDay,{day:prev,usage:null,details:null,status:'unknown'});
+});
+
+test('fully scanned empty corpus and failed detail registration keep selected-day truth independent',async t=>{
+ const f=fixture(t),day=localDay(f.now),m=f.make();
+ await f.ready(m);
+ const d=m.readAnalytics(day).analytics.selectedDay;assert.equal(d.day,day);assert.equal(d.usage.totalTokens,0);assert.equal(d.status,'ready');
+ // Force optional analytics projection error while retained daily billing remains available.
+ const f2=fixture(t),m2=f2.make();f2.add('original',[message(0,f2.now)]);
+ await f2.ready(m2);
+ const data=f2.ctx.get('sessionData'),original=data.register;
+ data.register=def=>{if(def===analyticsDefinition)throw Error('optional detail unavailable');return original(def);};
+ m2.readAnalytics(day);
+ let snap;
+ for(let i=0;i<80;i++){snap=m2.readAnalytics(day);if(snap.analytics.status==='unavailable')break;await sleep(10);}
+ assert.equal(snap.analytics.status,'unavailable');
+ assert.equal(snap.analytics.selectedDay.usage.totalTokens,17);
+ assert.equal(snap.analytics.selectedDay.status,'ready');
+ assert.equal(snap.analytics.selectedDay.details,null);
+ assert.equal(f2.counts().modelCalls,0);
+});

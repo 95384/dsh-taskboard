@@ -205,7 +205,10 @@ async function api(path, method = 'GET', body, workspaceId, readOptions) {
   }
   const opts = {method, credentials:'same-origin', cache:'no-store'};
   if(readOptions?.signal)opts.signal=readOptions.signal;
-  if(readOptions?.analytics===true&&path==='analytics'&&method==='GET')opts.headers={'X-Board-Analytics':'local'};
+  if(readOptions?.analytics===true&&path==='analytics'&&method==='GET'){
+    opts.headers={'X-Board-Analytics':'local'};
+    if(readOptions.day)url.searchParams.set('day',readOptions.day);
+  }
   if(readOptions?.handoff===true&&method==='GET'){opts.headers={'X-Board-Handoff':'local'};opts.redirect='error';}
   if(readOptions?.known)url.searchParams.set('known',readOptions.known);
   if (body !== undefined) {
@@ -327,8 +330,23 @@ const analyticsPanel=(()=>{
     ['toolExecution','工具执行',6,'timedToolCalls'],['other','其他开销',9,null]
   ];
   let period='today',timer=null,controller=null,failures=0,last=null,signature='',heatSignature='',heatDay='';
-  let phase='loading';
-  const range=()=>period==='today'?'今日':'累计';
+  let phase='loading',selectedDay='',selectionReady=false;
+  const range=()=>period==='today'?'今日':period==='total'?'累计':selectedDay;
+  const activeHeatDay=value=>period==='date'?selectedDay:period==='today'?(value?.day||usageSnapshot?.day||''):'';
+  function markHeatSelection(value){
+    const active=activeHeatDay(value);
+    for(const b of el('analytics-heatmap').querySelectorAll('.heat-day')){
+      const pressed=String(b.dataset.day===active);
+      if(b.getAttribute('aria-pressed')!==pressed)b.setAttribute('aria-pressed',pressed);
+    }
+  }
+  function selectDate(day){
+    if(!validDay(day)||period==='date'&&selectedDay===day)return;
+    // Keep the real calendar and existing today/total snapshots. Clear the
+    // six historical views until the exact newly requested date arrives.
+    period='date';selectedDay=day;selectionReady=false;phase='loading';failures=0;
+    pause();paint(true);schedule(100);
+  }
   const open=()=>dialog.open&&visiblePage();
   const text=(id,v)=>{if(el(id).textContent!==v)el(id).textContent=v;};
   const svg=(tag,attrs)=>{const n=document.createElementNS('http://www.w3.org/2000/svg',tag);for(const [k,v] of Object.entries(attrs))n.setAttribute(k,String(v));return n;};
@@ -418,7 +436,7 @@ const analyticsPanel=(()=>{
     const calendar=el('analytics-heatmap'), scroller=calendar.parentElement;
     const date=validDay(value?.day)||validDay(usageSnapshot?.day), raw=value?.analytics?.days;
     const next=JSON.stringify([date?.toISOString()||null,Array.isArray(raw)?raw:null]);
-    if(next===heatSignature)return;
+    if(next===heatSignature){markHeatSelection(value);return;}
     heatSignature=next;
     const focused=document.activeElement?.matches('#analytics-heatmap .heat-day')?document.activeElement.dataset.day:null;
     const x=scroller.scrollLeft;
@@ -451,7 +469,7 @@ const analyticsPanel=(()=>{
     const totalReady=all.filter(r=>r.status==='ready').length;
     const totalPartial=all.filter(r=>r.status==='partial').length;
     text('analytics-heat-range',keyOf(start)+' 至 '+keyOf(end));
-    const heatDescription=totalReady+' 天完整 · '+totalPartial+' 天部分 · '+(all.length-totalReady-totalPartial)+' 天未知。按已记录量（含部分日）统一四分位着色；方向键可浏览。';
+    const heatDescription=totalReady+' 天完整 · '+totalPartial+' 天部分 · '+(all.length-totalReady-totalPartial)+' 天未知。按已记录量（含部分日）统一四分位着色；方向键可浏览，点击或 Enter / Space 查看该日。';
     el('analytics-heat-range').title=heatDescription;
     calendar.setAttribute('aria-label','过去12个月每日 Token 用量；'+heatDescription);
     calendar.style.setProperty('--heat-cols',String(weeks));
@@ -488,10 +506,10 @@ const analyticsPanel=(()=>{
       const label=r.day+'：'+(r.status==='unknown'?'未知（无完整统计）':r.status==='partial'?(r.tokens===null?'用量未报告':tokenWithExact(r.tokens))+'，部分记录':tokenWithExact(r.tokens));
       labels.set(r.day,label);
       const b=node('button','heat-day heat-'+level);b.type='button';b.dataset.day=r.day;b.dataset.status=r.status;b.dataset.level=level;
-      b.title=label;b.setAttribute('aria-label',label);b.tabIndex=r.day===heatDay?0:-1;
+      b.title=label;b.setAttribute('aria-label',label);b.setAttribute('aria-pressed',String(r.day===activeHeatDay(value)));b.tabIndex=r.day===heatDay?0:-1;
       b.addEventListener('focus',()=>choose(r.day));
       b.addEventListener('pointerenter',()=>text('analytics-heat-detail',label));
-      b.addEventListener('click',()=>choose(r.day));
+      b.addEventListener('click',()=>{choose(r.day);selectDate(r.day);});
       b.addEventListener('keydown',e=>{
         const steps={ArrowLeft:-7,ArrowRight:7,ArrowUp:-1,ArrowDown:1,Home:-i,End:all.length-1-i};
         if(!Object.hasOwn(steps,e.key))return;
@@ -507,11 +525,17 @@ const analyticsPanel=(()=>{
   function paint(force=false){
     if(!dialog.open)return;
     const value=last,analysis=value?.analytics;
-    const next=JSON.stringify([period,phase,value]);
+    const next=JSON.stringify([period,selectedDay,selectionReady,phase,value]);
     if(!force&&next===signature)return;
     signature=next;
-    const top=body.scrollTop,p=analysis?.periods?.[period],reported=value?.[period];
-    const partial=analysis?.status==='partial'||value?.status==='partial'||value?.status==='loading';
+    const top=body.scrollTop;
+    const selection=period==='date'&&selectionReady&&analysis?.selectedDay?.day===selectedDay?analysis.selectedDay:null;
+    const p=period==='date'?selection?.details:analysis?.periods?.[period];
+    const reported=period==='date'?selection?.usage:value?.[period];
+    const partial=period==='date'?!selection||selection.status!=='ready'||analysis?.status==='loading'||analysis?.status==='unavailable':
+      analysis?.status==='partial'||value?.status==='partial'||value?.status==='loading';
+    el('analytics-date').hidden=period!=='date';
+    text('analytics-date',period==='date'?selectedDay:'');
     el('analytics-today').setAttribute('aria-pressed',String(period==='today'));
     el('analytics-total').setAttribute('aria-pressed',String(period==='total'));
     const total=count(reported?.totalTokens)?reported.totalTokens:null;
@@ -551,17 +575,23 @@ const analyticsPanel=(()=>{
   async function read(){
     timer=null;if(!open()||controller)return;
     const own=controller=new AbortController(),timeout=setTimeout(()=>own.abort(),15000);
+    const wantedDay=period==='date'?selectedDay:'';
     try{
-      const u=await api('analytics','GET',undefined,undefined,{analytics:true,signal:own.signal});
+      const u=await api('analytics','GET',undefined,undefined,{analytics:true,day:wantedDay,signal:own.signal});
       if(controller!==own||!open())return;
       if(u?.scope!=='retained-profile-sessions'||!u.analytics||typeof u.analytics!=='object')throw Error('统计格式不可用');
+      if(wantedDay&&(u.analytics.selectedDay?.day!==wantedDay||!['ready','partial','unknown'].includes(u.analytics.selectedDay.status)))throw Error('统计日期不匹配');
+      selectionReady=Boolean(wantedDay);
       const status=u.analytics.status;
       phase=['ready','partial','loading','unavailable'].includes(status)?status:'unavailable';
       // Exact daily usage can remain available even if the optional detail fold fails.
       last=u;failures=phase==='unavailable'?Math.min(failures+1,4):0;paint();
     }catch{
       if(controller!==own||!open())return;
-      last=null;phase='unavailable';failures=Math.min(failures+1,4);paint();
+      // Historical transport errors must not replace the calendar with
+      // fabricated zero dates or another date's details.
+      if(wantedDay)selectionReady=false;else last=null;
+      phase='unavailable';failures=Math.min(failures+1,4);paint();
     }finally{
       clearTimeout(timeout);
       if(controller===own){controller=null;schedule(Math.min(30000,2500*2**failures));}
@@ -572,14 +602,23 @@ const analyticsPanel=(()=>{
   }
   function show(){
     if(dialog.open||document.querySelector('dialog[open]'))return;
-    period='today';last=null;phase='loading';signature='';heatSignature='';failures=0;
+    period='today';selectedDay='';selectionReady=false;last=null;phase='loading';signature='';heatSignature='';heatDay='';failures=0;
     dialog.showModal();el('token-usage').setAttribute('aria-expanded','true');
     paint(true);body.scrollTop=0;el('analytics-close').focus({preventScroll:true});schedule(0);
   }
   el('token-usage').addEventListener('click',show);
   el('analytics-close').addEventListener('click',()=>dialog.close());
   dialog.addEventListener('close',()=>{pause();el('token-usage').setAttribute('aria-expanded','false');el('token-usage').focus({preventScroll:true});});
-  for(const id of ['today','total'])el('analytics-'+id).addEventListener('click',()=>{if(period!==id){period=id;paint(true);}});
+  for(const id of ['today','total'])el('analytics-'+id).addEventListener('click',()=>{
+    if(period===id)return;
+    const leavingDate=period==='date';
+    period=id;selectedDay='';selectionReady=false;
+    if(leavingDate){
+      pause();phase=last?.analytics?.status||'loading';failures=0;
+      schedule(100);
+    }
+    paint(true);
+  });
   return {resume(){if(open())schedule(0);},pause};
 })();
 function renderProject() {

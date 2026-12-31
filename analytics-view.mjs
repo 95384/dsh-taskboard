@@ -40,12 +40,14 @@ function projectLookup(ctx,meta){
   };
   return {find,name:id=>byId.get(id)??'未命名项目'};
 }
-function projectRows(ctx,entries,meta,day,coverageMissing){
+function projectRows(ctx,entries,meta,day,coverageMissing,strictDay=false){
   // Keep distinct workspace IDs separate even for duplicate display names.
   const projects=new Map(),project=projectLookup(ctx,meta);
   for(const [id,row] of entries){
     const b=row.summary?periodBucket(row.summary,day):null;
-    if(day&&row.summary&&!reported(b))continue;
+    // Unknown history may belong to any date; it is not evidence that a
+    // project/session was active on the requested date. Keep coverage partial.
+    if(day&&(strictDay||row.summary)&&!reported(b))continue;
     const key=project.find(id)??'__unassigned__',prev=projects.get(key)??{id:key,name:'未归属项目',sessions:0,tokens:0,hasReport:false,unknown:false};
     if(key!=='__unassigned__'){
       prev.name=project.name(key);
@@ -72,11 +74,20 @@ function actualTiming(t,partial){
   if(!(t.activeMs>0)&&!(counts.steps>0)&&!(counts.timedModelCalls>0)&&!(counts.timedToolCalls>0)&&!t.outputMs)return null;
   return {...t,partial:partial||t.partial===true};
 }
-function detailsPeriod(ctx,entries,details,meta,day,actual,status,baseUnknown){
+function detailsPeriod(ctx,entries,details,meta,day,actual,status,baseUnknown,strictDay=false){
   let bucket=emptyAnalyticsBucket(),covered=0,expected=0,partial=status==='loading'||status==='unavailable'||baseUnknown;
   for(const [id,base] of entries){
     const use=base.summary?periodBucket(base.summary,day):null;
     const detail=details.get(id);
+    // A day with no recorded bill may still contain real skills, tools or
+    // timing. For a selected date, only a synchronized detail snapshot can
+    // establish that it has no such records; stale/absent detail is unknown.
+    if(strictDay){
+      const matched=base.summary&&detail?.summary&&
+        (base.source==='cold'&&detail.source==='cold'&&detail.signature===base.signature||
+         base.source==='live'&&detail.source==='live');
+      if(!matched){expected++;partial=true;continue;}
+    }
     if(day&&base.summary&&!reported(use)&&!detail?.summary?.days?.[day])continue;
     expected++;
     if(incomplete(use))partial=true;
@@ -107,12 +118,43 @@ function detailsPeriod(ctx,entries,details,meta,day,actual,status,baseUnknown){
   return {
     composition,compositionEstimated:true,compositionPartial,
     coverage:{covered,expected},timing:actualTiming(bucket.timing,partial),
-    projects:projectRows(ctx,entries,meta,day,baseUnknown),
+    projects:projectRows(ctx,entries,meta,day,baseUnknown,strictDay),
     skills:ranked(bucket.skills),tools:ranked(bucket.tools),commands:ranked(bucket.commands),
     countsPartial:partial||bucket.countsPartial===true||bucket.timing.partial===true
   };
 }
 
+// Same host-local rolling calendar as the heatmap, including leap dates and
+// DST transitions. Use local noon for calendar iteration rather than 24h UTC.
+function calendarBounds(now){
+  const end=new Date(now),start=new Date(now);
+  end.setHours(12,0,0,0);start.setHours(12,0,0,0);
+  start.setFullYear(start.getFullYear()-1);
+  start.setDate(start.getDate()+1);
+  return {start,end};
+}
+export function validAnalyticsDay(day,now=Date.now()){
+  if(typeof day!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(day))return false;
+  const literal=new Date(day+'T00:00:00Z');
+  if(!Number.isFinite(literal.getTime())||literal.toISOString().slice(0,10)!==day)return false;
+  const {start,end}=calendarBounds(now),first=localDay(start.getTime()),last=localDay(end.getTime());
+  return first!==null&&last!==null&&day>=first&&day<=last;
+}
+function dailyCell(day,bucket,globallyUnknown){
+  const unknown=globallyUnknown||incomplete(bucket);
+  const tokens=bucket?.reportedCalls>0?bucket.totalTokens:unknown||bucket?.missingCalls>0?null:0;
+  return {day,tokens,status:tokens===null?'unknown':unknown?'partial':'ready'};
+}
+// Only the selected date is merged from cached numeric usage summaries.
+// Derive its identity and coverage from precisely the heatmap's own rule.
+export function daySelection(entries,day,globallyUnknown){
+  let bucket=emptyBucket();
+  for(const row of entries.values()){
+    if(row.summary?.days?.[day])bucket=mergeBuckets(bucket,row.summary.days[day]);
+  }
+  const cell=dailyCell(day,bucket,globallyUnknown);
+  return {day,usage:cell.tokens===null?null:bucket,details:null,status:cell.status};
+}
 export function dailyActivity(entries,now,globallyUnknown){
   const days=new Map();
   for(const row of entries.values())if(row.summary){
@@ -120,27 +162,31 @@ export function dailyActivity(entries,now,globallyUnknown){
       days.set(date,mergeBuckets(days.get(date)??emptyBucket(),bucket));
     }
   }
-  const end=new Date(now),start=new Date(now);
-  end.setHours(12,0,0,0);start.setHours(12,0,0,0);
-  // Calendar months in the host's current local timezone. Avoid DST and UTC
-  // boundary errors by iterating local dates, not adding 24-hour milliseconds.
-  start.setFullYear(start.getFullYear()-1);
-  start.setDate(start.getDate()+1);
+  const {start,end}=calendarBounds(now);
   const out=[];
   for(let date=start;date<=end;date.setDate(date.getDate()+1)){
-    const day=localDay(date.getTime()),b=days.get(day);
-    const unknown=globallyUnknown||incomplete(b);
-    const tokens=b?.reportedCalls>0?b.totalTokens:unknown||b?.missingCalls>0?null:0;
-    out.push({day,tokens,status:tokens===null?'unknown':unknown?'partial':'ready'});
+    const day=localDay(date.getTime());
+    out.push(dailyCell(day,days.get(day),globallyUnknown));
   }
   return out;
 }
 
 /** Only reads already folded in-memory rows. Called by analytics on demand;
  * never creates a model request or opens a cold session. */
-export function analyticsView(ctx,entries,details,meta,usage,now,{status,baseUnknown}){
-  return {status,periods:{
+export function analyticsView(ctx,entries,details,meta,usage,now,{status,baseUnknown,day}){
+  const view={status,periods:{
     today:detailsPeriod(ctx,entries,details,meta,usage.day,usage.today,status,baseUnknown),
     total:detailsPeriod(ctx,entries,details,meta,null,usage.total,status,baseUnknown)
   },days:dailyActivity(entries,now,baseUnknown)};
+  if(day!==undefined){
+    if(!validAnalyticsDay(day,now))throw new RangeError('unsupported analytics day');
+    const selectedDay=daySelection(entries,day,baseUnknown);
+    // Optional detail failure never erases the measured daily usage. When
+    // detail is loading/partial, the existing per-period coverage rules
+    // still preserve any verified evidence while identifying uncertainty.
+    if(status!=='unavailable')
+      selectedDay.details=detailsPeriod(ctx,entries,details,meta,day,selectedDay.usage,status,baseUnknown,true);
+    view.selectedDay=selectedDay;
+  }
+  return view;
 }

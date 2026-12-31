@@ -515,3 +515,32 @@ test('detailed analytics is independently gated by owner, local request marker a
  assert.deepEqual(await invoke(owner,{...headers,'sec-fetch-site':'same-origin',origin}),{status:200,data:value});
  assert.equal(reads,2);assert.deepEqual(store.listAll(),[]);
 });
+
+
+test('selected analytics day is range-checked before reading, remains owner-local and retains explicit identity on fallback', async t=>{
+ const store=setup(t),origin='http://127.0.0.1:4317',owner={principal:{kind:'owner'},signal:new AbortController().signal};
+ const now=new Date(2024,2,10,12).getTime(),seen=[];
+ const ctx={logger:{warn(){}},webServer:{getOrigin:()=>origin}};
+ const usage={clock:()=>now,readAnalytics(day){seen.push(day);if(day==='2024-03-09')throw Error('analysis unavailable');
+  return {analytics:{selectedDay:{day,status:'ready',usage:{totalTokens:0},details:null}}};}};
+ const run=boardHandler(ctx,store,{},null,usage);
+ const headers={host:'127.0.0.1:4317','x-board-analytics':'local'};
+ async function invoke(query,peer=owner,h=headers,method='GET'){
+  let result;
+  await run({url:'/studio-taskboard-api/analytics'+query,headers:h,method},
+   {writeHead(status){result={status};},end(body){result.data=JSON.parse(body);}},peer);
+  return result;
+ }
+ for(const bad of ['?day=2024-02-30','?day=2023-02-29','?day=2024-03-11','?day=2023-03-10','?day=','?day=2024-2-29','?day=2024-02-29&day=2024-02-29','?day=2024-02-29T00%3A00%3A00Z'])
+  assert.equal((await invoke(bad)).status,400,bad);
+ assert.equal((await invoke('?day=2024-02-29',null)).status,403);
+ assert.equal((await invoke('?day=2024-02-29',owner,{...headers,origin:'https://foreign.invalid'})).status,403);
+ assert.equal((await invoke('?day=2024-02-29',owner,{host:headers.host})).status,403);
+ assert.equal((await invoke('?day=2024-02-29',owner,headers,'POST')).status,405);
+ assert.deepEqual(seen,[]);
+ const leap=await invoke('?day=2024-02-29');assert.equal(leap.status,200);assert.deepEqual(leap.data.analytics.selectedDay,
+  {day:'2024-02-29',status:'ready',usage:{totalTokens:0},details:null});
+ const fallback=await invoke('?day=2024-03-09');assert.equal(fallback.status,200);assert.deepEqual(fallback.data.analytics.selectedDay,
+  {day:'2024-03-09',status:'unknown',usage:null,details:null});
+ assert.deepEqual(seen,['2024-02-29','2024-03-09']);assert.deepEqual(store.listAll(),[]);
+});

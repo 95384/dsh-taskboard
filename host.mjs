@@ -7,6 +7,7 @@ import { BoardStore } from './store.mjs';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { BoardExecution } from './execution.mjs';
 import { UsageMonitor, unavailableUsage } from './usage-monitor.mjs';
+import { validAnalyticsDay } from './analytics-view.mjs';
 import { HandoffResources } from './handoff-resources.mjs';
 export const name='dsh-taskboard';
 const SUPPORTED_DSH = new Set(['0.4.0-rc.1','0.4.0-rc.2']);
@@ -176,10 +177,16 @@ export function boardHandler(ctx,store,execution=new BoardExecution(ctx,store),w
           (req.headers.origin!==undefined&&req.headers.origin!==origin)||
           (req.headers['sec-fetch-site']!==undefined&&req.headers['sec-fetch-site']!=='same-origin'))
           throw error(403,'详细统计仅允许来自本实例页面。');
+        const days=u.searchParams.getAll('day'),day=days[0];
+        const now=typeof usage?.clock==='function'?usage.clock():Date.now();
+        if(days.length>1||day!==undefined&&!validAnalyticsDay(day,now))
+          throw error(400,'统计日期必须是热力图范围内的有效日期。');
         // Lazily fold only for the authenticated local statistics panel.
         // A failed optional detail projection cannot affect board operations.
-        try{return json(res,200,usage?usage.readAnalytics():{...unavailableUsage(),analytics:{status:'unavailable',periods:{today:null,total:null},days:[]}});}
-        catch{return json(res,200,{...unavailableUsage(),analytics:{status:'unavailable',periods:{today:null,total:null},days:[]}});}
+        const unavailable=()=>({...unavailableUsage(now),analytics:{status:'unavailable',
+          periods:{today:null,total:null},days:[],...(day===undefined?{}:{selectedDay:{day,usage:null,details:null,status:'unknown'}})}});
+        try{return json(res,200,usage?usage.readAnalytics(day):unavailable());}
+        catch{return json(res,200,unavailable());}
       }
       if(p==='/studio-taskboard-api/usage'){
         if(req.method!=='GET')throw error(405,'仅支持读取 Token 用量。');
