@@ -217,6 +217,9 @@ def run(top,url):
 
     def bridge(msg):
         kind=msg["type"]
+        if kind=="board-theme-request":
+            assert set(msg)=={"type"}
+            return None  # Standalone fallback palette; native theme covered by native-theme-smoke.py.
         if kind=="board-models-request":
             return {"type":"board-models","groups":[{"id":"fixture-provider","title":"Fixture provider","models":[
                 {"id":"thinker","title":"Fixture model","reasoning":{"levels":[{"effort":"medium","label":"Medium"},{"effort":"high","label":"High"}],"defaultEffort":"medium"}},

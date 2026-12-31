@@ -115,7 +115,7 @@ def run(page,origin,scheme):
     page.set_viewport_size({'width':360,'height':640});expect(q('#analytics-date')).to_have_text(ZERO)
     z=style(ZERO);assert z['width']=='1px' and z['outline']=='none' and z['shadow']=='none',z
     q('#analytics-close').click();q('#token-usage').click();active(DAY);assert style(DAY)['borderStyle']=='solid'
-    assert not errors and not writes and all(m=='board-models-request' for m in messages),(errors,writes,messages)
+    assert not errors and not writes and all(m in ('board-models-request','board-theme-request') for m in messages),(errors,writes,messages)
     print(f'PASS: {scheme}: six real heat levels retain original fill and geometry, 1px selected/focus border contrast {contrast_by_level}, actual raster diff only selected cell {bounds}, no outer outline or shadow, keyboard dotted/hover/activation/default/reopen; zero model/writes.',flush=True)
 
 if __name__=='__main__':

@@ -1,3 +1,33 @@
+# v1.0.35 统一原生 DSH 主题
+
+基线 GitHub main `1c4a7105047660e4eb1a0ba0d9c8eb272b06e2d1`（v1.0.34），对应源 ZIP SHA256 `e93fa1dfa07ebffb2e0ad039da6c0e715edba53df5bfce66dddc708a5102789f`。公开固定提交与恢复的全部71文件逐字节一致。本版72个源码文件。仅修改客户端、iframe CSS/主题消息和版本声明、测试/文档；任务数据、API权限、模型、提示词、派发及任务状态机、统计聚合、现有交互与布局未修改。
+
+- 原版暖色来自 iframe 自定义配色而非 DSH。rc.1、rc.2 原生设置浅色时主机背景 RGB(255,255,255)、主文字(15,17,21)，旧看板却为(250,250,247)、(37,44,40)，列(243,243,239)，按钮为绿色(39,99,79)。真实原生设置改为深色（系统仍为浅色），主机背景变为(21,21,23)、文字(249,250,251)，旧看板仍留在暖浅色，确认主题未同步。
+- 官方实际 npm 包与公开源码的主题服务、DSW design-platform 色值和 ui-layout presenter 在 rc.1、rc.2 完全一致。官方公共接口为 `ctx.theme.getTheme().active.colorScheme` 与 `theme/change`。参考 [官方 ui-theme README (rc.2)](https://github.com/deepseek-ai/deepseek-harness/blob/29eacede0b60be1d4943f53ab40854d55a207ffd/packages/client/ui-theme/README.md)、`packages/client/ui-theme/src/styles/design-platform.css`、`packages/client/ui-theme/src/client/index.ts`、`packages/client/ui-layout/src/client/theme-presenter.ts`。由已生效宿主元素的继承上下文读取固定白名单颜色，使用 CSS 颜色属性计算、只传输已解析的颜色值和实际有效的 light/dark scheme；不读取或传递任意主题 CSS、凭据、私密设置等。采用现有 iframe 严格同源且精确父子来源校验。加载/子端握手保证首屏同步，theme/change 后合并到一帧读取并在卸载后注销；颜色变化仅改变 CSS，不重建界面、不写任务/主题配置、不发起模型。原生注册的 alias 覆盖层同样通过此路径读取；未配置自定义插件的真实测试环境只验证官方内置三种模式，并以 Node 合成覆盖测试检查动态色值及缺失值回退。
+- 映射：背景 bg-base；列和辅助面 bg-module-platform；卡片/统计/详情分区 card-fill；对话窗/控件 bg-layer-1；边界 border-l2/l1；正文 label-primary、primary-dimmed、secondary、tertiary；主按钮 button-primary-fill/hover 与 label-primary-foreground（不再误用绿按键），链接/重点为官方 link、state-business-primary/tertiary；覆层 bg-mask-1、控件 hover interactive-bg-hover-solid、行内代码 markdown-inline-code。原生外框也使用同一官方配色。无法读取的单个角色回退官方中性浅/深配色，而非保留过期值。四状态维持灰/蓝/橙/绿、危险提示保留红色与对比；Token 和耗时序列及蓝色热力图四级填色原样，0格改为中性灰，未知仍空心，细边/焦点与所有数据含义保持。正式宿主启用其官方 ui-theme 标准依赖。
+- 正式安装包 `dsh-taskboard-1.0.35.tgz` SHA256 `6b5e285e2762378f1ad04a054c7336dcf784a5c74399ae9954f1af2fc6c0325e`，SHA1 `b4823e717782c7417a899d98762eb5ae5e8e96ba`，239130字节，27个运行时文件。双官方宿主皆安装同一冻结包。
+
+## 验收
+
+Linux x64 / Node24.24.0 / Chromium158.0.8127.0；真实官方 DSH 0.4.0-rc.1 和 rc.2，独立临时 profile、匹配官方 Desktop 鉴权模块。未访问用户电脑、Windows Native Shell或调用真实模型。
+
+| 验证 | rc.1 | rc.2 |
+|---|---|---|
+| Node 全量（含主题消息与订阅生命周期） | 210/210 PASS, EXIT0 | 210/210 PASS, EXIT0 |
+| 真实原生主题主专项 | 8 PASS, EXIT0 | 8 PASS, EXIT0 |
+| 真实原生焦点/统计选择强化专项 | 2 PASS, EXIT0 | 2 PASS, EXIT0 |
+| 原 v134 暖浅色和深色不同步实测 | 复现 | 复现 |
+
+- `tests/native-theme-smoke.py`：真实官方 GUI 从侧栏打开任务看板，经原生账号菜单→设置→通用→外观选择浅色/深色/跟随系统，逐项在父页面读取真实 alias 色值与 iframe 计算色对照。1360×860 实际截图与计算色均显示：浅色背景(255,255,255)、主文本(15,17,21)、列(245,246,247)、卡(250,250,250)、黑色10%透明边、黑背景白字原生主按钮；深色背景(21,21,23)、主文本(249,250,251)、列(53,54,56)、卡(33,33,35)、白色12%透明边、白背景深字主按钮。可见全部核心表面和文字验证、四状态色可区分、热图四级可区分。强制 DSH 深色+OS浅色、强制 DSH 浅色+OS深色两种相反情况均跟随 DSH。真正系统模式随 Chromium OS 媒体变化实时更新，保留同一个 iframe、打开的任务详情/编辑/新建对话和未保存草稿；统计窗打开时主题也实时更新，不切回默认。真实 iframe 拒绝非父来源、异域事件，忽略 URL、非法颜色及任意属性，且恢复真实主题后不影响任务。主8项和强化2项分别正常退出，两版各10项。
+- 强化模式 `--focus-only` 在实际原生系统主题下验证同一个正在输入的 textarea，保持焦点、选区3至11、节点身份和未保存值；统计处在已选累计时，系统深→浅切换后仍累计/窗口开放；两套官方均 2 PASS，零模型。每个实际宿主保存浅深主板/详情/编辑/新建和统计的真实截屏，人工查看无黄绿色偏色、对比清楚。截图内容均合成的临时测试任务或真实隔离空数据，非用户日志。
+- `tests/client-execution.test.mjs` 新增2项：父端白名单与实际 scheme、动态调色、非指定来源、初始握手、主题事件合并/注销、缺失角色丢弃旧色、不访问任意 CSS 或设置/不新增执行，连同旧全部测试两宿主各 210/210（0失败/取消/跳过）。
+- 独立实际 Chromium `tests/frontend-heat-border-smoke.py` EXIT0：浅色、深色全部6类日期方块（四级用量/实际0/未知）、原填色与各项几何在选中前后不变，鼠标和键盘1px细边最小对比3.52:1 / 3.56:1，实际 PNG 像素差仅落于目标原格范围内；键盘、hover、日期激活、窄屏、关闭重开保持，零任务写/模型调用。
+- 独立实际 Chromium `tests/frontend-analytics-day-smoke.py` EXIT0：单日六类统计、原快速切换/旧响应竞态、未知与真正0/部分、默认今日和累计、键盘、窄屏保持。独立 `tests/frontend-initial-board-smoke.py` 短专项各4项通过：延迟/失败/重开/真实空看板及背景保留，不闪假空、零任务写/模型调用。原模拟 iframe fixture 只增允许新的无副作用 board-theme-request 读取通知，不放宽任何执行/任务动作检查。
+- 原真实 Chromium `tests/frontend-ui-smoke.py` 统计短模式 `DSH_TEST_ANALYTICS_ONLY=1` 4组 PASS, EXIT0：原460px排行榜独立滚动/键盘/滚轮、缺失与部分/故障数据、实际365日热图、时长单行、默认今日与累计、无进度条、标题栏116×32按钮、K/M/B、1920/1282/760/620/360响应式与保留焦点/滚动，各项和原布局一致、无任务写或模型调用。初始看板短专项同样 EXIT0。
+- 本版未重跑长时间完整 native 模型任务执行链、未实测第三方自定义主题插件和 Windows Electron 原生 Shell；已通过两固定官方宿主原生主题事件及颜色覆盖读路径、全部 Node 回归。全部 native 验收仅创建隔离测试卡，无模型调用及用户相关数据改动。
+
+---
+
 # v1.0.34 任务卡打开关联会话定位最新消息
 
 基线 GitHub main `2252f31672b9a7b8e97295c9181f63031e372adb`（v1.0.33）。恢复源 ZIP 的70/70 个文件与该固定公开提交逐字一致。本版71个源码文件；生产改动仅原生客户端 `client/client.js` 和包版本/官方 locale client 依赖声明，增加对应测试以及文档。看板 iframe 内容、统计、任务状态机、会话派发/验收、资源权限与数据库均未修改。

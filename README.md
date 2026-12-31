@@ -1,10 +1,12 @@
-# DSH 任务看板插件 · v1.0.34
+# DSH 任务看板插件 · v1.0.35
 
 `dsh-taskboard` 是一个标准 DeepSeek Harness bundle。保留 DSH 自带聊天、模型、工作区和设置；在已有界面的左侧栏新增中文任务看板，点击后使用 DSH 原生中间主工作区，不再弹出独立窗口、弹层或浏览器标签页。默认汇总显示全部工作区的任务。不需要再安装另一套 Harness。
 
 v1.0.31 修正初次打开任务看板的空状态闪烁：实际任务快照返回前只显示四列标题，不显示0、暂无任务或加载条；确认真实空列表才显示空状态。短暂同步失败保留最近有效任务和计数，并显示原有自动重连提示、暂禁写入。重新打开面板不再将尚未加载的默认数据当作实际空板。
 
-v1.0.34 从任务卡、详情、编辑器或原会话提示明确打开关联会话时，官方 Chat 视图直接定位最新消息；只清除该次目标会话的旧阅读位置，原生跟随与用户手动上滚照常，不持续强制滚动。普通原生会话导航与看板「返回会话」不改变原阅读位置；自定义或非 Chat 视图或原生能力不可用时只执行正常导航，不强制切换视图。
+v1.0.35 看板主页面、任务卡、表单/详情、统计窗统一使用 DSH 原生主题的已生效颜色：会随宿主浅色、深色、跟随系统及可用自定义主题实时变化，无需重新加载。保留四列状态和统计图表的功能颜色，热力图四个用量色阶及选择细边不变。若原生主题服务不可用，采用官方中性浅/深配色回退，而非旧暖黄色调；不会变更 DSH 本身的主题设置。
+
+v1.0.34 起从任务卡、详情、编辑器或原会话提示明确打开关联会话时，官方 Chat 视图直接定位最新消息；只清除该次目标会话的旧阅读位置，原生跟随与用户手动上滚照常，不持续强制滚动。普通原生会话导航与看板「返回会话」不改变原阅读位置；自定义或非 Chat 视图或原生能力不可用时只执行正常导航，不强制切换视图。
 
 ## 从 GitHub 安装与更新（推荐）
 
@@ -17,8 +19,8 @@ v1.0.34 从任务卡、详情、编辑器或原会话提示明确打开关联会
 ## Windows 安装（也可使用本地 TGZ）
 
 1. 检查 DSH「关于」或 CLI `dsh --version`。本版插件明确支持 **DSH 0.4.0-rc.1 和 0.4.0-rc.2**（CLI 要求 Node.js 24.22.3+ 的 24.x 或 >=26.13.1；桌面版自带运行时），其他版本请先适配，不要强行豁免版本检查。
-2. 如需本地包，先克隆源码，在源码目录执行 `npm pack --ignore-scripts`，得到 `dsh-taskboard-1.0.34.tgz`。**不必再解压 TGZ**，将安装包保留在固定位置。
-3. 打开 DSH 中「设置 → 插件管理」→ 添加插件，在输入框粘贴 **TGZ 文件的完整本机路径**（例如 `D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.34.tgz`），执行安装并启用。若没有立即显示，完全退出并重新开启 DSH。安装操作需你主动发起。
+2. 如需本地包，先克隆源码，在源码目录执行 `npm pack --ignore-scripts`，得到 `dsh-taskboard-1.0.35.tgz`。**不必再解压 TGZ**，将安装包保留在固定位置。
+3. 打开 DSH 中「设置 → 插件管理」→ 添加插件，在输入框粘贴 **TGZ 文件的完整本机路径**（例如 `D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.35.tgz`），执行安装并启用。若没有立即显示，完全退出并重新开启 DSH。安装操作需你主动发起。
 4. 展开 DSH 左侧栏，在原生全局导航列表中找「任务看板」（图标与其它 DSH 面板一样，可由 DSH 自己管理显示）。若 DSH 还没有工作区，先用 DSH 本身的功能添加/选择一个文件夹。
 
 本插件提供预构建 JavaScript，不要求 npm/pnpm 安装脚本授权，不包含 install/prepare、自动下载私有执行文件或联网业务。**DSH 插件代码在宿主权限下运行，不受 Agent 沙箱约束**，应只安装你信任的源码。这里不使用版本豁免或额外授权。
@@ -29,7 +31,7 @@ v1.0.34 从任务卡、详情、编辑器或原会话提示明确打开关联会
 
 ```powershell
 dsh --version
-dsh plugin --profile web add "D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.34.tgz"
+dsh plugin --profile web add "D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.35.tgz"
 dsh --profile web --dump-config
 dsh web
 ```
@@ -44,20 +46,20 @@ v1.0.16 **实际包名从 `dsh-taskboard-studio` 变为 `dsh-taskboard`**，仍�
 
 1. 尽可能等待当前执行结束，完全退出所有使用同一 profile 的 DSH 宿主；备份同一 profile 下整个 `taskboard-studio-data`（连同可能存在的 WAL/SHM），不改写或移动该文件夹。
 2. 在插件管理中核实旧包名 `dsh-taskboard-studio` 并卸载；**不要选择清除数据，也不要重置 profile**。若 DSH 提示需停止或重启，按提示操作。
-3. 在同一个 profile 添加本仓库的当前发布版本完整 SHA 安装源（格式如前面的 v1.0.22 示例），或本项目新版 `dsh-taskboard-1.0.34.tgz`，安装并启用，再完全退出并重启 DSH。
+3. 在同一个 profile 添加本仓库的当前发布版本完整 SHA 安装源（格式如前面的 v1.0.22 示例），或本项目新版 `dsh-taskboard-1.0.35.tgz`，安装并启用，再完全退出并重启 DSH。
 4. 打开「任务看板」，原任务和关联会话会直接出现；待核验的原执行只允许原编号核对，不会因改名自动再次运行。
 
 CLI 用户（以普通 web profile 为例，先停止该 profile 的全部宿主进程）：
 
 ```powershell
 dsh plugin --profile web remove dsh-taskboard-studio
-dsh plugin --profile web add "D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.34.tgz"
+dsh plugin --profile web add "D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.35.tgz"
 dsh web
 ```
 
 **同名第三方插件：** [cloader/dsh-taskboard](https://github.com/cloader/dsh-taskboard) 的 npm 包也叫 `dsh-taskboard`；DSH 的单一 profile 不能以同一包名同时管理两个不同来源。若插件管理已有 `dsh-taskboard`，先核对其来源，**不要把本项目误覆盖到第三方插件上**。只有在你明确选择本项目、备份第三方数据并自行卸载对应第三方包或改用另一 profile 后，才安装本项目。新包不会读取、迁移或删除第三方插件的账本/目录。
 
-**v1.0.34 同名升级**：已安装本项目 v1.0.16 至 v1.0.33 时，直接更新同名包并完整重启，无需重新改名或迁移会话。保留 schema v2 及旧版历史删除记录；v1.0.16 及更早版本不会打开 schema v2。不要手动降低数据库版本号或删历史审计表；不要让旧版本与新版同时使用同一 profile。
+**v1.0.35 同名升级**：已安装本项目 v1.0.16 至 v1.0.34 时，直接更新同名包并完整重启，无需重新改名或迁移会话。保留 schema v2 及旧版历史删除记录；v1.0.16 及更早版本不会打开 schema v2。不要手动降低数据库版本号或删历史审计表；不要让旧版本与新版同时使用同一 profile。
 
 自 v1.0.20 起支持官方 DSH 0.4.0-rc.2 兼容，并保留 rc.1；原任务、会话、原生问答等待与数据格式不变。无需重置或重新建立项目。
 
@@ -203,7 +205,7 @@ $env:PNPM_HOME = "$lab\pnpm-home"
 Remove-Item Env:\DEEPSEEK_API_KEY,Env:\OPENAI_API_KEY,Env:\ANTHROPIC_API_KEY -ErrorAction SilentlyContinue
 Set-Location "$lab\work"
 dsh --profile board-acceptance --from-default-profile web --help
-dsh plugin --profile board-acceptance add "D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.34.tgz"
+dsh plugin --profile board-acceptance add "D:\DSH-Plugins\Taskboard\dsh-taskboard-1.0.35.tgz"
 dsh --profile board-acceptance --host 127.0.0.1 --port 4317 --no-open
 ```
 

@@ -17,14 +17,15 @@ const catalog={default:{provider:'local-fixture',model:'a-model',reasoningEffort
     ]},
     {id:'unavailable',name:'Unavailable',models:[{id:'x',name:'x'}]},
   ], failures:[{id:'x',message:'MUST-NOT-FORWARD'}]};
-async function moduleFixture(statusResponse=async()=>({ok:true,json:async()=>({ready:true})})){
+async function moduleFixture(statusResponse=async()=>({ok:true,json:async()=>({ready:true})}),themeFixture=null){
   let registration;
   const sent=[],listeners=new Map(),fetches=[],cleanups=[],checks=[],slotOptions=[];
   const child={postMessage:(data,target)=>sent.push({data:clone(data),target})};
-  const frame={contentWindow:child, addEventListener(){}, removeEventListener(){}};
+  const frameEvents=new Map();
+  const frame={contentWindow:child, parentElement:themeFixture?.host, addEventListener(key,fn){frameEvents.set(key,fn);}, removeEventListener(key){frameEvents.delete(key);}};
   let apiResponse=async()=>({ok:true,json:async()=>({id:'card'})});
   const window={location:{href:origin+'/',origin},__ModuleLoader__:{load(x){registration=x;}},
-    addEventListener(key,fn){listeners.set(key,fn);}, removeEventListener(key){listeners.delete(key);}};
+    addEventListener(key,fn){listeners.set(key,fn);}, removeEventListener(key){listeners.delete(key);},...(themeFixture?.env || {})};
   const globals={window,URL,AbortController,setTimeout,clearTimeout,fetch:async(url,opt)=>{
     if(url.pathname==='/dsh-taskboard-package-status'){
       checks.push({url:url.href,credentials:opt.credentials,cache:opt.cache,signal:opt.signal});
@@ -48,6 +49,7 @@ async function moduleFixture(statusResponse=async()=>({ok:true,json:async()=>({r
   const official={module:'@deepseek-ai/dsh-client-ui-chat',options:{id:'chat'},inject:id=>({chatScroll:{read:()=>({turn:1}),save:x=>resets.push([id,x])}})};
   const ctx={
     effect(fn){const dispose=fn();if(dispose)cleanups.push(dispose);},
+    ...(themeFixture ? {theme:themeFixture.theme,on:themeFixture.on} : {}),
     slots:{inject(key,fn){fn();},register(opts,component){slotOptions.push(clone(opts));entries.set(opts.name,component);},entriesOfSlot:()=>[official]},
     layout:{panelInfo:{getSnapshot:()=>({activePanelId:panel}),subscribe:()=>()=>{}},selectPanel(id){panel=id;}},
     uiWorkspace:{openSession(id){opened.push(id);panel=null;bindings.set(id,{session:{sessionId:id}});}},
@@ -61,6 +63,7 @@ async function moduleFixture(statusResponse=async()=>({ok:true,json:async()=>({r
   const resolved=render(wrapper),view=typeof resolved.type==='function'?render(resolved.type):resolved;
   const invoke=(data,src=child,from=origin)=>listeners.get('message')?.({data,origin:from,source:src});
   return {client,invoke,sent,fetches,opened,resets,checks,slotOptions,moduleId:registration.id,initial,view,
+    loadFrame(){frameEvents.get('load')?.();},
     dispose(){for(const fn of cleanups)fn();},response(fn){apiResponse=fn;}};
 }
 
@@ -235,4 +238,79 @@ test('reader gesture, new navigation, loss of target main and plugin disposal ea
     h.setOpen();h.mutate();h.flush();assert.equal(h.clicks,0,reason);assert.equal(h.disconnected,true,reason);assert.equal(h.observers,0,reason);landing.cancel();
   }
   f.dispose();
+});
+
+function nativeThemeFixture() {
+  let scheme='light',activeListener=null,seq=0,removes=0,cancelCount=0;
+  const frames=new Map(),probes=new Set();
+  const tokens={
+    '--dsw-alias-bg-base':'rgb(255, 255, 255)',
+    '--dsw-alias-bg-layer-1':'rgb(255, 255, 255)',
+    '--dsw-alias-label-primary':'rgb(15, 17, 21)',
+    '--dsw-alias-button-primary-fill':'rgb(15, 17, 21)',
+    '--dsw-alias-border-l2':'rgba(0, 0, 0, 0.1)',
+    '--dsw-alias-link':'color(display-p3 0.2 0.3 0.4)',
+    '--dsw-alias-label-secondary':'not-a-color',
+    '--dsw-alias-label-tertiary':'url(https://not-allowed.invalid/secret)',
+    '--irrelevant-secret':'MUST NOT FORWARD',
+  };
+  const host={isConnected:true};
+  host.ownerDocument={createElement(tag){
+    assert.equal(tag,'span');
+    const el={style:{},children:[],append(child){el.children.push(child);},
+      remove(){if(probes.delete(el))removes++;}};
+    return el;
+  }};
+  host.append=p=>{assert.equal(p.hidden,true);probes.add(p);};
+  const valid=c=>typeof c==='string'&&/^(?:rgb|rgba|color)\(/.test(c)&&!c.includes('url(');
+  const env={CSS:{supports:(property,raw)=>property==='color'&&valid(raw)},
+    getComputedStyle(el){return el===host?{getPropertyValue:k=>tokens[k]||''}:{color:el.style.color};},
+    requestAnimationFrame(fn){const id=++seq;frames.set(id,fn);return id;},
+    cancelAnimationFrame(id){frames.delete(id);cancelCount++;}};
+  const theme={getTheme:()=>({preference:'system',active:{colorScheme:scheme,tokens:{secret:'MUST NOT FORWARD'}}})};
+  return {env,host,theme,tokens,
+    on(name,fn){assert.equal(name,'theme/change');activeListener=fn;return()=>{activeListener=null;};},
+    change(next,values={}){scheme=next;Object.assign(tokens,values);activeListener?.({active:{colorScheme:scheme}});},
+    flush(){for(const [id,fn] of [...frames]){frames.delete(id);fn();}},
+    get pending(){return frames.size;},get listening(){return !!activeListener;},get liveProbes(){return probes.size;},get removed(){return removes;},get cancellations(){return cancelCount;}};
+}
+
+test('theme palette reads only resolved allowlisted DSH color roles and actual active color scheme, never settings',async()=>{
+  const n=nativeThemeFixture();const f=await moduleFixture(undefined,n);
+  const messages=()=>f.sent.filter(x=>x.data.type==='board-theme');
+  assert.deepEqual(messages().at(-1),{target:origin,data:{type:'board-theme',scheme:'light',colors:{
+    bg:'rgb(255, 255, 255)',paper:'rgb(255, 255, 255)',control:'rgb(255, 255, 255)',
+    line:'rgba(0, 0, 0, 0.1)',ink:'rgb(15, 17, 21)',link:'color(display-p3 0.2 0.3 0.4)',primary:'rgb(15, 17, 21)'}}});
+  assert.equal(n.liveProbes,0);assert.ok(n.removed>0);
+  assert.equal(JSON.stringify(messages()).includes('secret'),false);
+  const count=messages().length;
+  await f.invoke({type:'board-theme-request'},undefined,'https://foreign.test');
+  await f.invoke({type:'board-theme-request'},{});assert.equal(messages().length,count);
+  await f.invoke({type:'board-theme-request'});assert.equal(messages().length,count+1);
+  f.loadFrame();assert.equal(messages().length,count+2);
+  assert.equal(f.fetches.length,0);
+  f.dispose();
+});
+
+test('native theme change applies after official presentation, coalesces events, preserves actions and unsubscribes on unmount',async()=>{
+  const n=nativeThemeFixture();const f=await moduleFixture(undefined,n);
+  const messages=()=>f.sent.filter(x=>x.data.type==='board-theme');
+  const count=messages().length;
+  n.change('dark',{'--dsw-alias-bg-base':'rgb(21, 21, 23)'});
+  n.change('dark',{'--dsw-alias-label-primary':'rgb(249, 250, 251)'});
+  assert.equal(n.pending,1);assert.equal(messages().length,count);
+  n.flush();assert.equal(messages().length,count+1);
+  assert.equal(messages().at(-1).data.scheme,'dark');
+  assert.equal(messages().at(-1).data.colors.bg,'rgb(21, 21, 23)');
+  assert.equal(messages().at(-1).data.colors.ink,'rgb(249, 250, 251)');
+  n.change('dark');n.flush();assert.equal(messages().length,count+1);
+  // A missing native role must leave that key absent so the child resets it
+  // to its scheme-specific fallback, rather than keeping a stale color.
+  n.change('dark',{'--dsw-alias-button-primary-fill':''});n.flush();
+  assert.equal('primary' in messages().at(-1).data.colors,false);
+  let last=messages().length;
+  n.change('light');assert.equal(n.pending,1);f.dispose();
+  assert.equal(n.pending,0);assert.equal(n.listening,false);assert.equal(n.cancellations,1);
+  n.flush();n.change('light');assert.equal(messages().length,last);
+  assert.equal(f.fetches.length,0);assert.deepEqual(f.opened,[]);
 });

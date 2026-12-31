@@ -1983,8 +1983,30 @@ el('workspace').addEventListener('change',() => {
     controlState();
   }
 });
+// A validated native theme message changes CSS values only. Reset absent
+// roles to the neutral official-palette fallbacks, not a stale prior theme.
+// Never apply arbitrary keys, selectors, settings or non-color CSS.
+const THEME_ROLES = Object.freeze({
+  bg:'bg',paper:'paper',panel:'panel',card:'card',control:'control',line:'line',softLine:'soft-line',
+  ink:'ink',body:'body',muted:'muted',quiet:'quiet',accent:'accent',link:'link',accentSoft:'accent-soft',
+  primary:'primary',primaryHover:'primary-hover',primaryInk:'primary-ink',hover:'hover',mask:'mask',code:'code',
+});
+function applyNativeTheme(message) {
+  if (!['light','dark'].includes(message?.scheme) || !message.colors ||
+      typeof message.colors !== 'object' || Array.isArray(message.colors)) return;
+  const root = document.documentElement;
+  root.style.colorScheme = message.scheme;
+  for (const [key,css] of Object.entries(THEME_ROLES)) {
+    const value = Object.hasOwn(message.colors,key) ? message.colors[key] : null;
+    if (typeof value === 'string' && value.length <= 180 &&
+        /^(?:#[0-9a-f]{3,8}|(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch)\([0-9.,%+\-\s/eE]+\)|color\((?:srgb(?:-linear)?|display-p3|a98-rgb|prophoto-rgb|rec2020|xyz(?:-d50|-d65)?)\s+[0-9.,%+\-\s/eE]+\))$/i.test(value) && CSS.supports('color',value)) {
+      root.style.setProperty('--'+css,value);
+    } else root.style.removeProperty('--'+css);
+  }
+}
 window.addEventListener('message', e => {
   if (!insideHarness || e.source !== window.parent || e.origin !== location.origin) return;
+  if (e.data?.type === 'board-theme') { applyNativeTheme(e.data); return; }
   if (e.data?.type==='board-project-picked'||e.data?.type==='board-project-picker-error') {
     if(!newProjectToken||e.data.requestId!==newProjectToken||current||!el('editor').open)return;
     if(e.data.type==='board-project-picker-error'){
@@ -2038,6 +2060,7 @@ document.addEventListener('pointercancel',releasePointer,true);
 window.addEventListener('blur',releasePointer);
 // Create the neutral four-column frame before either host reply arrives.
 render();
+if (insideHarness) window.parent.postMessage({type:'board-theme-request'},location.origin);
 requestModels();
 await refresh();
 resumeLive();

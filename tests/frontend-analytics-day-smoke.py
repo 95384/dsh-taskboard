@@ -145,7 +145,7 @@ def run(page,url):
     q("#analytics-close").click();expect(q("#token-usage-info")).to_be_hidden()
     q("#token-usage").click();expect(q("#analytics-today")).to_have_attribute("aria-pressed","true")
     expect(q("#analytics-date")).to_be_hidden();pressed(DAY);check("today","163","30s")
-    assert not errors and not writes and all(m.get("type")=="board-models-request" for m in bridge),(errors,writes,bridge)
+    assert not errors and not writes and all(m.get("type") in ("board-models-request","board-theme-request") for m in bridge),(errors,writes,bridge)
     assert not q("#analytics-scan-progress,.analytics-scan-progress").count()
     print("PASS: exact six historical metrics, hover/arrow independent, Enter/Space activate; strict delayed/mismatched date and rapid clicks, zero/unknown/partial, full calendar + pressed affordance, today/total/close default, narrow layout, zero writes/models",flush=True)
 

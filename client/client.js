@@ -115,6 +115,48 @@ window.__ModuleLoader__.load({
       });
     }
 
+    // The iframe cannot inherit DSH's CSS variables. Only its fixed palette
+    // roles cross this existing same-origin bridge, never theme definitions,
+    // arbitrary CSS, settings, or user data. Resolve colors in the actual
+    // host panel's inherited context (including registered theme overrides).
+    const THEME_ALIASES = Object.freeze({
+      bg:'bg-base',paper:'bg-layer-1',panel:'bg-module-platform',card:'card-fill',
+      control:'bg-layer-1',line:'border-l2',softLine:'border-l1',
+      ink:'label-primary',body:'label-primary-dimmed',muted:'label-secondary',quiet:'label-tertiary',
+      accent:'state-business-primary',link:'link',accentSoft:'state-business-tertiary',
+      primary:'button-primary-fill',primaryHover:'button-primary-hover',primaryInk:'label-primary-foreground',
+      hover:'interactive-bg-hover-solid',mask:'bg-mask-1',code:'markdown-inline-code',
+    });
+    // Computed CSS colors may be rgb(a), legacy hex or CSS Color 4. Only
+    // accept the browser's color serialization, not arbitrary declarations.
+    const serializedColor = value => typeof value === 'string' && value.length <= 180 &&
+      /^(?:#[0-9a-f]{3,8}|(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch)\([0-9.,%+\-\s/eE]+\)|color\((?:srgb(?:-linear)?|display-p3|a98-rgb|prophoto-rgb|rec2020|xyz(?:-d50|-d65)?)\s+[0-9.,%+\-\s/eE]+\))$/i.test(value);
+    function readBoardTheme(ctx, host, env=window) {
+      const scheme = ctx.theme?.getTheme?.()?.active?.colorScheme;
+      if ((scheme !== 'light' && scheme !== 'dark') || !host?.isConnected ||
+          typeof env.getComputedStyle !== 'function' || !env.CSS?.supports) return null;
+      const doc = host.ownerDocument, style = env.getComputedStyle(host);
+      const probe = doc.createElement('span'), samples = [];
+      probe.hidden = true;
+      try {
+        for (const [key, alias] of Object.entries(THEME_ALIASES)) {
+          const raw = style.getPropertyValue('--dsw-alias-' + alias).trim();
+          if (!raw || raw.length > 512 || !env.CSS.supports('color', raw)) continue;
+          const sample = doc.createElement('span');
+          sample.style.color = raw;
+          if (!sample.style.color) continue;
+          probe.append(sample); samples.push([key,sample]);
+        }
+        host.append(probe);
+        const colors = {};
+        for (const [key,sample] of samples) {
+          const value = env.getComputedStyle(sample).color;
+          if (serializedColor(value) && env.CSS.supports('color',value)) colors[key] = value;
+        }
+        return {type:'board-theme',scheme,colors};
+      } finally { probe.remove(); }
+    }
+    
     // The standard Chat view on rc.1/rc.2 owns its reader's position. Use its
     // actual winning, official slot's injected scroll-memory action, not a
     // private map, draft mutation or generic scrollTop. Native Chat restores
@@ -337,6 +379,24 @@ window.__ModuleLoader__.load({
               child?.postMessage(message, window.location.origin);
           };
           postRef.current = post;
+          let themeFrame = null, lastTheme = null;
+          const sendTheme = (force=false) => {
+            if (lifetime.signal.aborted || ctx.layout.panelInfo.getSnapshot().activePanelId !== PANEL_ID) return;
+            try {
+              const message = readBoardTheme(ctx, frame.current?.parentElement);
+              if (!message) return;
+              const signature = JSON.stringify(message);
+              if (force || signature !== lastTheme) { lastTheme = signature; post(message); }
+            } catch { /* Neutral, scheme-aware CSS fallback when native theme is unavailable. */ }
+          };
+          const scheduleTheme = () => {
+            if (lifetime.signal.aborted || themeFrame !== null ||
+                typeof window.requestAnimationFrame !== 'function') return;
+            // The official layout presents theme/change synchronously. Read
+            // after all listeners have applied the resolved snapshot.
+            themeFrame = window.requestAnimationFrame(() => { themeFrame = null; sendTheme(); });
+          };
+          const offTheme = ctx.on?.('theme/change', scheduleTheme);
           const catalog = async () => {
             if (catalogBusy) return;
             catalogBusy = true;
@@ -356,7 +416,9 @@ window.__ModuleLoader__.load({
           const onMessage = async ev => {
             if (!validChild(ev)) return;
             const data = ev.data;
-            if (data.type === 'board-models-request') {
+            if (data.type === 'board-theme-request') {
+              sendTheme(true);
+            } else if (data.type === 'board-models-request') {
               await catalog();
             } else if (data.type === 'board-project-picker' && exactIdentifier(data.requestId, 128)) {
               if (typeof renderFactorySlot !== 'function') {
@@ -408,6 +470,7 @@ window.__ModuleLoader__.load({
             projectIntent.current = null; setProjectPicker(null);
             for (const identity of pending.values())
               post({ type: 'board-execution', ...identity, phase: 'busy' });
+            sendTheme(true);
             post({ type: 'board-visible' });
             // Requesting at load also covers a very fast child that announced
             // its catalog request before React's post-commit effect started.
@@ -415,11 +478,14 @@ window.__ModuleLoader__.load({
           };
           const cleanupFrame = frame.current;
           cleanupFrame?.addEventListener('load', announcePending);
+          sendTheme(true);
           const withdraw = ctx.layout.panelInfo.subscribe(() => {
             if (ctx.layout.panelInfo.getSnapshot().activePanelId !== PANEL_ID) lifetime.abort();
           });
           return () => {
             lifetime.abort();
+            if (themeFrame !== null) window.cancelAnimationFrame(themeFrame);
+            offTheme?.();
             projectIntent.current = null; postRef.current = null;
             observers.delete(observe);
             withdraw();
@@ -447,19 +513,19 @@ window.__ModuleLoader__.load({
         name: 'sidebar.panellist', id: PANEL_ID, priority: PANEL_PRIORITY, order: 5, label: '任务看板',
       }, BoardIcon));
     }
-    return { inject: ['slots', 'layout', 'uiWorkspace', 'remote', 'remote:models', 'sessions', 'locale'], apply, normalizeModelCatalog, executeCard, createTailLanding };
+    return { inject: ['slots', 'layout', 'uiWorkspace', 'remote', 'remote:models', 'sessions', 'locale', 'theme'], apply, normalizeModelCatalog, executeCard, createTailLanding, readBoardTheme };
   },
   meta: () => ({ stylesheets: {
     'board/panel.css': { text: () => `
-      .dsh-studio-board-panel {color-scheme:light dark;box-sizing:border-box;display:flex;flex-direction:column;flex:1;min-width:0;min-height:0;width:100%;max-height:100%;overflow:hidden;padding-top:var(--dsh-frame-top-clearance, 0px);background:Canvas;color:CanvasText}
-      .dsh-studio-board-chrome {display:flex;align-items:center;gap:12px;flex:none;min-height:40px;box-sizing:border-box;padding:4px 15px;border-bottom:1px solid #87958c33;font:500 13px/1.4 system-ui,sans-serif}
+      .dsh-studio-board-panel {color-scheme:inherit;box-sizing:border-box;display:flex;flex-direction:column;flex:1;min-width:0;min-height:0;width:100%;max-height:100%;overflow:hidden;padding-top:var(--dsh-frame-top-clearance, 0px);background:var(--dsw-alias-bg-base,Canvas);color:var(--dsw-alias-label-primary,CanvasText)}
+      .dsh-studio-board-chrome {display:flex;align-items:center;gap:12px;flex:none;min-height:40px;box-sizing:border-box;padding:4px 15px;border-bottom:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.2));font:500 13px/1.4 system-ui,sans-serif}
       .dsh-studio-board-chrome button {flex:none;display:flex;align-items:center;gap:4px;cursor:pointer;padding:4px 9px;color:var(--dsw-alias-label-secondary,CanvasText);background:transparent;border:1px solid transparent;border-radius:6px;font:inherit}
-      .dsh-studio-board-chrome button:hover {background:var(--dsw-alias-fill-l2,#87958c22);color:var(--dsw-alias-label-primary,CanvasText)}
-      .dsh-studio-board-chrome button:focus-visible {outline:2px solid #45816c;outline-offset:-2px}
+      .dsh-studio-board-chrome button:hover {background:var(--dsw-alias-interactive-bg-hover-solid,rgba(128,128,128,.12));color:var(--dsw-alias-label-primary,CanvasText)}
+      .dsh-studio-board-chrome button:focus-visible {outline:2px solid var(--dsw-alias-state-business-primary,Highlight);outline-offset:-2px}
       .dsh-studio-board-chrome button span {font-size:20px;line-height:1}
-      .dsh-studio-board-error {min-width:0;color:#bb542d;font-size:12px;overflow-wrap:anywhere}
+      .dsh-studio-board-error {min-width:0;color:var(--dsw-alias-state-error-primary,#b33c37);font-size:12px;overflow-wrap:anywhere}
       .dsh-studio-board-gate {margin:20px 15px;font:500 13px/1.6 system-ui,sans-serif;color:var(--dsw-alias-label-secondary,CanvasText);overflow-wrap:anywhere}
-      .dsh-studio-board-panel iframe {display:block;flex:1;min-height:0;width:100%;border:0;background:Canvas}
+      .dsh-studio-board-panel iframe {display:block;flex:1;min-height:0;width:100%;border:0;color-scheme:inherit;background:var(--dsw-alias-bg-base,Canvas)}
       ` }
   } }),
 });
