@@ -350,7 +350,7 @@ const analyticsPanel=(()=>{
   const open=()=>dialog.open&&visiblePage();
   const text=(id,v)=>{if(el(id).textContent!==v)el(id).textContent=v;};
   const svg=(tag,attrs)=>{const n=document.createElementNS('http://www.w3.org/2000/svg',tag);for(const [k,v] of Object.entries(attrs))n.setAttribute(k,String(v));return n;};
-  function donut(id,entries,values,center,centerLabel,{timing=false,counts=null,estimated=false}={}){
+  function donut(id,entries,values,center,{timing=false,counts=null,estimated=false}={}){
     const card=el(id), read=key=>timing?(measure(values?.[key])?values[key]:null):(count(values?.[key])?values[key]:null);
     const denom=entries.reduce((sum,[key])=>sum+(read(key)??0),0);
     const wrap=node('div','chart-donut'), chart=svg('svg',{viewBox:'0 0 108 108','aria-hidden':'true'});
@@ -364,13 +364,11 @@ const analyticsPanel=(()=>{
         'stroke-dasharray':pct+' '+Math.max(0,100-pct),'stroke-dashoffset':-offset}));
       offset+=pct;
     }
-    const mid=node('div',timing?'chart-center timing-center':'chart-center'),strong=node('strong','',center);
+    const mid=node('div',timing?'chart-center timing-center':'chart-center token-center'),strong=node('strong','',center);
     mid.append(strong);
-    if(timing){
-      // Keep full duration text, including large hour values, on a single
-      // readable line inside the donut's inner diameter at narrow widths.
-      mid.style.setProperty('--timing-font',Math.max(6,Math.min(18,Math.floor(110/Math.max(1,center.length))))+'px');
-    }else mid.append(node('span','',centerLabel));
+    // One centered line only. Keep full duration or compact token count
+    // within the ring's inner diameter, including large values and narrow screens.
+    mid.style.setProperty(timing?'--timing-font':'--token-font',Math.max(6,Math.min(18,Math.floor(110/Math.max(1,center.length))))+'px');
     wrap.append(chart,mid);const legend=node('ul','chart-legend');
     for(const [key,label,series,qty] of entries){
       const v=read(key),li=node('li',''),line=node('div','chart-label'),name=node('span','chart-name');
@@ -539,8 +537,16 @@ const analyticsPanel=(()=>{
     el('analytics-today').setAttribute('aria-pressed',String(period==='today'));
     el('analytics-total').setAttribute('aria-pressed',String(period==='total'));
     const total=count(reported?.totalTokens)?reported.totalTokens:null;
-    donut('analytics-composition',comp,p?.composition,fmt(total,true),range()+'实际 Token',{estimated:true});
-    el('analytics-composition').querySelector('.chart-center strong').title=total!==null?fmt(total)+' Token':'用量未报告';
+    donut('analytics-composition',comp,p?.composition,fmt(total,true),{estimated:true});
+    const compositionValue=el('analytics-composition').querySelector('.chart-center strong');
+    compositionValue.title=total!==null?fmt(total)+' Token':'用量未报告';
+    // Keep the precise value and selected scope accessible without rendering
+    // the old visible subtitle inside the donut.
+    const compositionLabel=range()+'实际 Token：'+compositionValue.title;
+    compositionValue.setAttribute('aria-label',compositionLabel);
+    const compositionDonut=compositionValue.closest('.chart-donut');
+    compositionDonut.setAttribute('role','img');
+    compositionDonut.setAttribute('aria-label',compositionLabel);
     const scope='本配置保留会话，非账号账单。';
     const compNote=p?.composition?'分类按日志估算分配，圆心为实际报告。':'分类暂无可用估算；— 表示未知。';
     const unavailable=phase==='unavailable'?'详细分析暂不可用，将自动重试。':'';
@@ -551,7 +557,7 @@ const analyticsPanel=(()=>{
     el('analytics-composition').setAttribute('role','group');
     el('analytics-composition').setAttribute('aria-label','Token 构成；'+compositionDescription);
     const timing=p?.timing;
-    donut('analytics-timing',times,timing,shortDuration(timing?.activeMs),range()+'活跃耗时',{timing:true,counts:timing?.counts});
+    donut('analytics-timing',times,timing,shortDuration(timing?.activeMs),{timing:true,counts:timing?.counts});
     const timingValue=el('analytics-timing').querySelector('.chart-center strong');
     timingValue.title=range()+'活跃耗时：'+duration(timing?.activeMs);
     timingValue.setAttribute('aria-label',timingValue.title);

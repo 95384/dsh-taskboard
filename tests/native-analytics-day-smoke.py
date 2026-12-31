@@ -120,9 +120,10 @@ def checked_ui(board,page,snapshot,dates):
         expect(center).to_have_text(usage.compact_tokens(item['usage']['totalTokens'] if item['usage'] else None),timeout=20000)
         expect(cells).to_have_count(count)
         # The visible date label must remain the selected day, independent of
-        # hover/focus. The composition caption is scoped to the active date.
+        # hover/focus. The numeric-only donut accessible name retains the active date.
         expect(board.locator('#analytics-date')).to_have_text(day)
-        expect(board.locator('#analytics-composition .chart-center')).to_contain_text(day)
+        expect(board.locator('#analytics-composition .chart-center span')).to_have_count(0)
+        expect(board.locator('#analytics-composition .chart-donut')).to_have_attribute('aria-label',re.compile(day))
         p=item['details'];timing=board.locator('#analytics-timing .chart-center strong')
         if p['timing'] is None:expect(timing).to_have_text('—')
         else:
