@@ -1,6 +1,6 @@
 {
   "name": "dsh-taskboard",
-  "version": "1.0.33",
+  "version": "1.0.34",
   "description": "DSH 全项目任务派发、独立会话模型与人工验收",
   "type": "module",
   "main": "./host.mjs",
@@ -50,6 +50,7 @@
       "inject": [
         "@deepseek-ai/dsh-api-remotes",
         "@deepseek-ai/dsh-api-session-controller",
+        "@deepseek-ai/dsh-client-locale",
         "@deepseek-ai/dsh-client-ui-conversation",
         "@deepseek-ai/dsh-client-ui-layout",
         "@deepseek-ai/dsh-client-ui-sidebar",

@@ -115,6 +115,138 @@ window.__ModuleLoader__.load({
       });
     }
 
+    // The standard Chat view on rc.1/rc.2 owns its reader's position. Use its
+    // actual winning, official slot's injected scroll-memory action, not a
+    // private map, draft mutation or generic scrollTop. Native Chat restores
+    // null as follow-tail. Its own semantic button handles a render that
+    // already restored an old position before that synchronous reset.
+    const CHAT_MODULE = '@deepseek-ai/dsh-client-ui-chat';
+    const MAIN_REGION = '[data-conversation-content][data-conversation-variant="main"][data-conversation-region="chat"]';
+    const CHAT_ROOT = '[data-slot="conversation.view"] > [data-slot-item][data-plugin="@deepseek-ai/dsh-client-ui-chat"]';
+    function winningChat(ctx) {
+      const entries = ctx.slots.entriesOfSlot?.('conversation.view');
+      if (!Array.isArray(entries)) return null;
+      const official = entries.filter(e => e.module === CHAT_MODULE && e.options?.id === 'chat');
+      return official.length === 1 ? official[0] : null;
+    }
+    function targetMain(ctx, id) {
+      if (ctx.layout.panelInfo.getSnapshot().activePanelId !== null) return null;
+      const info = ctx.sessions?.retainInfo?.(id), binding = ctx.sessions?.binding?.(id);
+      return info?.getSnapshot()?.retainedBy?.mainView > 0 && binding?.session?.sessionId === id
+        ? {info, binding} : null;
+    }
+    function createTailLanding(ctx, env=window) {
+      let current = null;
+      const cancel = () => { current?.stop(); };
+      function afterOpen(id) {
+        cancel();
+        let entry, main;
+        try {
+          entry = winningChat(ctx); main = targetMain(ctx, id);
+          if (!entry || !main) return;
+          // The exact Session has already been retained by successful native
+          // openSession. No extra retain or network work by this plugin.
+          const memory = entry.inject?.(id)?.chatScroll;
+          if (typeof memory?.read === 'function' && typeof memory?.save === 'function' && memory.read() !== null)
+            memory.save(null);
+        } catch { /* Optional native view capability; ordinary navigation succeeded. */ }
+        if (!entry || !main) return;
+        const doc = env.document;
+        if (!doc || doc.visibilityState === 'hidden' || typeof env.MutationObserver !== 'function' ||
+            typeof env.requestAnimationFrame !== 'function' || typeof ctx.layout.beginNavigation !== 'function') return;
+        let root, nav;
+        try {
+          const mains = doc.querySelectorAll('[data-slot="main"]');
+          if (mains.length !== 1) return;
+          root = mains[0];
+          // This is an explicitly authorized, short asynchronous navigation
+          // step. The native layout aborts its signal on the next navigation.
+          nav = ctx.layout.beginNavigation();
+          if (nav.aborted) return;
+        } catch { return; }
+        let stopped = false, raf = null, timer = null, observer = null;
+        const listeners = [];
+        const intent = {stop};
+        function stop() {
+          if (stopped) return;
+          stopped = true;
+          if (current === intent) current = null;
+          if (raf !== null) env.cancelAnimationFrame(raf);
+          if (timer !== null) clearTimeout(timer);
+          observer?.disconnect();
+          for (const dispose of listeners.splice(0)) { try { dispose(); } catch {} }
+        }
+        current = intent;
+        function stillTarget() {
+          const fresh = targetMain(ctx, id);
+          return !nav.aborted && doc.visibilityState !== 'hidden' && root.isConnected &&
+            fresh?.binding === main.binding && winningChat(ctx) === entry;
+        }
+        function check() {
+          raf = null;
+          if (stopped) return;
+          try {
+            if (!stillTarget()) { stop(); return; }
+            const snapshot = main.binding.session.getSnapshot();
+            if (snapshot.openState === 'error' || (snapshot.openState === 'open' && snapshot.blank && !snapshot.running)) {
+              stop(); return;
+            }
+            if (snapshot.openState !== 'open') return;
+            // Official main-slot/Session/Chat anchors (not CSS-module hashes,
+            // translated text guesses, embedded conversations, or arbitrary
+            // buttons). A subsequent DOM commit may be needed after open.
+            const regions = [...root.querySelectorAll(MAIN_REGION)]
+              .filter(e => e.getAttribute('data-conversation-session') === id);
+            if (regions.length !== 1) return;
+            const region = regions[0];
+            const views = [...region.querySelectorAll(CHAT_ROOT)]
+              .filter(e => e.closest('[data-conversation-content]') === region);
+            if (views.length !== 1) return; // leave non-Chat views untouched
+            const view = views[0];
+            const flows = [...view.querySelectorAll('[data-chat-flow]')]
+              .filter(e => e.closest('[data-conversation-content]') === region);
+            if (flows.length !== 1 || !flows[0].closest('[data-conversation-scroll]') || !flows[0].getClientRects().length) return;
+            if (view.querySelector('[data-chat-following-tail]')) {
+              stop(); return; // native already owns tail following, including new growth
+            }
+            const label = ctx.locale?.bind?.('chat')?.('chat.toBottom');
+            if (typeof label !== 'string' || !label || label === 'chat.toBottom') return;
+            const controls = [...view.querySelectorAll('button[aria-label]')].filter(b =>
+              b.getAttribute('aria-label') === label && b.closest('[data-conversation-content]') === region &&
+              !flows[0].contains(b) && !b.disabled && b.getAttribute('aria-disabled') !== 'true' &&
+              !b.closest('[inert],[hidden],[aria-hidden="true"]') && b.getClientRects().length > 0);
+            if (controls.length !== 1) return;
+            // Run exactly the official returnToBottom handler once. Dispose
+            // all observation before clicking, so it can never fight the user.
+            stop(); controls[0].click();
+          } catch { stop(); }
+        }
+        function schedule() {
+          if (stopped || raf !== null) return;
+          raf = env.requestAnimationFrame(check);
+        }
+        function listen(target, type, handler, options) {
+          target.addEventListener(type, handler, options);
+          listeners.push(() => target.removeEventListener(type, handler, options));
+        }
+        try {
+          // Do not interfere with the reader's gesture, even before the
+          // asynchronous Session/React content has finished opening.
+          for (const type of ['pointerdown','wheel','touchstart','keydown']) listen(doc, type, stop, {capture:true,passive:true});
+          listen(doc, 'visibilitychange', () => { if (doc.visibilityState === 'hidden') stop(); });
+          listen(env, 'pagehide', stop);
+          listen(nav, 'abort', stop, {once:true});
+          listeners.push(ctx.layout.panelInfo.subscribe(schedule), main.info.subscribe(schedule), main.binding.session.subscribe(schedule));
+          observer = new env.MutationObserver(schedule);
+          observer.observe(root, {childList:true,subtree:true,attributes:true,
+            attributeFilter:['data-conversation-session','data-chat-following-tail','data-content-phase','aria-label','disabled','hidden']});
+          timer = setTimeout(stop, 6500);
+          schedule();
+        } catch { stop(); }
+      }
+      return {afterOpen, cancel};
+    }
+
     function apply(ctx) {
       function BoardIcon({ size = 18 }) {
         return h('svg', {
@@ -128,6 +260,8 @@ window.__ModuleLoader__.load({
       // execution state across page reloads and separate clients.
       const pending = new Map();
       const observers = new Set();
+      const tailLanding = createTailLanding(ctx);
+      ctx.effect(() => () => tailLanding.cancel(), 'taskboard: one-shot session tail landing');
       function panelShell(content, error='') {
         return h('section', {
           className: 'dsh-studio-board-panel', 'aria-label': '任务看板页面',
@@ -243,6 +377,10 @@ window.__ModuleLoader__.load({
                 if (state.workspace !== data.workspaceId || !state.sessions.some(s => s.id === data.id))
                   throw Error('关联会话已归档或不再属于该工作区。');
                 ctx.uiWorkspace.openSession(data.id);
+                // The board panel intentionally unmounts after native open;
+                // its plugin-scoped, one-shot landing lives only until done,
+                // a new navigation/reader gesture or the bounded timeout.
+                tailLanding.afterOpen(data.id);
               } catch (e) {
                 if (!lifetime.signal.aborted) setError(e?.message || '未能打开关联会话。');
               } finally { navigationBusy = false; }
@@ -309,7 +447,7 @@ window.__ModuleLoader__.load({
         name: 'sidebar.panellist', id: PANEL_ID, priority: PANEL_PRIORITY, order: 5, label: '任务看板',
       }, BoardIcon));
     }
-    return { inject: ['slots', 'layout', 'uiWorkspace', 'remote', 'remote:models'], apply, normalizeModelCatalog, executeCard };
+    return { inject: ['slots', 'layout', 'uiWorkspace', 'remote', 'remote:models', 'sessions', 'locale'], apply, normalizeModelCatalog, executeCard, createTailLanding };
   },
   meta: () => ({ stylesheets: {
     'board/panel.css': { text: () => `

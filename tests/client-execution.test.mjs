@@ -42,12 +42,16 @@ async function moduleFixture(statusResponse=async()=>({ok:true,json:async()=>({r
     useEffect(fn){if(!effects.has(component)){effects.add(component);const dispose=fn();if(dispose)cleanups.push(dispose);}}};
   const render=fn=>{component=fn;return fn();};
   const client=registration.factory(name=>{assert.equal(name,'react');return fakeReact;});
-  const entries=new Map(),opened=[];
+  const entries=new Map(),opened=[],resets=[];
   let panel='dsh-taskboard-studio';
+  const bindings=new Map();
+  const official={module:'@deepseek-ai/dsh-client-ui-chat',options:{id:'chat'},inject:id=>({chatScroll:{read:()=>({turn:1}),save:x=>resets.push([id,x])}})};
   const ctx={
-    slots:{inject(key,fn){fn();},register(opts,component){slotOptions.push(clone(opts));entries.set(opts.name,component);}},
+    effect(fn){const dispose=fn();if(dispose)cleanups.push(dispose);},
+    slots:{inject(key,fn){fn();},register(opts,component){slotOptions.push(clone(opts));entries.set(opts.name,component);},entriesOfSlot:()=>[official]},
     layout:{panelInfo:{getSnapshot:()=>({activePanelId:panel}),subscribe:()=>()=>{}},selectPanel(id){panel=id;}},
-    uiWorkspace:{openSession(id){opened.push(id);}},
+    uiWorkspace:{openSession(id){opened.push(id);panel=null;bindings.set(id,{session:{sessionId:id}});}},
+    sessions:{binding:id=>bindings.get(id),retainInfo:id=>({getSnapshot:()=>({retainedBy:{mainView:opened.at(-1)===id?1:0}})})},
     remote:{models:{catalog:async()=>({ok:true,value:catalog})}},
   };
   client.apply(ctx);
@@ -56,7 +60,7 @@ async function moduleFixture(statusResponse=async()=>({ok:true,json:async()=>({r
   await new Promise(resolve=>setImmediate(resolve));
   const resolved=render(wrapper),view=typeof resolved.type==='function'?render(resolved.type):resolved;
   const invoke=(data,src=child,from=origin)=>listeners.get('message')?.({data,origin:from,source:src});
-  return {client,invoke,sent,fetches,opened,checks,slotOptions,moduleId:registration.id,initial,view,
+  return {client,invoke,sent,fetches,opened,resets,checks,slotOptions,moduleId:registration.id,initial,view,
     dispose(){for(const fn of cleanups)fn();},response(fn){apiResponse=fn;}};
 }
 
@@ -146,4 +150,89 @@ test('blocked, unknown or unavailable renamed Host never mounts the legacy ifram
     assert.deepEqual(f.fetches,[]);assert.deepEqual(f.sent,[]);assert.deepEqual(f.opened,[]);
     f.dispose();
   }
+});
+
+
+test('only the validated explicit board-open-session path resets the same official Chat reading memory',async()=>{
+  const f=await moduleFixture();
+  const m={type:'board-open-session',workspaceId:'ws',id:'session-1'};
+  f.response(async()=>({ok:true,json:async()=>({workspace:'other',sessions:[{id:m.id}]})}));
+  await f.invoke(m,undefined,'https://foreign.test');
+  await f.invoke(m,{postMessage(){}});
+  await f.invoke({...m,id:'bad\u0000id'});
+  assert.equal(f.fetches.length,0);assert.deepEqual(f.opened,[]);assert.deepEqual(f.resets,[]);
+  await f.invoke(m);assert.equal(f.fetches.length,1);assert.deepEqual(f.opened,[]);
+  f.response(async()=>({ok:true,json:async()=>({workspace:'ws',sessions:[{id:'other'}]})}));
+  await f.invoke(m);assert.deepEqual(f.opened,[]);assert.deepEqual(f.resets,[]);
+  f.response(async()=>({ok:true,json:async()=>({workspace:'ws',sessions:[{id:m.id}]})}));
+  await f.invoke(m);assert.deepEqual(f.opened,[m.id]);assert.deepEqual(f.resets,[[m.id,null]]);
+  await f.invoke(m); // board no longer active after native open
+  assert.equal(f.fetches.length,3);assert.deepEqual(f.resets,[[m.id,null]]);
+  f.dispose();
+});
+
+test('late session validation after the board unmounts cannot open or reset native reading memory',async()=>{
+  const f=await moduleFixture();let release;
+  f.response(()=>new Promise(resolve=>{release=()=>resolve({ok:true,json:async()=>({workspace:'ws',sessions:[{id:'s'}]})});}));
+  const pending=f.invoke({type:'board-open-session',workspaceId:'ws',id:'s'});await Promise.resolve();
+  f.dispose();release();await pending;
+  assert.deepEqual(f.opened,[]);assert.deepEqual(f.resets,[]);
+});
+
+// A controlled native-render harness exercises the optional bounded path
+// independently of the browser; two real official hosts test the actual DOM.
+function tailFixture({module='@deepseek-ai/dsh-client-ui-chat',id='s',initial='loading',saved={turn:1},following=false,ambiguous=false}={}){
+  let snapshot={openState:initial,blank:false,running:false},owned=true,panel=null,position=saved,entry,observer,clicks=0;
+  let frameSeq=0,reset=[];const frames=new Map(),sessionObservers=new Set(),layoutObservers=new Set(),retainObservers=new Set();
+  const nav=new AbortController(),doc=new EventTarget(),env=new EventTarget();
+  Object.assign(doc,{visibilityState:'visible'});
+  const root={isConnected:true,querySelectorAll:()=>[region]};
+  const region={getAttribute:()=>id,querySelectorAll:()=>[view]};
+  const view={closest:()=>region,querySelector:()=>following?{}:null,querySelectorAll:sel=>sel==='[data-chat-flow]'?[flow]:ambiguous?[button,button]:[button]};
+  const flow={closest:sel=>sel==='[data-conversation-content]'?region:root,getClientRects:()=>[{}],contains:()=>false};
+  const button={disabled:false,getAttribute:key=>key==='aria-label'?'Back to bottom':null,
+    closest:sel=>sel==='[data-conversation-content]'?region:null,getClientRects:()=>[{}],click(){clicks++;following=true;}};
+  doc.querySelectorAll=()=>[root];
+  class Obs {constructor(cb){observer=this;this.cb=cb;this.disconnected=false;}observe(){}disconnect(){this.disconnected=true;}}
+  Object.assign(env,{document:doc,MutationObserver:Obs,requestAnimationFrame:fn=>{const i=++frameSeq;frames.set(i,fn);return i;},cancelAnimationFrame:i=>frames.delete(i)});
+  function source(getSnapshot,set){return {getSnapshot,subscribe:fn=>{set.add(fn);return()=>set.delete(fn);}}}
+  const session={sessionId:id,...source(()=>snapshot,sessionObservers)};
+  const binding={session}, info=source(()=>({retainedBy:{mainView:owned?1:0}}),retainObservers);
+  entry={module,options:{id:'chat'},inject:s=>{assert.equal(s,id);return {chatScroll:{read:()=>position,save:x=>{position=x;reset.push([s,x]);}}};}};
+  const ctx={slots:{entriesOfSlot:()=>[entry]},sessions:{retainInfo:()=>info,binding:()=>binding},locale:{bind:()=>()=> 'Back to bottom'},
+    layout:{panelInfo:source(()=>({activePanelId:panel}),layoutObservers),beginNavigation:()=>nav.signal}};
+  return {ctx,env,doc,nav,get clicks(){return clicks},get reset(){return reset},get frames(){return frames.size},
+    get disconnected(){return observer?.disconnected},get observers(){return sessionObservers.size+layoutObservers.size+retainObservers.size},
+    setOpen(){snapshot={...snapshot,openState:'open'};for(const f of sessionObservers)f();},
+    setFollowing(){following=true;observer?.cb();},setOwned(v){owned=v;for(const f of retainObservers)f();},
+    mutate(){observer?.cb();},flush(){const batch=[...frames.entries()];for(const [i,fn] of batch)if(frames.delete(i))fn();}};
+}
+
+test('native tail reset is scoped and bounded fallback waits for official open then clicks native control once and disposes',async()=>{
+  const f=await moduleFixture();const h=tailFixture();const landing=f.client.createTailLanding(h.ctx,h.env);
+  landing.afterOpen('s');assert.deepEqual(h.reset,[['s',null]]);h.flush();assert.equal(h.clicks,0);
+  h.setOpen();h.flush();assert.equal(h.clicks,1);assert.equal(h.disconnected,true);assert.equal(h.observers,0);assert.equal(h.frames,0);
+  h.mutate();h.flush();assert.equal(h.clicks,1);landing.cancel();f.dispose();
+});
+
+test('native tail fallback is not needed when host already follows latest, ignores unknown Chat winners, and fails closed on ambiguous controls',async()=>{
+  const f=await moduleFixture();
+  const following=tailFixture({initial:'open',saved:null,following:true});let landing=f.client.createTailLanding(following.ctx,following.env);
+  landing.afterOpen('s');following.flush();assert.deepEqual(following.reset,[]);assert.equal(following.clicks,0);assert.equal(following.disconnected,true);
+  const custom=tailFixture({module:'third-party-chat'});landing=f.client.createTailLanding(custom.ctx,custom.env);
+  landing.afterOpen('s');assert.deepEqual(custom.reset,[]);assert.equal(custom.frames,0);assert.equal(custom.clicks,0);
+  const ambiguous=tailFixture({initial:'open',ambiguous:true});landing=f.client.createTailLanding(ambiguous.ctx,ambiguous.env);
+  landing.afterOpen('s');ambiguous.flush();assert.equal(ambiguous.clicks,0);landing.cancel();assert.equal(ambiguous.disconnected,true);
+  f.dispose();
+});
+
+test('reader gesture, new navigation, loss of target main and plugin disposal each cancel pending tail fallback',async()=>{
+  const f=await moduleFixture();
+  for(const reason of ['wheel','pointerdown','keydown','nav','other','dispose']){
+    const h=tailFixture();const landing=f.client.createTailLanding(h.ctx,h.env);
+    landing.afterOpen('s');h.flush();assert.equal(h.clicks,0);
+    if(reason==='nav')h.nav.abort();else if(reason==='other'){h.setOwned(false);h.flush();}else if(reason==='dispose')landing.cancel();else h.doc.dispatchEvent(new Event(reason));
+    h.setOpen();h.mutate();h.flush();assert.equal(h.clicks,0,reason);assert.equal(h.disconnected,true,reason);assert.equal(h.observers,0,reason);landing.cancel();
+  }
+  f.dispose();
 });
